@@ -38,8 +38,20 @@ fn main() -> ExitCode {
             println!("{:#?}", prog);
             ExitCode::SUCCESS
         }
+        Some("check") if args.len() > 1 => {
+            let text = match std::fs::read_to_string(&args[1]) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("error: cannot read `{}`: {}", args[1], e);
+                    return ExitCode::from(2);
+                }
+            };
+            let a = tachyon::driver::analyze(&args[1], &text, &Default::default());
+            eprint!("{}", a.file.render_all(&a.diags));
+            if a.ok() { ExitCode::SUCCESS } else { ExitCode::from(1) }
+        }
         _ => {
-            eprintln!("usage: tyc <parse FILE | explain CODE | --version>");
+            eprintln!("usage: tyc <check FILE | parse FILE | explain CODE | --version>");
             ExitCode::from(2)
         }
     }

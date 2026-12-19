@@ -1,0 +1,21 @@
+const N: i32 = 4;
+
+fn f(i: i32) -> f32 {
+    let mut arr: Array<f32, 4> = [0.0; 4];
+    arr[0] = 1.0;
+    arr[3] = 2.0;
+    arr[4] = 3.0; //~ E3004
+    let x = arr[i]; //~ E3005
+    for k in 0..4 { arr[k] = 1.0; }
+    for k in 0..N { arr[k] = 2.0; }
+    for k in 0..5 { arr[k] = 1.0; } //~ E3005
+    for k in 1..4 { arr[k - 1] = arr[k]; }
+    for k in 0..arr.len() { arr[k] = 0.5; }
+    let j = 2;
+    arr[j + 1] = 4.0;
+    arr[j * 2] = 4.0; //~ E3004
+    let safe = arr.get(i).unwrap_or(0.0);
+    let ok = arr.set(i, 5.0);
+    let big: Array<f32, 8> = [1.0, 2.0]; //~ E2001
+    return safe;
+}

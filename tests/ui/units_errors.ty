@@ -1,0 +1,10 @@
+fn f(a: f32[m], t: f32[s], i: i32[mm]) {
+    let r = sqrt(a); //~ E2004
+    let r2 = sqrt(a * t * a * t);
+    let c = a.to[s](); //~ E2005
+    let j = i.to[m](); //~ E2005
+    let k = i.to[um]();
+    let u: f32[parsec] = 1.0; //~ E1005
+    let q: bool[m] = true; //~ E2006
+    let w: u8[m] = 1; //~ E2006
+}

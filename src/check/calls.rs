@@ -1,0 +1,738 @@
+//! Calls, builtins, built-in methods, formatting, and the Law of Exclusivity.
+
+use super::expr::{error_expr, mk};
+use super::{join_kind, suggest, Checker, Site, TypeName};
+use crate::ast;
+use crate::diag::{Diagnostic, Span};
+use crate::hir::*;
+use crate::units::Unit;
+
+impl<'a> Checker<'a> {
+    fn reject_mut_markers(&mut self, args: &[ast::CallArg], what: &str) {
+        for a in args {
+            if a.mutable {
+                self.err(
+                    Diagnostic::error("E3003", a.span, format!("`mut` cannot be passed to {}", what))
+                        .note("`mut` at a call site is only valid for parameters declared `mut`"),
+                );
+            }
+        }
+    }
+
+    fn arity(&mut self, name: &str, args: &[ast::CallArg], n: usize, sp: Span) -> bool {
+        if args.len() != n {
+            self.err(Diagnostic::error(
+                "E1007",
+                sp,
+                format!(
+                    "`{}` takes {} argument{} but {} {} supplied",
+                    name,
+                    n,
+                    if n == 1 { "" } else { "s" },
+                    args.len(),
+                    if args.len() == 1 { "was" } else { "were" }
+                ),
+            ));
+            for a in args {
+                self.expr(&a.expr, None);
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Human readable rendering of a place expression (`pid.integral`, `buf[2]`).
+    pub(crate) fn place_str(&self, e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Local(id) => self.fx.locals[*id].name.clone(),
+            ExprKind::Field(b, i) => {
+                let fname = match &b.ty {
+                    Type::Struct(s) => self.p.structs[*s].fields[*i].0.clone(),
+                    _ => "?".into(),
+                };
+                format!("{}.{}", self.place_str(b), fname)
+            }
+            ExprKind::Index(b, i) => match i.kind {
+                ExprKind::Int(v) => format!("{}[{}]", self.place_str(b), v),
+                _ => format!("{}[..]", self.place_str(b)),
+            },
+            _ => "<expr>".into(),
+        }
+    }
+
+    /// Law of Exclusivity: a place passed `mut` must not overlap any place
+    /// accessed by another argument of the same call.
+    pub(crate) fn check_exclusive(&mut self, args: &[(bool, &Expr)]) {
+        for (i, (m, e)) in args.iter().enumerate() {
+            if !*m {
+                continue;
+            }
+            let Some(pi) = place_of(e) else { continue };
+            'others: for (j, (mj, ej)) in args.iter().enumerate() {
+                if i == j || (*mj && j < i) {
+                    continue;
+                }
+                let mut acc = Vec::new();
+                places_accessed(ej, &mut acc);
+                for (pj, spj) in acc {
+                    if pi.overlaps(&pj) {
+                        let name = self.place_str(e);
+                        let d = Diagnostic::error(
+                            "E3001",
+                            e.span,
+                            format!("overlapping access to `{}` violates the Law of Exclusivity", name),
+                        )
+                        .label(format!("`{}` is passed as `mut` here", name))
+                        .secondary(spj, if *mj { "and also passed as `mut` here" } else { "while it is also accessed here" })
+                        .note("a `mut` argument must be the only access to its memory for the duration of the call")
+                        .help("copy the value into a separate `let` binding first, or pass disjoint fields");
+                        self.err(d);
+                        break 'others;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn call(&mut self, callee: &ast::Expr, args: &[ast::CallArg], sp: Span, expected: Option<&Type>) -> Expr {
+        let path = match &callee.kind {
+            ast::ExprKind::Path(p) => p,
+            _ => {
+                self.err(Diagnostic::error("E2011", callee.span, "only named functions can be called"));
+                return error_expr(sp);
+            }
+        };
+        if path.len() == 2 {
+            let (a, b) = (&path[0].name, &path[1].name);
+            if b == "new" {
+                if a == "RingBuf" {
+                    self.reject_mut_markers(args, "`RingBuf::new`");
+                    if !self.arity("RingBuf::new", args, 0, sp) {
+                        return error_expr(sp);
+                    }
+                    return match expected {
+                        Some(t @ Type::RingBuf(..)) => mk(ExprKind::RingNew, t.clone(), sp),
+                        _ => {
+                            self.err(
+                                Diagnostic::error("E2008", sp, "cannot infer the element type and capacity of `RingBuf::new()`")
+                                    .help("annotate the binding, e.g. `let mut buf: RingBuf<f32[m], 16> = RingBuf::new();`"),
+                            );
+                            error_expr(sp)
+                        }
+                    };
+                }
+                if let Some(TypeName::Fsm(i)) = self.type_names.get(a).copied() {
+                    self.reject_mut_markers(args, "an fsm constructor");
+                    if !self.arity(&format!("{}::new", a), args, 0, sp) {
+                        return error_expr(sp);
+                    }
+                    return mk(ExprKind::FsmNew(i), Type::Fsm(i), sp);
+                }
+            }
+            self.err(Diagnostic::error("E1001", callee.span, format!("cannot find function `{}::{}`", a, b)));
+            return error_expr(sp);
+        }
+        if path.len() != 1 {
+            self.err(Diagnostic::error("E1001", callee.span, "nested paths are not supported"));
+            return error_expr(sp);
+        }
+        let name = path[0].name.as_str();
+        match name {
+            "Some" | "Ok" | "Err" => return self.ctor(name, args, sp, expected),
+            "print" | "println" => return self.print(name == "println", args, sp),
+            "trace" => return self.trace(args, sp),
+            _ => {}
+        }
+        if let Some(b) = Builtin::from_name(name) {
+            return self.builtin(b, name, args, sp);
+        }
+        let Some(&fid) = self.fn_names.get(name) else {
+            let mut d = Diagnostic::error("E1001", callee.span, format!("cannot find function `{}`", name));
+            let cands: Vec<String> = self
+                .fn_names
+                .keys()
+                .cloned()
+                .chain(super::RESERVED_VALUES.iter().map(|s| s.to_string()))
+                .collect();
+            if let Some(s) = suggest(name, cands.iter().map(String::as_str)) {
+                d = d.help(format!("did you mean `{}`?", s));
+            }
+            self.err(d);
+            for a in args {
+                self.expr(&a.expr, None);
+            }
+            return error_expr(sp);
+        };
+        if fid == usize::MAX {
+            return error_expr(sp);
+        }
+        let params = self.p.fns[fid].params.clone();
+        let ret = self.p.fns[fid].ret.clone();
+        let fname_span = self.p.fns[fid].name_span;
+        if args.len() != params.len() {
+            self.err(
+                Diagnostic::error(
+                    "E1007",
+                    sp,
+                    format!(
+                        "function `{}` takes {} argument{} but {} {} supplied",
+                        name,
+                        params.len(),
+                        if params.len() == 1 { "" } else { "s" },
+                        args.len(),
+                        if args.len() == 1 { "was" } else { "were" }
+                    ),
+                )
+                .secondary(fname_span, "defined here"),
+            );
+            for a in args {
+                self.expr(&a.expr, None);
+            }
+            return mk(ExprKind::Error, ret, sp);
+        }
+        let mut hargs = Vec::new();
+        for (a, p) in args.iter().zip(params.iter()) {
+            let mut e = self.expr(&a.expr, Some(&p.ty));
+            if p.mutable {
+                if !a.mutable {
+                    self.err(
+                        Diagnostic::error(
+                            "E3003",
+                            a.span,
+                            format!("parameter `{}` of `{}` is declared `mut`; the call site must say `mut`", p.name, name),
+                        )
+                        .secondary(p.span, "declared `mut` here")
+                        .help("mutation must be visible at both ends: write `mut <place>`"),
+                    );
+                } else if place_of(&e).is_none() {
+                    self.err(Diagnostic::error(
+                        "E3003",
+                        a.span,
+                        "a `mut` argument must be a place (a variable, field or array element)",
+                    ));
+                } else {
+                    self.require_mut_place_pub(&e);
+                }
+            } else if a.mutable {
+                self.err(
+                    Diagnostic::error(
+                        "E3003",
+                        a.span,
+                        format!("parameter `{}` of `{}` is not declared `mut`", p.name, name),
+                    )
+                    .secondary(p.span, "parameter declared here")
+                    .help("remove `mut` at the call site, or declare the parameter `mut`"),
+                );
+            }
+            self.coerce(&mut e, &p.ty, Site::Arg);
+            hargs.push(Arg { mutable: p.mutable && a.mutable, expr: e });
+        }
+        let refs: Vec<(bool, &Expr)> = hargs.iter().map(|a| (a.mutable, &a.expr)).collect();
+        self.check_exclusive(&refs);
+        mk(ExprKind::Call(fid, hargs), ret, sp)
+    }
+
+    pub(crate) fn require_mut_place_pub(&mut self, e: &Expr) -> bool {
+        let Some(p) = place_of(e) else { return false };
+        let l = &self.fx.locals[p.root];
+        if l.mutable {
+            return true;
+        }
+        let name = l.name.clone();
+        let mut d = Diagnostic::error("E3002", e.span, format!("cannot pass immutable `{}` as `mut`", name))
+            .secondary(l.span, format!("`{}` declared here without `mut`", name));
+        d = match l.kind {
+            LocalKind::Let => d.help(format!("declare it with `let mut {}`", name)),
+            LocalKind::Param => d.help(format!("declare the parameter as `mut {}`", name)),
+            _ => d,
+        };
+        self.err(d);
+        false
+    }
+
+    fn ctor(&mut self, name: &str, args: &[ast::CallArg], sp: Span, expected: Option<&Type>) -> Expr {
+        self.reject_mut_markers(args, &format!("`{}`", name));
+        if !self.arity(name, args, 1, sp) {
+            return error_expr(sp);
+        }
+        let arg = &args[0].expr;
+        match name {
+            "Some" => {
+                let inner = match expected {
+                    Some(Type::Option(t)) => Some((**t).clone()),
+                    _ => None,
+                };
+                let mut e = self.expr(arg, inner.as_ref());
+                if let Some(t) = &inner {
+                    self.coerce(&mut e, t, Site::Arg);
+                }
+                let ty = Type::Option(Box::new(match &inner {
+                    Some(t) => t.clone(),
+                    None => e.ty.clone(),
+                }));
+                mk(ExprKind::Some(Box::new(e)), ty, sp)
+            }
+            _ => {
+                let Some(Type::Result(t, er)) = expected else {
+                    self.expr(arg, None);
+                    self.err(
+                        Diagnostic::error("E2008", sp, format!("cannot infer the full `Result` type of `{}(..)`", name))
+                            .help("use it where the type is known, e.g. as a return value or with an annotated `let`"),
+                    );
+                    return error_expr(sp);
+                };
+                let (t, er) = ((**t).clone(), (**er).clone());
+                let inner = if name == "Ok" { t.clone() } else { er.clone() };
+                let mut e = self.expr(arg, Some(&inner));
+                self.coerce(&mut e, &inner, Site::Arg);
+                let ty = Type::Result(Box::new(t), Box::new(er));
+                let kind = if name == "Ok" { ExprKind::Ok(Box::new(e)) } else { ExprKind::Err(Box::new(e)) };
+                mk(kind, ty, sp)
+            }
+        }
+    }
+
+    fn print(&mut self, newline: bool, args: &[ast::CallArg], sp: Span) -> Expr {
+        let fname = if newline { "println" } else { "print" };
+        self.reject_mut_markers(args, &format!("`{}`", fname));
+        let Some(first) = args.first() else {
+            self.err(Diagnostic::error("E2015", sp, format!("`{}` requires a format string", fname)));
+            return error_expr(sp);
+        };
+        let fmt = match &first.expr.kind {
+            ast::ExprKind::Str(s) => s.clone(),
+            _ => {
+                self.err(Diagnostic::error(
+                    "E2015",
+                    first.span,
+                    format!("the first argument of `{}` must be a string literal", fname),
+                ));
+                return error_expr(sp);
+            }
+        };
+        let mut pieces = vec![String::new()];
+        let chars: Vec<char> = fmt.chars().collect();
+        let mut i = 0;
+        let mut bad = false;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            match (c, next) {
+                ('{', Some('{')) => {
+                    pieces.last_mut().unwrap().push('{');
+                    i += 2;
+                }
+                ('}', Some('}')) => {
+                    pieces.last_mut().unwrap().push('}');
+                    i += 2;
+                }
+                ('{', Some('}')) => {
+                    pieces.push(String::new());
+                    i += 2;
+                }
+                ('{', _) | ('}', _) => {
+                    bad = true;
+                    i += 1;
+                }
+                _ => {
+                    pieces.last_mut().unwrap().push(c);
+                    i += 1;
+                }
+            }
+        }
+        if bad {
+            self.err(
+                Diagnostic::error("E2015", first.span, "invalid format string: unmatched brace")
+                    .help("use `{}` for a value, `{{` and `}}` for literal braces"),
+            );
+        }
+        let n = pieces.len() - 1;
+        if n != args.len() - 1 {
+            self.err(Diagnostic::error(
+                "E2015",
+                sp,
+                format!(
+                    "format string has {} placeholder{} but {} argument{} supplied",
+                    n,
+                    if n == 1 { "" } else { "s" },
+                    args.len() - 1,
+                    if args.len() == 2 { " was" } else { "s were" }
+                ),
+            ));
+        }
+        let mut hargs = Vec::new();
+        for a in &args[1..] {
+            let mut e = self.expr(&a.expr, None);
+            self.finish(&mut e);
+            if !matches!(e.ty, Type::Num(..) | Type::Bool | Type::Str | Type::Enum(_) | Type::Fsm(_) | Type::Error) {
+                let msg = format!("values of type `{}` cannot be formatted", self.ts(&e.ty));
+                self.err(Diagnostic::error("E2011", e.span, msg).note("printable: numbers (with units), bool, str, enums, fsm states"));
+            }
+            hargs.push(e);
+        }
+        mk(ExprKind::Print { newline, pieces, args: hargs }, Type::Void, sp)
+    }
+
+    fn trace(&mut self, args: &[ast::CallArg], sp: Span) -> Expr {
+        self.reject_mut_markers(args, "`trace`");
+        if !self.arity("trace", args, 2, sp) {
+            return error_expr(sp);
+        }
+        let tag = match &args[0].expr.kind {
+            ast::ExprKind::Str(s) => s.clone(),
+            _ => {
+                self.err(Diagnostic::error("E2015", args[0].span, "the tag of `trace` must be a string literal"));
+                return error_expr(sp);
+            }
+        };
+        let mut v = self.expr(&args[1].expr, None);
+        self.finish(&mut v);
+        if !matches!(v.ty, Type::Num(..) | Type::Bool | Type::Enum(_) | Type::Fsm(_) | Type::Error) {
+            let msg = format!("`trace` records scalars; found `{}`", self.ts(&v.ty));
+            self.err(Diagnostic::error("E2011", v.span, msg));
+        }
+        mk(ExprKind::Trace(tag, Box::new(v)), Type::Void, sp)
+    }
+
+    fn builtin(&mut self, b: Builtin, name: &str, args: &[ast::CallArg], sp: Span) -> Expr {
+        self.reject_mut_markers(args, &format!("builtin `{}`", name));
+        let n = match b {
+            Builtin::Abs | Builtin::Sqrt | Builtin::Sin | Builtin::Cos | Builtin::Tan => 1,
+            Builtin::Min | Builtin::Max | Builtin::Atan2 => 2,
+            Builtin::Clamp => 3,
+        };
+        if !self.arity(name, args, n, sp) {
+            return error_expr(sp);
+        }
+        let mut xs: Vec<Expr> = args.iter().map(|a| self.expr(&a.expr, None)).collect();
+        if xs.iter().any(|x| x.ty.is_error()) {
+            return error_expr(sp);
+        }
+        for x in &xs {
+            if !matches!(x.ty, Type::Num(..)) {
+                let msg = format!("`{}` expects numeric arguments, found `{}`", name, self.ts(&x.ty));
+                self.err(Diagnostic::error("E2011", x.span, msg));
+                return error_expr(sp);
+            }
+        }
+        // join numeric kinds across all arguments
+        let mut k = NumKind::IntLit;
+        let mut first = true;
+        for x in &xs {
+            let Type::Num(kx, _) = x.ty else { unreachable!() };
+            if first {
+                k = kx;
+                first = false;
+                continue;
+            }
+            match join_kind(k, kx) {
+                Some(j) => k = j,
+                None => {
+                    let msg = format!("mismatched numeric types in arguments of `{}`", name);
+                    let mut d = Diagnostic::error("E2001", sp, msg).help("use `as` to convert explicitly");
+                    for y in &xs {
+                        d = d.secondary(y.span, format!("`{}`", self.ts(&y.ty)));
+                    }
+                    self.err(d);
+                    return error_expr(sp);
+                }
+            }
+        }
+        let float_only = matches!(b, Builtin::Sqrt | Builtin::Sin | Builtin::Cos | Builtin::Tan | Builtin::Atan2);
+        if float_only {
+            if k == NumKind::IntLit {
+                k = NumKind::FloatLit;
+            }
+            if !k.is_float() {
+                self.err(Diagnostic::error(
+                    "E2011",
+                    sp,
+                    format!("`{}` requires a floating-point argument, found `{}`", name, k.name()),
+                ));
+                return error_expr(sp);
+            }
+        }
+        for x in xs.iter_mut() {
+            let u = self.num_unit_of(x);
+            self.retype(x, &Type::Num(k, u));
+        }
+        let u0 = self.num_unit_of(&xs[0]);
+        let ty = match b {
+            Builtin::Abs => Type::Num(k, u0),
+            Builtin::Min | Builtin::Max | Builtin::Clamp | Builtin::Atan2 => {
+                for x in &xs[1..] {
+                    let ux = self.num_unit_of(x);
+                    if ux != u0 {
+                        let msg = format!(
+                            "unit mismatch in arguments of `{}`: `{}` vs `{}`",
+                            name,
+                            self.ts(&xs[0].ty),
+                            self.ts(&x.ty)
+                        );
+                        let d = self
+                            .unit_mismatch_diag("E2002", x.span, &x.ty, &xs[0].ty, msg)
+                            .secondary(xs[0].span, format!("first argument has unit `{}`", u0));
+                        self.err(d);
+                    }
+                }
+                if b == Builtin::Atan2 {
+                    Type::Num(k, Unit::named("rad").unwrap())
+                } else {
+                    Type::Num(k, u0)
+                }
+            }
+            Builtin::Sqrt => match u0.sqrt() {
+                Some(u) => Type::Num(k, u),
+                None => {
+                    let msg = format!("cannot take the square root of `{}`", self.ts(&xs[0].ty));
+                    let d = Diagnostic::error("E2004", xs[0].span, msg)
+                        .note(format!("`{}` has dimension {}; every exponent must be even", u0, u0.dimension_formula()));
+                    self.err(d);
+                    Type::Num(k, Unit::DIMENSIONLESS)
+                }
+            },
+            Builtin::Sin | Builtin::Cos | Builtin::Tan => {
+                if !u0.is_angle_rad() {
+                    let rad = Unit::named("rad").unwrap();
+                    let mut d = Diagnostic::error(
+                        "E2003",
+                        xs[0].span,
+                        format!("`{}` expects an angle in `rad`, found `{}`", name, self.ts(&xs[0].ty)),
+                    );
+                    d = if u0.same_dims(&rad) {
+                        d.help("convert explicitly with `.to[rad]()`")
+                    } else if u0.is_dimensionless() {
+                        d.help("attach the unit, e.g. `0.5[rad]`")
+                    } else {
+                        d.note(format!("`{}` is {}, not an angle", u0, u0.dimension_formula()))
+                    };
+                    self.err(d);
+                }
+                Type::Num(k, Unit::DIMENSIONLESS)
+            }
+        };
+        mk(ExprKind::Builtin(b, xs), ty, sp)
+    }
+
+    pub(crate) fn method(
+        &mut self,
+        recv: &ast::Expr,
+        name: &ast::Ident,
+        unit: Option<&ast::UnitExpr>,
+        args: &[ast::CallArg],
+        sp: Span,
+    ) -> Expr {
+        self.reject_mut_markers(args, &format!("method `.{}()`", name.name));
+        let mut r = self.expr(recv, None);
+        if name.name == "to" {
+            let Some(ue) = unit else {
+                self.err(Diagnostic::error("E1006", name.span, "`.to` requires a target unit: `.to[unit]()`"));
+                return error_expr(sp);
+            };
+            if !self.arity(".to", args, 0, sp) {
+                return error_expr(sp);
+            }
+            let Some(target) = self.eval_unit(ue) else { return error_expr(sp) };
+            let (k, from) = match &r.ty {
+                Type::Num(k, u) => (*k, *u),
+                Type::Error => return error_expr(sp),
+                other => {
+                    let msg = format!("`.to[{}]()` requires a numeric value, found `{}`", target, self.ts(other));
+                    self.err(Diagnostic::error("E2011", sp, msg));
+                    return error_expr(sp);
+                }
+            };
+            let Some(factor) = from.factor_to(&target) else {
+                let msg = format!("cannot convert `{}` to `[{}]`", self.ts(&r.ty), target);
+                let d = Diagnostic::error("E2005", sp, msg).note(format!(
+                    "dimensions differ: `{}` is {} but `{}` is {}",
+                    from,
+                    from.dimension_formula(),
+                    target,
+                    target.dimension_formula()
+                ));
+                self.err(d);
+                return error_expr(sp);
+            };
+            let mut k = k;
+            if k.is_int() && factor.as_integer().is_none() {
+                if k == NumKind::IntLit {
+                    k = NumKind::FloatLit;
+                    self.retype(&mut r, &Type::Num(k, from));
+                } else {
+                    let msg = format!(
+                        "integer conversion from `{}` to `[{}]` is not exact (factor {})",
+                        self.ts(&r.ty),
+                        target,
+                        factor.to_f64()
+                    );
+                    self.err(Diagnostic::error("E2005", sp, msg).help("cast to a float type first, e.g. `(x as f32).to[..]()`"));
+                    return error_expr(sp);
+                }
+            }
+            return mk(ExprKind::Convert(Box::new(r), factor), Type::Num(k, target), sp);
+        }
+        if unit.is_some() {
+            self.err(Diagnostic::error("E1006", name.span, format!("method `.{}` does not take a unit", name.name)));
+        }
+        let rty = r.ty.clone();
+        let m = name.name.as_str();
+        let unknown = |c: &mut Self| {
+            let msg = format!("no method named `{}` on type `{}`", m, c.ts(&rty));
+            c.err(Diagnostic::error("E1006", name.span, msg));
+            for a in args {
+                c.expr(&a.expr, None);
+            }
+            error_expr(sp)
+        };
+        let int_arg = |c: &mut Self, a: &ast::CallArg| -> Expr {
+            let mut e = c.expr(&a.expr, None);
+            c.finish(&mut e);
+            match &e.ty {
+                Type::Num(k, u) if k.is_int() && u.is_dimensionless() => {}
+                Type::Error => {}
+                other => {
+                    let msg = format!("index must be a dimensionless integer, found `{}`", c.ts(other));
+                    c.err(Diagnostic::error("E2001", e.span, msg));
+                }
+            }
+            e
+        };
+        match (&rty, m) {
+            (Type::Error, _) => {
+                for a in args {
+                    self.expr(&a.expr, None);
+                }
+                error_expr(sp)
+            }
+            (Type::Num(k, _), "value") => {
+                if !self.arity(".value", args, 0, sp) {
+                    return error_expr(sp);
+                }
+                mk(ExprKind::Method(Method::Value, Box::new(r), vec![]), Type::Num(*k, Unit::DIMENSIONLESS), sp)
+            }
+            (Type::Array(_, n), "len") | (Type::RingBuf(_, n), "capacity") => {
+                if !self.arity(m, args, 0, sp) {
+                    return error_expr(sp);
+                }
+                mk(ExprKind::Int(*n as i128), Type::num(NumKind::I32), sp)
+            }
+            (Type::Array(t, _), "get") | (Type::RingBuf(t, _), "get") => {
+                if !self.arity(".get", args, 1, sp) {
+                    return error_expr(sp);
+                }
+                let i = int_arg(self, &args[0]);
+                let mth = if matches!(rty, Type::Array(..)) { Method::ArrGet } else { Method::RbGet };
+                mk(ExprKind::Method(mth, Box::new(r), vec![i]), Type::Option(t.clone()), sp)
+            }
+            (Type::Array(t, _), "set") => {
+                if !self.arity(".set", args, 2, sp) {
+                    return error_expr(sp);
+                }
+                let i = int_arg(self, &args[0]);
+                let t = (**t).clone();
+                let mut v = self.expr(&args[1].expr, Some(&t));
+                self.coerce(&mut v, &t, Site::Arg);
+                self.mut_receiver(&r, ".set()");
+                self.check_exclusive(&[(true, &r), (false, &i), (false, &v)]);
+                mk(ExprKind::Method(Method::ArrSet, Box::new(r), vec![i, v]), Type::Bool, sp)
+            }
+            (Type::RingBuf(t, _), "push") => {
+                if !self.arity(".push", args, 1, sp) {
+                    return error_expr(sp);
+                }
+                let t = (**t).clone();
+                let mut v = self.expr(&args[0].expr, Some(&t));
+                self.coerce(&mut v, &t, Site::Arg);
+                self.mut_receiver(&r, ".push()");
+                self.check_exclusive(&[(true, &r), (false, &v)]);
+                mk(ExprKind::Method(Method::RbPush, Box::new(r), vec![v]), Type::Void, sp)
+            }
+            (Type::RingBuf(..), "clear") => {
+                if !self.arity(".clear", args, 0, sp) {
+                    return error_expr(sp);
+                }
+                self.mut_receiver(&r, ".clear()");
+                mk(ExprKind::Method(Method::RbClear, Box::new(r), vec![]), Type::Void, sp)
+            }
+            (Type::RingBuf(..), "len" | "is_empty" | "is_full") => {
+                if !self.arity(m, args, 0, sp) {
+                    return error_expr(sp);
+                }
+                let (mth, ty) = match m {
+                    "len" => (Method::RbLen, Type::num(NumKind::I32)),
+                    "is_empty" => (Method::RbIsEmpty, Type::Bool),
+                    _ => (Method::RbIsFull, Type::Bool),
+                };
+                mk(ExprKind::Method(mth, Box::new(r), vec![]), ty, sp)
+            }
+            (Type::RingBuf(t, _), "latest" | "average") => {
+                if !self.arity(m, args, 0, sp) {
+                    return error_expr(sp);
+                }
+                if m == "average" && !matches!(**t, Type::Num(k, _) if k.is_float()) {
+                    let msg = format!("`.average()` requires a floating-point element type, found `{}`", self.ts(t));
+                    self.err(Diagnostic::error("E2011", sp, msg));
+                }
+                let mth = if m == "latest" { Method::RbLatest } else { Method::RbAverage };
+                mk(ExprKind::Method(mth, Box::new(r), vec![]), Type::Option(t.clone()), sp)
+            }
+            (Type::Option(_), "is_some" | "is_none") | (Type::Result(..), "is_ok" | "is_err") => {
+                if !self.arity(m, args, 0, sp) {
+                    return error_expr(sp);
+                }
+                let mth = match m {
+                    "is_some" => Method::OptIsSome,
+                    "is_none" => Method::OptIsNone,
+                    "is_ok" => Method::ResIsOk,
+                    _ => Method::ResIsErr,
+                };
+                mk(ExprKind::Method(mth, Box::new(r), vec![]), Type::Bool, sp)
+            }
+            (Type::Option(t), "unwrap_or") | (Type::Result(t, _), "unwrap_or") => {
+                if !self.arity(".unwrap_or", args, 1, sp) {
+                    return error_expr(sp);
+                }
+                let t = (**t).clone();
+                let mut d = self.expr(&args[0].expr, Some(&t));
+                self.coerce(&mut d, &t, Site::Arg);
+                let mth = if matches!(rty, Type::Option(_)) { Method::OptUnwrapOr } else { Method::ResUnwrapOr };
+                mk(ExprKind::Method(mth, Box::new(r), vec![d]), t, sp)
+            }
+            (_, "unwrap") => {
+                let msg = format!("no method named `unwrap` on type `{}`", self.ts(&rty));
+                self.err(
+                    Diagnostic::error("E1006", name.span, msg)
+                        .note("Tachyon has no panicking operations")
+                        .help("use `match`, `?` or `.unwrap_or(default)`"),
+                );
+                error_expr(sp)
+            }
+            _ => unknown(self),
+        }
+    }
+
+    fn mut_receiver(&mut self, r: &Expr, what: &str) {
+        if place_of(r).is_none() {
+            self.err(Diagnostic::error(
+                "E3006",
+                r.span,
+                format!("the receiver of `{}` must be a place (a variable, field or array element)", what),
+            ));
+            return;
+        }
+        let p = place_of(r).unwrap();
+        let l = &self.fx.locals[p.root];
+        if !l.mutable {
+            let name = l.name.clone();
+            let mut d = Diagnostic::error("E3002", r.span, format!("cannot call mutating `{}` on immutable `{}`", what, name))
+                .secondary(l.span, format!("`{}` declared here without `mut`", name));
+            d = match l.kind {
+                LocalKind::Let => d.help(format!("declare it with `let mut {}`", name)),
+                LocalKind::Param => d.help(format!("declare the parameter as `mut {}`", name)),
+                _ => d,
+            };
+            self.err(d);
+        }
+    }
+}

@@ -1,0 +1,1444 @@
+//! Semantic analysis: name resolution, type checking, unit checking and the
+//! memory-safety rules (mutability, exclusivity, bounds proofs). Produces the
+//! typed HIR.
+
+use std::collections::HashMap;
+
+use crate::ast;
+use crate::diag::{Diagnostic, Diags, Span};
+use crate::hir::*;
+use crate::units::Unit;
+
+mod calls;
+mod expr;
+mod pat;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TypeName {
+    Struct(usize),
+    Enum(usize),
+    Fsm(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConstState {
+    Pending,
+    InProgress,
+    Done,
+}
+
+#[derive(Default)]
+pub(crate) struct LoopCtx {
+    pub has_break: bool,
+}
+
+pub(crate) struct FnCtx {
+    pub locals: Vec<Local>,
+    pub scopes: Vec<HashMap<String, usize>>,
+    pub ret: Type,
+    pub loops: Vec<LoopCtx>,
+    pub intervals: HashMap<usize, (i128, i128)>,
+    pub in_const: bool,
+}
+
+impl Default for FnCtx {
+    fn default() -> Self {
+        FnCtx {
+            locals: Vec::new(),
+            scopes: vec![HashMap::new()],
+            ret: Type::Void,
+            loops: Vec::new(),
+            intervals: HashMap::new(),
+            in_const: false,
+        }
+    }
+}
+
+/// Where a coercion happens; only affects message wording.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Site {
+    Arg,
+    Return,
+    Let,
+    Assign,
+    Field,
+    Elem,
+    Branch,
+    Cond,
+}
+
+impl Site {
+    fn what(self) -> &'static str {
+        match self {
+            Site::Arg => "argument",
+            Site::Return => "return value",
+            Site::Let => "binding",
+            Site::Assign => "assignment",
+            Site::Field => "field initializer",
+            Site::Elem => "array element",
+            Site::Branch => "branch",
+            Site::Cond => "condition",
+        }
+    }
+}
+
+enum Compat {
+    Ok,
+    Kind,
+    Unit,
+}
+
+pub(crate) const RESERVED_TYPES: &[&str] = &[
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "str", "Array", "RingBuf",
+    "Option", "Result",
+];
+
+pub(crate) const RESERVED_VALUES: &[&str] = &[
+    "abs", "min", "max", "clamp", "sqrt", "sin", "cos", "tan", "atan2", "print", "println", "trace", "Some",
+    "None", "Ok", "Err",
+];
+
+pub struct Checker<'a> {
+    pub(crate) d: &'a mut Diags,
+    pub(crate) p: Program,
+    pub(crate) type_names: HashMap<String, TypeName>,
+    pub(crate) fn_names: HashMap<String, usize>,
+    pub(crate) const_names: HashMap<String, usize>,
+    const_asts: Vec<ast::ConstDecl>,
+    const_state: Vec<ConstState>,
+    pub(crate) fx: FnCtx,
+}
+
+/// Type-check a parsed program, producing typed HIR. Errors go to `diags`.
+pub fn check(prog: &ast::Program, diags: &mut Diags) -> Program {
+    let mut c = Checker {
+        d: diags,
+        p: Program::default(),
+        type_names: HashMap::new(),
+        fn_names: HashMap::new(),
+        const_names: HashMap::new(),
+        const_asts: Vec::new(),
+        const_state: Vec::new(),
+        fx: FnCtx::default(),
+    };
+    c.run(prog);
+    c.p
+}
+
+/// Closest candidate by edit distance, for "did you mean" hints.
+pub(crate) fn suggest<'s>(name: &str, cands: impl Iterator<Item = &'s str>) -> Option<String> {
+    fn lev(a: &str, b: &str) -> usize {
+        let b: Vec<char> = b.chars().collect();
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        for (i, ca) in a.chars().enumerate() {
+            let mut cur = vec![i + 1];
+            for (j, cb) in b.iter().enumerate() {
+                let cost = if ca == *cb { 0 } else { 1 };
+                cur.push((prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1));
+            }
+            prev = cur;
+        }
+        prev[b.len()]
+    }
+    let mut best: Option<(usize, &str)> = None;
+    for c in cands {
+        let dist = lev(name, c);
+        if dist <= (name.len() / 3).max(1) && best.is_none_or(|(bd, _)| dist < bd) {
+            best = Some((dist, c));
+        }
+    }
+    best.map(|(_, c)| c.to_string())
+}
+
+impl<'a> Checker<'a> {
+    pub(crate) fn err(&mut self, d: Diagnostic) {
+        self.d.push(d);
+    }
+
+    pub(crate) fn ts(&self, t: &Type) -> String {
+        self.p.ty_str(t)
+    }
+
+    // ================================================================ driver
+    fn run(&mut self, prog: &ast::Program) {
+        // 1. type and const names
+        for item in &prog.items {
+            match item {
+                ast::Item::Struct(s) => {
+                    self.no_attrs(&s.attrs, "struct");
+                    if self.declare_type(&s.name) {
+                        let idx = self.p.structs.len();
+                        self.p.structs.push(StructDef { name: s.name.name.clone(), fields: Vec::new(), span: s.name.span });
+                        self.type_names.insert(s.name.name.clone(), TypeName::Struct(idx));
+                    }
+                }
+                ast::Item::Enum(e) => {
+                    self.no_attrs(&e.attrs, "enum");
+                    if self.declare_type(&e.name) {
+                        let mut variants: Vec<String> = Vec::new();
+                        for v in &e.variants {
+                            if variants.contains(&v.name) {
+                                self.err(Diagnostic::error(
+                                    "E1002",
+                                    v.span,
+                                    format!("variant `{}` is defined more than once", v.name),
+                                ));
+                            } else {
+                                variants.push(v.name.clone());
+                            }
+                        }
+                        if variants.is_empty() {
+                            self.err(Diagnostic::error("E1002", e.name.span, "an enum must have at least one variant"));
+                            variants.push("__Empty".into());
+                        }
+                        let idx = self.p.enums.len();
+                        self.p.enums.push(EnumDef { name: e.name.name.clone(), variants, span: e.name.span });
+                        self.type_names.insert(e.name.name.clone(), TypeName::Enum(idx));
+                    }
+                }
+                ast::Item::Fsm(f) => {
+                    self.no_attrs(&f.attrs, "fsm");
+                    if self.declare_type(&f.name) {
+                        let def = self.build_fsm(f);
+                        let idx = self.p.fsms.len();
+                        self.p.fsms.push(def);
+                        self.type_names.insert(f.name.name.clone(), TypeName::Fsm(idx));
+                    }
+                }
+                ast::Item::Const(c) => {
+                    self.no_attrs(&c.attrs, "const");
+                    if self.declare_value(&c.name) {
+                        let idx = self.p.consts.len();
+                        self.const_names.insert(c.name.name.clone(), idx);
+                        self.const_asts.push(c.clone());
+                        self.const_state.push(ConstState::Pending);
+                        self.p.consts.push(ConstDef {
+                            name: c.name.name.clone(),
+                            ty: Type::Error,
+                            value: ConstVal::Int(0),
+                            span: c.name.span,
+                        });
+                    }
+                }
+                ast::Item::Fn(f) => {
+                    if self.declare_value(&f.name) {
+                        self.fn_names.insert(f.name.name.clone(), usize::MAX);
+                    }
+                }
+                ast::Item::Extern(f) => {
+                    if self.declare_value(&f.name) {
+                        self.fn_names.insert(f.name.name.clone(), usize::MAX);
+                    }
+                }
+            }
+        }
+        // 2. struct fields
+        for item in &prog.items {
+            if let ast::Item::Struct(s) = item {
+                let Some(TypeName::Struct(idx)) = self.type_names.get(&s.name.name).copied() else { continue };
+                if self.p.structs[idx].span != s.name.span {
+                    continue; // duplicate declaration
+                }
+                let mut fields: Vec<(String, Type)> = Vec::new();
+                for f in &s.fields {
+                    let ty = self.resolve_type(&f.ty);
+                    if fields.iter().any(|(n, _)| *n == f.name.name) {
+                        self.err(Diagnostic::error(
+                            "E1002",
+                            f.name.span,
+                            format!("field `{}` is declared more than once", f.name.name),
+                        ));
+                        continue;
+                    }
+                    if matches!(ty, Type::Void | Type::Str) {
+                        self.err(Diagnostic::error(
+                            "E2001",
+                            f.ty.span,
+                            format!("struct fields cannot have type `{}`", self.ts(&ty)),
+                        ));
+                    }
+                    fields.push((f.name.name.clone(), ty));
+                }
+                if fields.is_empty() {
+                    self.err(Diagnostic::error("E1004", s.name.span, "a struct must have at least one field"));
+                }
+                self.p.structs[idx].fields = fields;
+            }
+        }
+        self.check_recursive_structs();
+        // 3. function signatures
+        for item in &prog.items {
+            match item {
+                ast::Item::Fn(f) => {
+                    if self.fn_names.get(&f.name.name) == Some(&usize::MAX) {
+                        let def = self.fn_sig(&f.name, &f.params, f.ret.as_ref(), &f.attrs, false, f.span);
+                        let idx = self.p.fns.len();
+                        self.p.fns.push(def);
+                        self.fn_names.insert(f.name.name.clone(), idx);
+                    }
+                }
+                ast::Item::Extern(f) => {
+                    if self.fn_names.get(&f.name.name) == Some(&usize::MAX) {
+                        let def = self.fn_sig(&f.name, &f.params, f.ret.as_ref(), &f.attrs, true, f.span);
+                        let idx = self.p.fns.len();
+                        self.p.fns.push(def);
+                        self.fn_names.insert(f.name.name.clone(), idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // 4. constants
+        for id in 0..self.const_asts.len() {
+            self.ensure_const(id);
+        }
+        // 5. bodies
+        for item in &prog.items {
+            if let ast::Item::Fn(f) = item {
+                if let Some(&fid) = self.fn_names.get(&f.name.name) {
+                    if fid != usize::MAX && self.p.fns[fid].span == f.span {
+                        self.check_body(fid, &f.body);
+                    }
+                }
+            }
+        }
+        // 6. entry point
+        if let Some(&fid) = self.fn_names.get("main") {
+            if fid != usize::MAX && !self.p.fns[fid].is_extern {
+                let f = &self.p.fns[fid];
+                let ok_ret = matches!(f.ret, Type::Void) || f.ret == Type::num(NumKind::I32);
+                if !f.params.is_empty() || !ok_ret || f.attrs.is_task {
+                    let sp = f.name_span;
+                    self.err(
+                        Diagnostic::error("E2017", sp, "invalid signature for entry point `main`")
+                            .help("declare it as `fn main()` or `fn main() -> i32`"),
+                    );
+                } else {
+                    self.p.main = Some(fid);
+                }
+            }
+        }
+    }
+
+    fn no_attrs(&mut self, attrs: &[ast::Attr], what: &str) {
+        for a in attrs {
+            self.err(Diagnostic::error(
+                "E0102",
+                a.span,
+                format!("attribute `@{}` is not allowed on {} declarations", a.name.name, what),
+            ));
+        }
+    }
+
+    fn declare_type(&mut self, name: &ast::Ident) -> bool {
+        if RESERVED_TYPES.contains(&name.name.as_str()) {
+            self.err(Diagnostic::error(
+                "E1002",
+                name.span,
+                format!("`{}` is a built-in type and cannot be redefined", name.name),
+            ));
+            return false;
+        }
+        if self.type_names.contains_key(&name.name) {
+            self.err(Diagnostic::error("E1002", name.span, format!("the type `{}` is defined multiple times", name.name)));
+            return false;
+        }
+        true
+    }
+
+    fn declare_value(&mut self, name: &ast::Ident) -> bool {
+        if RESERVED_VALUES.contains(&name.name.as_str()) {
+            self.err(Diagnostic::error(
+                "E1002",
+                name.span,
+                format!("`{}` is a built-in and cannot be redefined", name.name),
+            ));
+            return false;
+        }
+        if self.fn_names.contains_key(&name.name) || self.const_names.contains_key(&name.name) {
+            self.err(Diagnostic::error("E1002", name.span, format!("the name `{}` is defined multiple times", name.name)));
+            return false;
+        }
+        true
+    }
+
+    // ================================================================ fsm declarations
+    fn build_fsm(&mut self, f: &ast::FsmDecl) -> FsmDef {
+        let mut states: Vec<String> = Vec::new();
+        let mut spans = Vec::new();
+        let mut decls: Vec<&ast::FsmStateDecl> = Vec::new();
+        for s in &f.states {
+            if states.contains(&s.name.name) {
+                self.err(Diagnostic::error(
+                    "E4106",
+                    s.name.span,
+                    format!("state `{}` is declared more than once in fsm `{}`", s.name.name, f.name.name),
+                ));
+                continue;
+            }
+            states.push(s.name.name.clone());
+            spans.push(s.name.span);
+            decls.push(s);
+        }
+        if states.is_empty() {
+            self.err(Diagnostic::error("E4106", f.name.span, format!("fsm `{}` declares no states", f.name.name)));
+            states.push(f.initial.name.clone());
+            spans.push(f.initial.span);
+        }
+        let initial = match states.iter().position(|s| *s == f.initial.name) {
+            Some(i) => i,
+            None => {
+                let mut d = Diagnostic::error(
+                    "E4106",
+                    f.initial.span,
+                    format!("initial state `{}` is not a state of fsm `{}`", f.initial.name, f.name.name),
+                );
+                if let Some(s) = suggest(&f.initial.name, states.iter().map(String::as_str)) {
+                    d = d.help(format!("did you mean `{}`?", s));
+                }
+                self.err(d);
+                0
+            }
+        };
+        let mut succ = vec![Vec::new(); states.len()];
+        let mut terminal = vec![false; states.len()];
+        for (i, s) in decls.iter().enumerate() {
+            terminal[i] = s.terminal;
+            if s.terminal && !s.targets.is_empty() {
+                self.err(
+                    Diagnostic::error(
+                        "E4106",
+                        s.span,
+                        format!("terminal state `{}` cannot have outgoing transitions", s.name.name),
+                    )
+                    .help("remove `terminal` or the `-> ...` list"),
+                );
+            }
+            for t in &s.targets {
+                match states.iter().position(|x| *x == t.name) {
+                    Some(j) => {
+                        if !succ[i].contains(&j) {
+                            succ[i].push(j);
+                        }
+                    }
+                    None => {
+                        let mut d = Diagnostic::error(
+                            "E4106",
+                            t.span,
+                            format!("transition target `{}` is not a state of fsm `{}`", t.name, f.name.name),
+                        );
+                        if let Some(sg) = suggest(&t.name, states.iter().map(String::as_str)) {
+                            d = d.help(format!("did you mean `{}`?", sg));
+                        }
+                        self.err(d);
+                    }
+                }
+            }
+        }
+        // reachability from the initial state
+        let mut seen = vec![false; states.len()];
+        let mut stack = vec![initial];
+        seen[initial] = true;
+        while let Some(s) = stack.pop() {
+            for &t in &succ[s] {
+                if !seen[t] {
+                    seen[t] = true;
+                    stack.push(t);
+                }
+            }
+        }
+        for i in 0..states.len() {
+            if !seen[i] {
+                self.err(
+                    Diagnostic::error(
+                        "E4102",
+                        spans[i],
+                        format!("state `{}` of fsm `{}` is unreachable", states[i], f.name.name),
+                    )
+                    .label(format!("not reachable from initial state `{}`", states[initial]))
+                    .help("add a transition into this state or remove it"),
+                );
+            }
+            if succ[i].is_empty() && !terminal[i] && i < decls.len() {
+                self.err(
+                    Diagnostic::error(
+                        "E4103",
+                        spans[i],
+                        format!("state `{}` of fsm `{}` is a sink but is not marked `terminal`", states[i], f.name.name),
+                    )
+                    .label("no outgoing transitions")
+                    .help(format!(
+                        "declare it `terminal state {};` if the machine is meant to stop here, or add transitions",
+                        states[i]
+                    )),
+                );
+            }
+        }
+        FsmDef { name: f.name.name.clone(), states, state_spans: spans, initial, terminal, succ, span: f.name.span }
+    }
+
+    // ================================================================ structs
+    fn struct_deps(&self, t: &Type, out: &mut Vec<usize>) {
+        match t {
+            Type::Struct(i) => out.push(*i),
+            Type::Array(e, _) | Type::RingBuf(e, _) | Type::Option(e) => self.struct_deps(e, out),
+            Type::Result(a, b) => {
+                self.struct_deps(a, out);
+                self.struct_deps(b, out)
+            }
+            _ => {}
+        }
+    }
+
+    fn check_recursive_structs(&mut self) {
+        let n = self.p.structs.len();
+        // 0 = white, 1 = grey, 2 = black
+        let mut color = vec![0u8; n];
+        let mut bad = vec![false; n];
+        fn dfs(c: &Checker, i: usize, color: &mut [u8], bad: &mut [bool]) {
+            color[i] = 1;
+            let mut deps = Vec::new();
+            for (_, t) in &c.p.structs[i].fields {
+                c.struct_deps(t, &mut deps);
+            }
+            for d in deps {
+                if color[d] == 1 {
+                    bad[d] = true;
+                } else if color[d] == 0 {
+                    dfs(c, d, color, bad);
+                }
+            }
+            color[i] = 2;
+        }
+        for i in 0..n {
+            if color[i] == 0 {
+                dfs(self, i, &mut color, &mut bad);
+            }
+        }
+        for (i, is_bad) in bad.iter().enumerate() {
+            if *is_bad {
+                let s = &self.p.structs[i];
+                let d = Diagnostic::error("E2016", s.span, format!("recursive type `{}` has infinite size", s.name))
+                    .help("Tachyon has no heap or pointers in data; restructure the type");
+                self.err(d);
+                // break the cycle so later passes terminate
+                let fields = std::mem::take(&mut self.p.structs[i].fields);
+                self.p.structs[i].fields =
+                    fields.into_iter().map(|(n, t)| (n, if self.mentions_struct(&t, i) { Type::Error } else { t })).collect();
+            }
+        }
+    }
+
+    fn mentions_struct(&self, t: &Type, target: usize) -> bool {
+        let mut v = Vec::new();
+        self.struct_deps(t, &mut v);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(s) = v.pop() {
+            if s == target {
+                return true;
+            }
+            if seen.insert(s) {
+                for (_, ft) in &self.p.structs[s].fields {
+                    self.struct_deps(ft, &mut v);
+                }
+            }
+        }
+        false
+    }
+
+    // ================================================================ types & units
+    pub(crate) fn eval_unit(&mut self, u: &ast::UnitExpr) -> Option<Unit> {
+        match &u.kind {
+            ast::UnitExprKind::One => Some(Unit::DIMENSIONLESS),
+            ast::UnitExprKind::Name(n) => match Unit::named(n) {
+                Some(u) => Some(u),
+                None => {
+                    let mut d = Diagnostic::error("E1005", u.span, format!("unknown unit `{}`", n));
+                    if let Some(s) = suggest(n, Unit::known_symbols()) {
+                        d = d.help(format!("did you mean `{}`?", s));
+                    } else {
+                        d = d.note(format!("known units: {}", Unit::known_symbols().collect::<Vec<_>>().join(", ")));
+                    }
+                    self.err(d);
+                    None
+                }
+            },
+            ast::UnitExprKind::Mul(a, b) => {
+                let a = self.eval_unit(a);
+                let b = self.eval_unit(b);
+                Some(a?.mul(&b?))
+            }
+            ast::UnitExprKind::Div(a, b) => {
+                let a = self.eval_unit(a);
+                let b = self.eval_unit(b);
+                Some(a?.div(&b?))
+            }
+            ast::UnitExprKind::Pow(a, e) => Some(self.eval_unit(a)?.pow(*e)),
+        }
+    }
+
+    fn generic_size(&mut self, arg: &ast::GenericArg) -> Option<u64> {
+        let (v, span) = match arg {
+            ast::GenericArg::Int(v, sp) => (*v as i128, *sp),
+            ast::GenericArg::Type(t) => {
+                let name = match &t.kind {
+                    ast::TypeExprKind::Named { name, args, unit } if args.is_empty() && unit.is_none() => name,
+                    _ => {
+                        self.err(Diagnostic::error("E2014", t.span, "array capacity must be an integer constant"));
+                        return None;
+                    }
+                };
+                match self.const_names.get(&name.name).copied() {
+                    Some(id) => {
+                        self.ensure_const(id);
+                        match self.p.consts[id].value {
+                            ConstVal::Int(v) if self.p.consts[id].ty.int_kind().is_some() => (v, t.span),
+                            _ => {
+                                self.err(Diagnostic::error(
+                                    "E2014",
+                                    t.span,
+                                    format!("constant `{}` is not an integer and cannot be a capacity", name.name),
+                                ));
+                                return None;
+                            }
+                        }
+                    }
+                    None => {
+                        self.err(Diagnostic::error(
+                            "E2014",
+                            t.span,
+                            format!("`{}` is not an integer constant; capacities must be compile-time constants", name.name),
+                        ));
+                        return None;
+                    }
+                }
+            }
+        };
+        if !(1..=(1 << 31)).contains(&v) {
+            self.err(Diagnostic::error("E2014", span, format!("capacity {} is out of range (1..=2^31)", v)));
+            return None;
+        }
+        Some(v as u64)
+    }
+
+    pub(crate) fn resolve_type(&mut self, t: &ast::TypeExpr) -> Type {
+        let (name, args, unit) = match &t.kind {
+            ast::TypeExprKind::Void => return Type::Void,
+            ast::TypeExprKind::Named { name, args, unit } => (name, args, unit),
+        };
+        let nargs_err = |c: &mut Self, n: usize| {
+            c.err(Diagnostic::error(
+                "E1003",
+                t.span,
+                format!("type `{}` expects {} generic argument{}", name.name, n, if n == 1 { "" } else { "s" }),
+            ));
+            Type::Error
+        };
+        let unit_err = |c: &mut Self, u: &ast::UnitExpr, what: &str| {
+            c.err(
+                Diagnostic::error("E2006", u.span, format!("units cannot be attached to `{}`", what))
+                    .help("units are allowed on f32, f64, i32 and i64"),
+            );
+        };
+        if let Some(k) = NumKind::from_name(&name.name) {
+            if !args.is_empty() {
+                return nargs_err(self, 0);
+            }
+            let mut u = Unit::DIMENSIONLESS;
+            if let Some(ue) = unit {
+                if !k.allows_units() {
+                    unit_err(self, ue, &name.name);
+                } else if let Some(v) = self.eval_unit(ue) {
+                    u = v;
+                } else {
+                    return Type::Error;
+                }
+            }
+            return Type::Num(k, u);
+        }
+        if let Some(ue) = unit {
+            unit_err(self, ue, &name.name);
+        }
+        let ty_arg = |c: &mut Self, a: &ast::GenericArg| -> Type {
+            match a {
+                ast::GenericArg::Type(t) => c.resolve_type(t),
+                ast::GenericArg::Int(_, sp) => {
+                    c.err(Diagnostic::error("E1003", *sp, "expected a type, found an integer"));
+                    Type::Error
+                }
+            }
+        };
+        match name.name.as_str() {
+            "bool" | "str" => {
+                if !args.is_empty() {
+                    return nargs_err(self, 0);
+                }
+                if name.name == "bool" {
+                    Type::Bool
+                } else {
+                    Type::Str
+                }
+            }
+            "Array" | "RingBuf" => {
+                if args.len() != 2 {
+                    return nargs_err(self, 2);
+                }
+                let elem = ty_arg(self, &args[0]);
+                if matches!(elem, Type::Void | Type::Str) {
+                    self.err(Diagnostic::error("E2001", t.span, "container elements cannot be `()` or `str`"));
+                }
+                let n = self.generic_size(&args[1]);
+                match n {
+                    Some(n) if name.name == "Array" => Type::Array(Box::new(elem), n),
+                    Some(n) => Type::RingBuf(Box::new(elem), n),
+                    None => Type::Error,
+                }
+            }
+            "Option" => {
+                if args.len() != 1 {
+                    return nargs_err(self, 1);
+                }
+                Type::Option(Box::new(ty_arg(self, &args[0])))
+            }
+            "Result" => {
+                if args.len() != 2 {
+                    return nargs_err(self, 2);
+                }
+                let a = ty_arg(self, &args[0]);
+                let b = ty_arg(self, &args[1]);
+                Type::Result(Box::new(a), Box::new(b))
+            }
+            other => match self.type_names.get(other).copied() {
+                Some(tn) => {
+                    if !args.is_empty() {
+                        return nargs_err(self, 0);
+                    }
+                    match tn {
+                        TypeName::Struct(i) => Type::Struct(i),
+                        TypeName::Enum(i) => Type::Enum(i),
+                        TypeName::Fsm(i) => Type::Fsm(i),
+                    }
+                }
+                None => {
+                    let mut d = Diagnostic::error("E1003", name.span, format!("cannot find type `{}`", other));
+                    let names: Vec<String> =
+                        self.type_names.keys().cloned().chain(RESERVED_TYPES.iter().map(|s| s.to_string())).collect();
+                    if let Some(s) = suggest(other, names.iter().map(String::as_str)) {
+                        d = d.help(format!("did you mean `{}`?", s));
+                    }
+                    self.err(d);
+                    Type::Error
+                }
+            },
+        }
+    }
+
+    // ================================================================ constants
+    fn ensure_const(&mut self, id: usize) {
+        match self.const_state[id] {
+            ConstState::Done => return,
+            ConstState::InProgress => {
+                let sp = self.const_asts[id].name.span;
+                let n = self.const_asts[id].name.name.clone();
+                self.err(Diagnostic::error("E2014", sp, format!("constant `{}` depends on itself", n)));
+                return;
+            }
+            ConstState::Pending => {}
+        }
+        self.const_state[id] = ConstState::InProgress;
+        let decl = self.const_asts[id].clone();
+        let ty = self.resolve_type(&decl.ty);
+        let saved = std::mem::take(&mut self.fx);
+        self.fx.in_const = true;
+        let mut e = self.expr(&decl.value, Some(&ty));
+        self.coerce(&mut e, &ty, Site::Let);
+        self.fx = saved;
+        let value = if e.ty.is_error() || ty.is_error() {
+            ConstVal::Int(0)
+        } else {
+            match self.const_eval(&e) {
+                Some(v) => v,
+                None => {
+                    self.err(
+                        Diagnostic::error("E2014", decl.value.span, "constant initializer is not a compile-time constant")
+                            .note("constants may use literals, other constants, arithmetic, unit conversions, casts and literals of structs/arrays"),
+                    );
+                    ConstVal::Int(0)
+                }
+            }
+        };
+        self.p.consts[id].ty = ty;
+        self.p.consts[id].value = value;
+        self.const_state[id] = ConstState::Done;
+    }
+
+    pub(crate) fn const_value(&mut self, id: usize) -> ConstVal {
+        self.ensure_const(id);
+        self.p.consts[id].value.clone()
+    }
+
+    pub(crate) fn const_int(&mut self, e: &Expr) -> Option<i128> {
+        match self.const_eval(e)? {
+            ConstVal::Int(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Compile-time evaluation of an HIR expression.
+    pub(crate) fn const_eval(&mut self, e: &Expr) -> Option<ConstVal> {
+        use crate::ast::{BinOp as B, UnOp as U};
+        let wrap = |v: i128, t: &Type| -> i128 {
+            match t {
+                Type::Num(k, _) if !k.is_soft() && k.is_int() => wrap_int(v, *k),
+                _ => v,
+            }
+        };
+        Some(match &e.kind {
+            ExprKind::Int(v) => ConstVal::Int(*v),
+            ExprKind::Float(v) => ConstVal::Float(*v),
+            ExprKind::Bool(b) => ConstVal::Bool(*b),
+            ExprKind::Const(id) => self.const_value(*id),
+            ExprKind::Unary(op, x) => match (op, self.const_eval(x)?) {
+                (U::Neg, ConstVal::Int(v)) => ConstVal::Int(wrap(-v, &e.ty)),
+                (U::Neg, ConstVal::Float(v)) => ConstVal::Float(-v),
+                (U::Not, ConstVal::Bool(b)) => ConstVal::Bool(!b),
+                (U::Not, ConstVal::Int(v)) => ConstVal::Int(wrap(!v, &e.ty)),
+                _ => return None,
+            },
+            ExprKind::Binary(op, l, r) => {
+                let a = self.const_eval(l)?;
+                let b = self.const_eval(r)?;
+                match (a, b) {
+                    (ConstVal::Int(x), ConstVal::Int(y)) => match op {
+                        B::Add => ConstVal::Int(wrap(x.wrapping_add(y), &e.ty)),
+                        B::Sub => ConstVal::Int(wrap(x.wrapping_sub(y), &e.ty)),
+                        B::Mul => ConstVal::Int(wrap(x.wrapping_mul(y), &e.ty)),
+                        B::Div => ConstVal::Int(if y == 0 { 0 } else { wrap(x.wrapping_div(y), &e.ty) }),
+                        B::Rem => ConstVal::Int(if y == 0 { 0 } else { wrap(x.wrapping_rem(y), &e.ty) }),
+                        B::BitAnd => ConstVal::Int(x & y),
+                        B::BitOr => ConstVal::Int(x | y),
+                        B::BitXor => ConstVal::Int(x ^ y),
+                        B::Shl => ConstVal::Int(wrap(x.wrapping_shl((y & 127) as u32), &e.ty)),
+                        B::Shr => ConstVal::Int(x.wrapping_shr((y & 127) as u32)),
+                        B::Eq => ConstVal::Bool(x == y),
+                        B::Ne => ConstVal::Bool(x != y),
+                        B::Lt => ConstVal::Bool(x < y),
+                        B::Le => ConstVal::Bool(x <= y),
+                        B::Gt => ConstVal::Bool(x > y),
+                        B::Ge => ConstVal::Bool(x >= y),
+                        B::And | B::Or => return None,
+                    },
+                    (ConstVal::Float(x), ConstVal::Float(y)) => match op {
+                        B::Add => ConstVal::Float(x + y),
+                        B::Sub => ConstVal::Float(x - y),
+                        B::Mul => ConstVal::Float(x * y),
+                        B::Div => ConstVal::Float(x / y),
+                        B::Rem => ConstVal::Float(x % y),
+                        B::Eq => ConstVal::Bool(x == y),
+                        B::Ne => ConstVal::Bool(x != y),
+                        B::Lt => ConstVal::Bool(x < y),
+                        B::Le => ConstVal::Bool(x <= y),
+                        B::Gt => ConstVal::Bool(x > y),
+                        B::Ge => ConstVal::Bool(x >= y),
+                        _ => return None,
+                    },
+                    (ConstVal::Bool(x), ConstVal::Bool(y)) => match op {
+                        B::And => ConstVal::Bool(x && y),
+                        B::Or => ConstVal::Bool(x || y),
+                        B::Eq => ConstVal::Bool(x == y),
+                        B::Ne => ConstVal::Bool(x != y),
+                        _ => return None,
+                    },
+                    (ConstVal::Enum(x), ConstVal::Enum(y)) => match op {
+                        B::Eq => ConstVal::Bool(x == y),
+                        B::Ne => ConstVal::Bool(x != y),
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            }
+            ExprKind::Convert(x, f) => match self.const_eval(x)? {
+                ConstVal::Float(v) => ConstVal::Float(v * f.to_f64()),
+                ConstVal::Int(v) => ConstVal::Int(v * f.as_integer()?),
+                _ => return None,
+            },
+            ExprKind::Method(Method::Value, x, _) => self.const_eval(x)?,
+            ExprKind::Cast(x) => {
+                let v = self.const_eval(x)?;
+                match (&e.ty, v) {
+                    (Type::Num(k, _), ConstVal::Int(i)) if k.is_float() => ConstVal::Float(i as f64),
+                    (Type::Num(k, _), ConstVal::Int(i)) => ConstVal::Int(wrap_int(i, *k)),
+                    (Type::Num(k, _), ConstVal::Float(f)) if k.is_float() => ConstVal::Float(f),
+                    (Type::Num(k, _), ConstVal::Float(f)) => {
+                        let (lo, hi) = k.int_range();
+                        ConstVal::Int(if f.is_nan() { 0 } else { (f.trunc() as i128).clamp(lo, hi) })
+                    }
+                    _ => return None,
+                }
+            }
+            ExprKind::Builtin(b, args) => {
+                let vals: Option<Vec<ConstVal>> = args.iter().map(|a| self.const_eval(a)).collect();
+                let vals = vals?;
+                let f = |v: &ConstVal| match v {
+                    ConstVal::Float(x) => Some(*x),
+                    ConstVal::Int(x) => Some(*x as f64),
+                    _ => None,
+                };
+                let is_int = matches!(vals.first(), Some(ConstVal::Int(_)));
+                let res = match b {
+                    Builtin::Abs => match &vals[0] {
+                        ConstVal::Int(x) => return Some(ConstVal::Int(x.abs())),
+                        v => f(v)?.abs(),
+                    },
+                    Builtin::Min | Builtin::Max | Builtin::Clamp if is_int => {
+                        let xs: Vec<i128> =
+                            vals.iter().map(|v| if let ConstVal::Int(x) = v { *x } else { 0 }).collect();
+                        return Some(ConstVal::Int(match b {
+                            Builtin::Min => xs[0].min(xs[1]),
+                            Builtin::Max => xs[0].max(xs[1]),
+                            _ => xs[0].max(xs[1]).min(xs[2]),
+                        }));
+                    }
+                    Builtin::Min => f(&vals[0])?.min(f(&vals[1])?),
+                    Builtin::Max => f(&vals[0])?.max(f(&vals[1])?),
+                    Builtin::Clamp => f(&vals[0])?.max(f(&vals[1])?).min(f(&vals[2])?),
+                    Builtin::Sqrt => f(&vals[0])?.sqrt(),
+                    Builtin::Sin => f(&vals[0])?.sin(),
+                    Builtin::Cos => f(&vals[0])?.cos(),
+                    Builtin::Tan => f(&vals[0])?.tan(),
+                    Builtin::Atan2 => f(&vals[0])?.atan2(f(&vals[1])?),
+                };
+                ConstVal::Float(res)
+            }
+            ExprKind::StructLit(_, fs) => {
+                let mut vs = Vec::new();
+                for f in fs {
+                    vs.push(self.const_eval(f)?);
+                }
+                ConstVal::Struct(vs)
+            }
+            ExprKind::ArrayLit(xs) => {
+                let mut vs = Vec::new();
+                for x in xs {
+                    vs.push(self.const_eval(x)?);
+                }
+                ConstVal::Array(vs)
+            }
+            ExprKind::ArrayRepeat(x, n) => ConstVal::Array(vec![self.const_eval(x)?; *n as usize]),
+            ExprKind::EnumVariant(_, v) => ConstVal::Enum(*v),
+            ExprKind::FsmNew(i) => ConstVal::Enum(self.p.fsms[*i].initial),
+            ExprKind::None => ConstVal::None,
+            ExprKind::Some(x) => ConstVal::Some(Box::new(self.const_eval(x)?)),
+            ExprKind::If(c, t, els) => {
+                let c = self.const_eval(c)?;
+                if c == ConstVal::Bool(true) {
+                    if !t.stmts.is_empty() {
+                        return None;
+                    }
+                    self.const_eval(t.tail.as_ref()?)?
+                } else {
+                    self.const_eval(els.as_ref()?)?
+                }
+            }
+            ExprKind::Block(b) if b.stmts.is_empty() => self.const_eval(b.tail.as_ref()?)?,
+            _ => return None,
+        })
+    }
+
+    /// Sound integer interval of an expression, if statically known.
+    pub(crate) fn interval(&mut self, e: &Expr) -> Option<(i128, i128)> {
+        use crate::ast::BinOp as B;
+        e.ty.int_kind()?;
+        match &e.kind {
+            ExprKind::Int(v) => Some((*v, *v)),
+            ExprKind::Const(id) => match self.const_value(*id) {
+                ConstVal::Int(v) => Some((v, v)),
+                _ => None,
+            },
+            ExprKind::Local(id) => self.fx.intervals.get(id).copied(),
+            ExprKind::Unary(crate::ast::UnOp::Neg, x) => {
+                let (a, b) = self.interval(x)?;
+                Some((-b, -a))
+            }
+            ExprKind::Cast(x) => {
+                let iv = self.interval(x)?;
+                let (lo, hi) = e.ty.int_kind()?.int_range();
+                (iv.0 >= lo && iv.1 <= hi).then_some(iv)
+            }
+            ExprKind::Binary(op, l, r) => {
+                let (a, b) = self.interval(l)?;
+                let (c, d) = self.interval(r)?;
+                let res = match op {
+                    B::Add => (a.checked_add(c)?, b.checked_add(d)?),
+                    B::Sub => (a.checked_sub(d)?, b.checked_sub(c)?),
+                    B::Mul => {
+                        let ps = [a.checked_mul(c)?, a.checked_mul(d)?, b.checked_mul(c)?, b.checked_mul(d)?];
+                        (*ps.iter().min()?, *ps.iter().max()?)
+                    }
+                    B::Rem if c == d && c > 0 && a >= 0 => (0, b.min(c - 1)),
+                    B::Div if c == d && c > 0 && a >= 0 => (a / c, b / c),
+                    _ => return None,
+                };
+                // the result must also fit the (wrapping) machine type
+                let (lo, hi) = e.ty.int_kind()?.int_range();
+                (res.0 >= lo && res.1 <= hi).then_some(res)
+            }
+            _ => None,
+        }
+    }
+
+    // ================================================================ signatures
+    fn fn_sig(
+        &mut self,
+        name: &ast::Ident,
+        params: &[ast::Param],
+        ret: Option<&ast::TypeExpr>,
+        attrs: &[ast::Attr],
+        is_extern: bool,
+        span: Span,
+    ) -> FnDef {
+        let mut ps: Vec<ParamSig> = Vec::new();
+        let mut locals = Vec::new();
+        for p in params {
+            let ty = self.resolve_type(&p.ty);
+            if ps.iter().any(|q| q.name == p.name.name) {
+                self.err(Diagnostic::error(
+                    "E1002",
+                    p.name.span,
+                    format!("parameter `{}` is declared more than once", p.name.name),
+                ));
+            }
+            if matches!(ty, Type::Void) {
+                self.err(Diagnostic::error("E2001", p.ty.span, "parameters cannot have type `()`"));
+            }
+            ps.push(ParamSig { name: p.name.name.clone(), ty: ty.clone(), mutable: p.mutable, span: p.span });
+            locals.push(Local {
+                name: p.name.name.clone(),
+                ty,
+                mutable: p.mutable,
+                by_ref: p.mutable,
+                kind: LocalKind::Param,
+                span: p.name.span,
+            });
+        }
+        let ret = ret.map(|t| self.resolve_type(t)).unwrap_or(Type::Void);
+        let fattrs = self.fn_attrs(attrs, is_extern);
+        if fattrs.is_task && !ps.is_empty() {
+            self.err(
+                Diagnostic::error("E4006", name.span, format!("task `{}` must not take parameters", name.name))
+                    .help("tasks are invoked by the scheduler; keep their state in a struct owned by the caller"),
+            );
+        }
+        if fattrs.is_task && ret != Type::Void {
+            self.err(Diagnostic::error("E4006", name.span, format!("task `{}` must return `()`", name.name)));
+        }
+        FnDef {
+            name: name.name.clone(),
+            name_span: name.span,
+            params: ps,
+            ret,
+            attrs: fattrs,
+            is_extern,
+            span,
+            locals,
+            body: None,
+        }
+    }
+
+    fn fn_attrs(&mut self, attrs: &[ast::Attr], is_extern: bool) -> FnAttrs {
+        let mut out = FnAttrs::default();
+        let mut seen: Vec<String> = Vec::new();
+        for a in attrs {
+            let n = a.name.name.as_str();
+            if seen.iter().any(|s| s == n) {
+                self.err(Diagnostic::error("E0102", a.span, format!("duplicate attribute `@{}`", n)));
+                continue;
+            }
+            seen.push(n.to_string());
+            match n {
+                "realtime" => {
+                    if a.has_parens {
+                        self.err(Diagnostic::error("E0102", a.span, "`@realtime` takes no arguments"));
+                    }
+                    out.realtime = true;
+                }
+                "stack_max" => {
+                    let v = match a.args.as_slice() {
+                        [ast::AttrArg { key: None, value }] => match &value.kind {
+                            ast::ExprKind::Int(v, None) if *v > 0 => Some(*v as u64),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match v {
+                        Some(v) => out.stack_max = Some((v, a.span)),
+                        None => self.err(
+                            Diagnostic::error("E4006", a.span, "`@stack_max` requires a positive integer byte count")
+                                .help("write e.g. `@stack_max(512)`"),
+                        ),
+                    }
+                    if !is_extern {
+                        out.realtime = true;
+                    }
+                }
+                "task" => {
+                    if is_extern {
+                        self.err(Diagnostic::error("E0102", a.span, "`@task` cannot be applied to extern functions"));
+                        continue;
+                    }
+                    out.is_task = true;
+                    out.realtime = true;
+                    let rate = match a.args.as_slice() {
+                        [ast::AttrArg { key: Some(k), value }] if k.name == "rate" => Some(value),
+                        _ => None,
+                    };
+                    let Some(rate) = rate else {
+                        self.err(
+                            Diagnostic::error("E4006", a.span, "`@task` requires a rate argument")
+                                .help("write e.g. `@task(rate = 400[Hz])`"),
+                        );
+                        continue;
+                    };
+                    let saved = std::mem::take(&mut self.fx);
+                    self.fx.in_const = true;
+                    let mut e = self.expr(rate, None);
+                    self.finish(&mut e);
+                    self.fx = saved;
+                    let val = match self.const_eval(&e) {
+                        Some(ConstVal::Float(f)) => Some(f),
+                        Some(ConstVal::Int(i)) => Some(i as f64),
+                        _ => None,
+                    };
+                    match (&e.ty, val) {
+                        (Type::Num(_, u), Some(v)) if u.is_frequency() && v > 0.0 => {
+                            out.task_rate_hz = Some(v * u.scale.to_f64());
+                        }
+                        (Type::Num(_, u), Some(_)) if !u.is_frequency() => self.err(
+                            Diagnostic::error(
+                                "E4006",
+                                rate.span,
+                                format!("task rate must be a frequency, found `{}`", self.ts(&e.ty)),
+                            )
+                            .help("use `Hz` or `kHz`, e.g. `rate = 400[Hz]`"),
+                        ),
+                        (Type::Error, _) => {}
+                        _ => self.err(Diagnostic::error(
+                            "E4006",
+                            rate.span,
+                            "task rate must be a positive compile-time constant frequency",
+                        )),
+                    }
+                }
+                _ => {
+                    let mut d = Diagnostic::error("E0102", a.name.span, format!("unknown attribute `@{}`", n));
+                    if let Some(s) = suggest(n, ["realtime", "stack_max", "task"].into_iter()) {
+                        d = d.help(format!("did you mean `@{}`?", s));
+                    }
+                    self.err(d);
+                }
+            }
+        }
+        out
+    }
+
+    fn check_body(&mut self, fid: usize, body: &ast::Block) {
+        let f = &self.p.fns[fid];
+        let ret = f.ret.clone();
+        let mut fx = FnCtx { locals: f.locals.clone(), ret: ret.clone(), ..FnCtx::default() };
+        for (i, l) in f.locals.iter().enumerate() {
+            fx.scopes[0].insert(l.name.clone(), i);
+        }
+        self.fx = fx;
+        let expected = if ret == Type::Void { Type::Void } else { ret.clone() };
+        let mut b = self.block(body, Some(&expected));
+        if ret != Type::Void && !ret.is_error() {
+            let tail_is_value = b.tail.as_ref().is_some_and(|t| t.ty != Type::Void);
+            match &mut b.tail {
+                Some(_) if tail_is_value => self.coerce_block(&mut b, &ret, Site::Return),
+                _ => {
+                    if b.ty != Type::Never {
+                        let end = Span { lo: body.span.hi.saturating_sub(1), hi: body.span.hi };
+                        let name = self.p.fns[fid].name.clone();
+                        let d = Diagnostic::error(
+                            "E2013",
+                            end,
+                            format!("function `{}` may reach its end without returning a `{}`", name, self.ts(&ret)),
+                        )
+                        .label("control can reach here")
+                        .secondary(self.p.fns[fid].name_span, "function declared here");
+                        self.err(d);
+                    }
+                }
+            }
+        }
+        let fx = std::mem::take(&mut self.fx);
+        let f = &mut self.p.fns[fid];
+        f.locals = fx.locals;
+        f.body = Some(b);
+    }
+
+    // ================================================================ locals
+    pub(crate) fn declare(&mut self, name: &str, ty: Type, mutable: bool, kind: LocalKind, span: Span) -> usize {
+        let id = self.fx.locals.len();
+        self.fx.locals.push(Local { name: name.to_string(), ty, mutable, by_ref: false, kind, span });
+        self.fx.scopes.last_mut().unwrap().insert(name.to_string(), id);
+        id
+    }
+
+    pub(crate) fn lookup(&self, name: &str) -> Option<usize> {
+        self.fx.scopes.iter().rev().find_map(|s| s.get(name).copied())
+    }
+
+    // ================================================================ coercion
+    fn compat(&self, have: &Type, want: &Type) -> Compat {
+        match (have, want) {
+            (Type::Error, _) | (_, Type::Error) | (Type::Never, _) => Compat::Ok,
+            (Type::Num(hk, hu), Type::Num(wk, wu)) => {
+                let kind_ok =
+                    hk == wk || *hk == NumKind::IntLit || (*hk == NumKind::FloatLit && wk.is_float());
+                if !kind_ok {
+                    Compat::Kind
+                } else if hu != wu {
+                    Compat::Unit
+                } else {
+                    Compat::Ok
+                }
+            }
+            (Type::Array(a, n), Type::Array(b, m)) | (Type::RingBuf(a, n), Type::RingBuf(b, m)) => {
+                if n != m {
+                    Compat::Kind
+                } else {
+                    self.compat(a, b)
+                }
+            }
+            (Type::Option(a), Type::Option(b)) => self.compat(a, b),
+            (Type::Result(a, b), Type::Result(c, d)) => match self.compat(a, c) {
+                Compat::Ok => self.compat(b, d),
+                other => other,
+            },
+            (a, b) => {
+                if a == b {
+                    Compat::Ok
+                } else {
+                    Compat::Kind
+                }
+            }
+        }
+    }
+
+    pub(crate) fn unit_mismatch_diag(&self, code: &'static str, span: Span, have: &Type, want: &Type, msg: String) -> Diagnostic {
+        let mut d = Diagnostic::error(code, span, msg);
+        if let (Some(hu), Some(wu)) = (num_unit(have), num_unit(want)) {
+            if hu.same_dims(&wu) {
+                d = d.help(format!("convert explicitly with `.to[{}]()`", wu));
+            } else {
+                d = d.note(format!(
+                    "dimensions differ: `{}` is {} but `{}` is {}",
+                    hu,
+                    hu.dimension_formula(),
+                    wu,
+                    wu.dimension_formula()
+                ));
+            }
+        }
+        d
+    }
+
+    /// Check that `e` can be used where `want` is required, fixing literal types.
+    pub(crate) fn coerce(&mut self, e: &mut Expr, want: &Type, site: Site) -> bool {
+        match self.compat(&e.ty, want) {
+            Compat::Ok => {
+                self.retype(e, want);
+                true
+            }
+            Compat::Kind => {
+                let msg = format!("mismatched types: expected `{}`, found `{}`", self.ts(want), self.ts(&e.ty));
+                let mut d = Diagnostic::error("E2001", e.span, msg).label(format!("{} has the wrong type", site.what()));
+                if let (Type::Num(hk, _), Type::Num(wk, _)) = (&e.ty, want) {
+                    if !hk.is_soft() && hk != wk {
+                        d = d.help(format!("Tachyon has no implicit conversions; use `as {}`", wk.name()));
+                    }
+                }
+                self.err(d);
+                false
+            }
+            Compat::Unit => {
+                let msg = format!("unit mismatch: expected `{}`, found `{}`", self.ts(want), self.ts(&e.ty));
+                let d = self
+                    .unit_mismatch_diag("E2003", e.span, &e.ty, want, msg)
+                    .label(format!("{} has unit `{}`", site.what(), num_unit(&e.ty).unwrap_or_default()));
+                self.err(d);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn coerce_block(&mut self, b: &mut Block, want: &Type, site: Site) {
+        if let Some(t) = &mut b.tail {
+            if b.ty != Type::Never {
+                self.coerce(t, want, site);
+                if !t.ty.is_error() && t.ty != Type::Never {
+                    b.ty = want.clone();
+                }
+            }
+        }
+    }
+
+    /// Default every remaining literal type (`{integer}` → i32, `{float}` → f64).
+    pub(crate) fn finish(&mut self, e: &mut Expr) {
+        let d = e.ty.defaulted();
+        if d != e.ty {
+            self.retype(e, &d);
+        }
+    }
+
+    fn retype_block(&mut self, b: &mut Block, want: &Type) {
+        if let Some(t) = &mut b.tail {
+            self.retype(t, want);
+        }
+        if b.ty.is_soft() {
+            b.ty = want.clone();
+        }
+    }
+
+    /// Push a (compatible) concrete type into a soft-typed expression tree.
+    pub(crate) fn retype(&mut self, e: &mut Expr, want: &Type) {
+        use crate::ast::BinOp as B;
+        if !e.ty.is_soft() || matches!(want, Type::Error | Type::Never) || e.ty == *want {
+            return;
+        }
+        let want_kind = match want {
+            Type::Num(k, _) => Some(*k),
+            _ => None,
+        };
+        let sub = |x: &Expr, k: NumKind| Type::Num(k, num_unit(&x.ty).unwrap_or_default());
+        match &mut e.kind {
+            ExprKind::Int(v) => {
+                if let Some(k) = want_kind {
+                    if k.is_float() {
+                        e.kind = ExprKind::Float(*v as f64);
+                    } else if !k.is_soft() {
+                        let (lo, hi) = k.int_range();
+                        if *v < lo || *v > hi {
+                            let d = Diagnostic::error(
+                                "E0003",
+                                e.span,
+                                format!("literal `{}` does not fit in `{}` (range {}..={})", v, k.name(), lo, hi),
+                            );
+                            self.err(d);
+                        }
+                    }
+                }
+            }
+            ExprKind::Unary(_, x) => self.retype(x, want),
+            ExprKind::Binary(op, l, r) => {
+                if let Some(k) = want_kind {
+                    match op {
+                        B::Shl | B::Shr => {
+                            let t = sub(l, k);
+                            self.retype(l, &t)
+                        }
+                        B::Add | B::Sub | B::Mul | B::Div | B::Rem | B::BitAnd | B::BitOr | B::BitXor => {
+                            let tl = sub(l, k);
+                            let tr = sub(r, k);
+                            self.retype(l, &tl);
+                            self.retype(r, &tr);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ExprKind::Convert(x, _) | ExprKind::Method(Method::Value, x, _) => {
+                if let Some(k) = want_kind {
+                    let t = sub(x, k);
+                    self.retype(x, &t);
+                }
+            }
+            ExprKind::Builtin(_, args) => {
+                if let Some(k) = want_kind {
+                    for a in args.iter_mut() {
+                        let t = sub(a, k);
+                        self.retype(a, &t);
+                    }
+                }
+            }
+            ExprKind::If(_, t, els) => {
+                self.retype_block(t, want);
+                if let Some(x) = els {
+                    self.retype(x, want);
+                }
+            }
+            ExprKind::Match(_, arms) => {
+                for a in arms.iter_mut() {
+                    self.retype(&mut a.body, want);
+                }
+            }
+            ExprKind::Block(b) => self.retype_block(b, want),
+            ExprKind::Some(x) => {
+                if let Type::Option(t) = want {
+                    self.retype(x, t);
+                }
+            }
+            ExprKind::Ok(x) => {
+                if let Type::Result(t, _) = want {
+                    self.retype(x, t);
+                }
+            }
+            ExprKind::Err(x) => {
+                if let Type::Result(_, t) = want {
+                    self.retype(x, t);
+                }
+            }
+            ExprKind::ArrayLit(xs) => {
+                if let Type::Array(t, _) = want {
+                    for x in xs.iter_mut() {
+                        self.retype(x, t);
+                    }
+                }
+            }
+            ExprKind::ArrayRepeat(x, _) => {
+                if let Type::Array(t, _) = want {
+                    self.retype(x, t);
+                }
+            }
+            ExprKind::Method(Method::OptUnwrapOr | Method::ResUnwrapOr, _, args) => {
+                for a in args.iter_mut() {
+                    self.retype(a, want);
+                }
+            }
+            _ => {}
+        }
+        e.ty = want.clone();
+    }
+}
+
+pub(crate) fn num_unit(t: &Type) -> Option<Unit> {
+    match t {
+        Type::Num(_, u) => Some(*u),
+        _ => None,
+    }
+}
+
+/// Two's-complement wrap of `v` into the range of integer kind `k`.
+pub(crate) fn wrap_int(v: i128, k: NumKind) -> i128 {
+    let bits = k.size() * 8;
+    let m = 1i128 << bits;
+    let mut r = v.rem_euclid(m);
+    if k.is_signed() && r >= m / 2 {
+        r -= m;
+    }
+    r
+}
+
+/// The join of two numeric kinds (literal kinds adopt concrete ones).
+pub(crate) fn join_kind(a: NumKind, b: NumKind) -> Option<NumKind> {
+    use NumKind::*;
+    if a == b {
+        return Some(a);
+    }
+    match (a, b) {
+        (IntLit, k) | (k, IntLit) => Some(k),
+        (FloatLit, k) | (k, FloatLit) if k.is_float() => Some(k),
+        _ => None,
+    }
+}
