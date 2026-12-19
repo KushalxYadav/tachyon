@@ -43,6 +43,9 @@ catalog! {
         "The receiver type has no built-in method of that name.",
     "E1007" => "wrong number of arguments":
         "A call passes a different number of arguments than the callee declares.",
+    "E1008" => "reserved identifier":
+        "Identifiers containing `__` are reserved for the compiler's C name mangling, and\n\
+         `extern \"C\"` functions may not use the `ty` prefixes the compiler emits.",
     // ---- types & units ---------------------------------------------------
     "E2001" => "type mismatch":
         "An expression's type differs from the type required by its context.\n\

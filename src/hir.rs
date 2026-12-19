@@ -134,6 +134,11 @@ pub enum Type {
 }
 
 impl Type {
+    /// Values passed/returned in memory rather than registers.
+    pub fn is_aggregate(&self) -> bool {
+        matches!(self, Type::Struct(_) | Type::Array(..) | Type::RingBuf(..) | Type::Option(_) | Type::Result(..))
+    }
+
     pub fn num(k: NumKind) -> Type {
         Type::Num(k, Unit::DIMENSIONLESS)
     }
@@ -468,8 +473,10 @@ pub struct Target {
 }
 
 impl Target {
-    pub const CORTEX_M: Target = Target { name: "cortex-m", ptr_size: 4, frame_overhead: 8, stack_align: 8 };
-    pub const HOST: Target = Target { name: "host", ptr_size: 8, frame_overhead: 16, stack_align: 16 };
+    /// AAPCS: worst-case prologue `push {r4-r11, lr}` (36 B) rounded to 8.
+    pub const CORTEX_M: Target = Target { name: "cortex-m", ptr_size: 4, frame_overhead: 40, stack_align: 8 };
+    /// SysV x86-64 / AAPCS64: return address + all callee-saved GPRs, rounded to 16.
+    pub const HOST: Target = Target { name: "host", ptr_size: 8, frame_overhead: 64, stack_align: 16 };
 
     pub fn from_name(s: &str) -> Option<Target> {
         match s {

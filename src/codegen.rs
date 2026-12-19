@@ -34,6 +34,8 @@ const RESERVED: &[&str] = &[
     "sinf", "cos", "cosf", "tan", "tanf", "atan2", "atan2f", "fabs", "fabsf", "fmod", "fmodf", "abs", "exp", "log",
     "pow", "floor", "ceil", "round", "INFINITY", "NAN", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t",
     "uint16_t", "uint32_t", "uint64_t", "size_t", "asm", "fortran", "signal", "time", "clock", "exit", "abort",
+    "isnan", "isinf", "isfinite", "isnormal", "signbit", "fpclassify", "isgreater", "isless", "isunordered",
+    "stdin", "assert", "offsetof", "static_assert", "alignas", "alignof", "noreturn", "complex", "imaginary",
 ];
 
 const INT_KINDS: [NumKind; 8] = [
@@ -47,9 +49,13 @@ const INT_KINDS: [NumKind; 8] = [
     NumKind::U64,
 ];
 
+/// C spelling of a Tachyon local/field name. Names that would clash with C
+/// keywords, libc/stdint names or macros, or the compiler's own prefixes get a
+/// `__` suffix, which no Tachyon identifier can contain (E1008).
 fn cident(name: &str) -> String {
-    if RESERVED.contains(&name) || name.starts_with("ty_") || name.starts_with('_') {
-        format!("{}_", name)
+    let macro_like = name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if RESERVED.contains(&name) || name.starts_with("ty") || name.starts_with('_') || macro_like {
+        format!("{}__", name)
     } else {
         name.to_string()
     }
@@ -180,6 +186,8 @@ fn reads(e: &Expr, locals: &[Local], out: &mut HashSet<usize>) {
 
 impl<'a> Gen<'a> {
     // ================================================================ types
+    /// Injective mangling of a type for container names: components are
+    /// joined by `__`, which user identifiers can never contain (E1008).
     fn mangle(&self, t: &Type) -> String {
         match t {
             Type::Num(k, _) => kind_name(*k).to_string(),
@@ -189,10 +197,10 @@ impl<'a> Gen<'a> {
             Type::Struct(i) => self.p.structs[*i].name.clone(),
             Type::Enum(i) => self.p.enums[*i].name.clone(),
             Type::Fsm(i) => self.p.fsms[*i].name.clone(),
-            Type::Array(e, n) => format!("Array_{}_{}", self.mangle(e), n),
-            Type::RingBuf(e, n) => format!("RingBuf_{}_{}", self.mangle(e), n),
-            Type::Option(e) => format!("Option_{}", self.mangle(e)),
-            Type::Result(a, b) => format!("Result_{}__{}", self.mangle(a), self.mangle(b)),
+            Type::Array(e, n) => format!("Array__{}__{}", self.mangle(e), n),
+            Type::RingBuf(e, n) => format!("RingBuf__{}__{}", self.mangle(e), n),
+            Type::Option(e) => format!("Option__{}", self.mangle(e)),
+            Type::Result(a, b) => format!("Result__{}__{}", self.mangle(a), self.mangle(b)),
         }
     }
 
@@ -203,7 +211,8 @@ impl<'a> Gen<'a> {
             Type::Str => "const char *".into(),
             Type::Void | Type::Never => "void".into(),
             Type::Error => "int".into(),
-            _ => format!("ty_{}", self.mangle(t)),
+            Type::Struct(_) | Type::Enum(_) | Type::Fsm(_) => format!("ty_{}", self.mangle(t)),
+            _ => format!("tyc_{}", self.mangle(t)),
         }
     }
 
@@ -299,13 +308,13 @@ impl<'a> Gen<'a> {
                 let items: Vec<String> = vars.iter().enumerate().map(|(i, v)| format!("{}__{} = {}", name, v, i)).collect();
                 let _ = writeln!(out, "typedef enum {{ {} }} {};\n", items.join(", "), name);
                 let mut d = String::new();
-                let _ = writeln!(d, "static inline const char *{}__name({} v) {{", name, name);
+                let _ = writeln!(d, "static inline const char *tyrt_name__{}({} v) {{", self.mangle(t), name);
                 let _ = writeln!(d, "    switch (v) {{");
                 for v in vars {
                     let _ = writeln!(d, "    case {}__{}: return \"{}\";", name, v, v);
                 }
                 let _ = writeln!(d, "    }}\n    return \"?\";\n}}");
-                helpers.push((format!("{}__name", name), d));
+                helpers.push((format!("tyrt_name__{}", self.mangle(t)), d));
             }
             Type::Array(e, n) => {
                 let ec = self.cfield(e);
@@ -406,9 +415,9 @@ impl<'a> Gen<'a> {
 
     /// Record use of a runtime/type helper so that only used helpers are emitted.
     fn h(&mut self, name: String) -> String {
-        if let Some(k) = name.strip_prefix("ty_abs_") {
+        if let Some(k) = name.strip_prefix("tyrt_abs_") {
             if !k.starts_with('f') {
-                self.used_helpers.insert(format!("ty_neg_{}", k));
+                self.used_helpers.insert(format!("tyrt_neg_{}", k));
             }
         }
         self.used_helpers.insert(name.clone());
@@ -435,7 +444,25 @@ impl<'a> Gen<'a> {
             Type::Bool => "false".into(),
             Type::Str => "\"\"".into(),
             Type::Enum(_) | Type::Fsm(_) => format!("({})0", self.cty(t)),
-            _ => format!("({}){{0}}", self.cty(t)),
+            _ => format!("({}){}", self.cty(t), self.zero_braces(t)),
+        }
+    }
+
+    /// Fully braced, designated zero initializer (warning-free everywhere).
+    fn zero_braces(&self, t: &Type) -> String {
+        match t {
+            Type::Struct(i) => {
+                let (f, ft) = &self.p.structs[*i].fields[0];
+                format!("{{ .{} = {} }}", cident(f), self.zero_braces(ft))
+            }
+            Type::Array(e, _) => format!("{{ .data = {{ {} }} }}", self.zero_braces(e)),
+            Type::RingBuf(..) => "{ .head = 0u, .len = 0u }".into(),
+            Type::Option(_) => "{ .is_some = false }".into(),
+            Type::Result(..) => "{ .is_ok = false }".into(),
+            Type::Bool => "false".into(),
+            Type::Str => "\"\"".into(),
+            Type::Num(k, _) if k.is_float() => float_lit(0.0, *k),
+            _ => "0".into(),
         }
     }
 
@@ -529,7 +556,7 @@ impl<'a> Gen<'a> {
             ExprKind::Local(id) => self.local(*id),
             ExprKind::Const(id) => {
                 self.used_consts.insert(*id);
-                format!("ty_c_{}", self.p.consts[*id].name)
+                format!("tyk_{}", self.p.consts[*id].name)
             }
             ExprKind::Field(b, i) => {
                 let bs = self.expr(b);
@@ -554,7 +581,7 @@ impl<'a> Gen<'a> {
                             // fold literal negation
                             return format!("({})", int_lit(-v, *k));
                         }
-                        format!("{}({})", self.h(format!("ty_neg_{}", kind_name(*k))), xs)
+                        format!("{}({})", self.h(format!("tyrt_neg_{}", kind_name(*k))), xs)
                     }
                     _ => xs,
                 }
@@ -596,7 +623,7 @@ impl<'a> Gen<'a> {
                     Type::Bool => format!("({} ? 1.0 : 0.0)", xs),
                     _ => format!("(double)(int){}", xs),
                 };
-                format!("ty_trace({}, {})", c_str(tag), v)
+                format!("tyrt_trace({}, {})", c_str(tag), v)
             }
             ExprKind::Method(m, r, args) => self.method(*m, r, args, &e.ty),
             ExprKind::Convert(x, scale) => {
@@ -612,7 +639,7 @@ impl<'a> Gen<'a> {
                     format!("({} * {})", xs, float_lit(scale.to_f64(), k))
                 } else {
                     let f = scale.as_integer().unwrap_or(1);
-                    format!("{}({}, {})", self.h(format!("ty_mul_{}", kind_name(k))), xs, int_lit(f, k))
+                    format!("{}({}, {})", self.h(format!("tyrt_mul_{}", kind_name(k))), xs, int_lit(f, k))
                 }
             }
             ExprKind::Cast(x) => {
@@ -620,7 +647,7 @@ impl<'a> Gen<'a> {
                 match (&x.ty, &e.ty) {
                     (Type::Num(fk, _), Type::Num(tk, _)) => {
                         if fk.is_float() && tk.is_int() {
-                            format!("{}((double){})", self.h(format!("ty_f2i_{}", kind_name(*tk))), xs)
+                            format!("{}((double){})", self.h(format!("tyrt_f2i_{}", kind_name(*tk))), xs)
                         } else {
                             format!("(({}){})", kind_c(*tk), xs)
                         }
@@ -643,7 +670,7 @@ impl<'a> Gen<'a> {
             }
             ExprKind::ArrayRepeat(x, n) => {
                 if is_zero(x, self.p) {
-                    return format!("({}){{0}}", self.cty(&e.ty));
+                    return format!("({}){}", self.cty(&e.ty), self.zero_braces(&e.ty));
                 }
                 let v = self.expr(x);
                 let vt = self.temp(&x.ty, Some(v));
@@ -797,7 +824,7 @@ impl<'a> Gen<'a> {
                     _ => None,
                 };
                 if let Some(hn) = helper {
-                    let f = self.h(format!("ty_{}_{}", hn, n));
+                    let f = self.h(format!("tyrt_{}_{}", hn, n));
                     return if matches!(op, BinOp::Shl | BinOp::Shr) {
                         format!("{}({}, (uint32_t)({}))", f, a, b)
                     } else {
@@ -826,13 +853,13 @@ impl<'a> Gen<'a> {
                     self.uses_math = true;
                     format!("{}({})", mathf("fabs"), v[0])
                 } else {
-                    format!("{}({})", self.h(format!("ty_abs_{}", kind_name(k))), v[0])
+                    format!("{}({})", self.h(format!("tyrt_abs_{}", kind_name(k))), v[0])
                 }
             }
-            Builtin::Min => format!("{}({}, {})", self.h(format!("ty_min_{}", kind_name(k))), v[0], v[1]),
-            Builtin::Max => format!("{}({}, {})", self.h(format!("ty_max_{}", kind_name(k))), v[0], v[1]),
+            Builtin::Min => format!("{}({}, {})", self.h(format!("tyrt_min_{}", kind_name(k))), v[0], v[1]),
+            Builtin::Max => format!("{}({}, {})", self.h(format!("tyrt_max_{}", kind_name(k))), v[0], v[1]),
             Builtin::Clamp => {
-                format!("{}({}, {}, {})", self.h(format!("ty_clamp_{}", kind_name(k))), v[0], v[1], v[2])
+                format!("{}({}, {}, {})", self.h(format!("tyrt_clamp_{}", kind_name(k))), v[0], v[1], v[2])
             }
             Builtin::Sqrt | Builtin::Sin | Builtin::Cos | Builtin::Tan => {
                 self.uses_math = true;
@@ -936,7 +963,7 @@ impl<'a> Gen<'a> {
                     }
                     Type::Enum(_) | Type::Fsm(_) => {
                         fmt.push_str("%s");
-                        let f = self.h(format!("{}__name", self.cty(&a.ty)));
+                        let f = self.h(format!("tyrt_name__{}", self.mangle(&a.ty)));
                         cargs.push(format!("{}({})", f, v));
                     }
                     _ => {}
@@ -1214,6 +1241,11 @@ impl<'a> Gen<'a> {
         self.tmp = 0;
         self.used_names.clear();
         self.names.clear();
+        for g in &self.p.fns {
+            if g.is_extern {
+                self.used_names.insert(g.name.clone());
+            }
+        }
         for l in &f.locals {
             let base = cident(&l.name);
             let mut n = base.clone();
@@ -1365,42 +1397,47 @@ fn prelude() -> Vec<(String, String)> {
         let bits = k.size() * 8;
         let u = if bits == 64 { "uint64_t" } else { "uint32_t" };
         let m = bits - 1;
-        add(format!("ty_add_{n}"), format!("static inline {t} ty_add_{n}({t} a, {t} b) {{ return ({t})(({u})a + ({u})b); }}"));
-        add(format!("ty_sub_{n}"), format!("static inline {t} ty_sub_{n}({t} a, {t} b) {{ return ({t})(({u})a - ({u})b); }}"));
-        add(format!("ty_mul_{n}"), format!("static inline {t} ty_mul_{n}({t} a, {t} b) {{ return ({t})(({u})a * ({u})b); }}"));
-        add(format!("ty_neg_{n}"), format!("static inline {t} ty_neg_{n}({t} a) {{ return ({t})(({u})0 - ({u})a); }}"));
-        add(format!("ty_shl_{n}"), format!("static inline {t} ty_shl_{n}({t} a, uint32_t s) {{ return ({t})(({u})a << (s & {m}u)); }}"));
-        add(format!("ty_shr_{n}"), format!("static inline {t} ty_shr_{n}({t} a, uint32_t s) {{ return ({t})(a >> (s & {m}u)); }}"));
+        add(format!("tyrt_add_{n}"), format!("static inline {t} tyrt_add_{n}({t} a, {t} b) {{ return ({t})(({u})a + ({u})b); }}"));
+        add(format!("tyrt_sub_{n}"), format!("static inline {t} tyrt_sub_{n}({t} a, {t} b) {{ return ({t})(({u})a - ({u})b); }}"));
+        add(format!("tyrt_mul_{n}"), format!("static inline {t} tyrt_mul_{n}({t} a, {t} b) {{ return ({t})(({u})a * ({u})b); }}"));
+        add(format!("tyrt_neg_{n}"), format!("static inline {t} tyrt_neg_{n}({t} a) {{ return ({t})(({u})0 - ({u})a); }}"));
+        add(format!("tyrt_shl_{n}"), format!("static inline {t} tyrt_shl_{n}({t} a, uint32_t s) {{ return ({t})(({u})a << (s & {m}u)); }}"));
+        add(format!("tyrt_shr_{n}"), format!("static inline {t} tyrt_shr_{n}({t} a, uint32_t s) {{ return ({t})(a >> (s & {m}u)); }}"));
         if k.is_signed() {
             let min = format!("INT{}_MIN", bits);
             let max = format!("INT{}_MAX", bits);
             let lo = format!("{:.1}", -(2f64.powi(bits as i32 - 1)));
             let hi = format!("{:.1}", 2f64.powi(bits as i32 - 1) - if bits == 64 { 0.0 } else { 1.0 });
-            add(format!("ty_div_{n}"), format!("static inline {t} ty_div_{n}({t} a, {t} b) {{ if (b == 0) {{ return 0; }} if (a == {min} && b == -1) {{ return a; }} return ({t})(a / b); }}"));
-            add(format!("ty_rem_{n}"), format!("static inline {t} ty_rem_{n}({t} a, {t} b) {{ if (b == 0 || b == -1) {{ return 0; }} return ({t})(a % b); }}"));
-            add(format!("ty_abs_{n}"), format!("static inline {t} ty_abs_{n}({t} a) {{ return a < 0 ? ty_neg_{n}(a) : a; }}"));
-            add(format!("ty_f2i_{n}"), format!("static inline {t} ty_f2i_{n}(double x) {{ if (x != x) {{ return 0; }} if (x <= {lo}) {{ return {min}; }} if (x >= {hi}) {{ return {max}; }} return ({t})x; }}"));
+            add(format!("tyrt_div_{n}"), format!("static inline {t} tyrt_div_{n}({t} a, {t} b) {{ if (b == 0) {{ return 0; }} if (a == {min} && b == -1) {{ return a; }} return ({t})(a / b); }}"));
+            add(format!("tyrt_rem_{n}"), format!("static inline {t} tyrt_rem_{n}({t} a, {t} b) {{ if (b == 0 || b == -1) {{ return 0; }} return ({t})(a % b); }}"));
+            add(format!("tyrt_abs_{n}"), format!("static inline {t} tyrt_abs_{n}({t} a) {{ return a < 0 ? tyrt_neg_{n}(a) : a; }}"));
+            add(format!("tyrt_f2i_{n}"), format!("static inline {t} tyrt_f2i_{n}(double x) {{ if (x != x) {{ return 0; }} if (x <= {lo}) {{ return {min}; }} if (x >= {hi}) {{ return {max}; }} return ({t})x; }}"));
         } else {
             let max = format!("UINT{}_MAX", bits);
             let hi = format!("{:.1}", 2f64.powi(bits as i32) - if bits == 64 { 0.0 } else { 1.0 });
-            add(format!("ty_div_{n}"), format!("static inline {t} ty_div_{n}({t} a, {t} b) {{ return b == 0 ? 0 : ({t})(a / b); }}"));
-            add(format!("ty_rem_{n}"), format!("static inline {t} ty_rem_{n}({t} a, {t} b) {{ return b == 0 ? 0 : ({t})(a % b); }}"));
-            add(format!("ty_abs_{n}"), format!("static inline {t} ty_abs_{n}({t} a) {{ return a; }}"));
-            add(format!("ty_f2i_{n}"), format!("static inline {t} ty_f2i_{n}(double x) {{ if (!(x > 0.0)) {{ return 0; }} if (x >= {hi}) {{ return {max}; }} return ({t})x; }}"));
+            add(format!("tyrt_div_{n}"), format!("static inline {t} tyrt_div_{n}({t} a, {t} b) {{ return b == 0 ? 0 : ({t})(a / b); }}"));
+            add(format!("tyrt_rem_{n}"), format!("static inline {t} tyrt_rem_{n}({t} a, {t} b) {{ return b == 0 ? 0 : ({t})(a % b); }}"));
+            add(format!("tyrt_abs_{n}"), format!("static inline {t} tyrt_abs_{n}({t} a) {{ return a; }}"));
+            add(format!("tyrt_f2i_{n}"), format!("static inline {t} tyrt_f2i_{n}(double x) {{ if (!(x > 0.0)) {{ return 0; }} if (x >= {hi}) {{ return {max}; }} return ({t})x; }}"));
         }
     }
     for k in INT_KINDS.iter().copied().chain([NumKind::F32, NumKind::F64]) {
         let t = kind_c(k);
         let n = kind_name(k);
-        add(format!("ty_min_{n}"), format!("static inline {t} ty_min_{n}({t} a, {t} b) {{ return a < b ? a : b; }}"));
-        add(format!("ty_max_{n}"), format!("static inline {t} ty_max_{n}({t} a, {t} b) {{ return a > b ? a : b; }}"));
-        add(format!("ty_clamp_{n}"), format!("static inline {t} ty_clamp_{n}({t} x, {t} lo, {t} hi) {{ return x < lo ? lo : (x > hi ? hi : x); }}"));
+        add(format!("tyrt_min_{n}"), format!("static inline {t} tyrt_min_{n}({t} a, {t} b) {{ return a < b ? a : b; }}"));
+        add(format!("tyrt_max_{n}"), format!("static inline {t} tyrt_max_{n}({t} a, {t} b) {{ return a > b ? a : b; }}"));
+        add(format!("tyrt_clamp_{n}"), format!("static inline {t} tyrt_clamp_{n}({t} x, {t} lo, {t} hi) {{ return x < lo ? lo : (x > hi ? hi : x); }}"));
     }
     hs
 }
 
 /// Generate the complete C11 translation unit for a verified program.
 pub fn generate(p: &Program, opts: &CodegenOptions) -> String {
+    let (p, emit_main) = (p.clone(), opts.emit_main);
+    crate::driver::with_stack(move || generate_here(&p, &CodegenOptions { emit_main }))
+}
+
+fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
     let mut g = Gen {
         p,
         type_order: Vec::new(),
@@ -1459,12 +1496,12 @@ pub fn generate(p: &Program, opts: &CodegenOptions) -> String {
     if g.uses_trace {
         out.push_str(
             "/* ---- real-time trace ring: lock-free, fixed size, never blocks ---- */\n\
-             typedef struct ty_trace_rec { const char *tag; double value; } ty_trace_rec;\n\
-             ty_trace_rec ty_trace_ring[64];\n\
-             uint32_t ty_trace_head;\n\
-             static inline void ty_trace(const char *tag, double value) {\n    \
-             ty_trace_ring[ty_trace_head & 63u] = (ty_trace_rec){ .tag = tag, .value = value };\n    \
-             ty_trace_head++;\n\
+             typedef struct tyrt_trace_rec { const char *tag; double value; } tyrt_trace_rec;\n\
+             tyrt_trace_rec tyrt_trace_ring[64];\n\
+             uint32_t tyrt_trace_head;\n\
+             static inline void tyrt_trace(const char *tag, double value) {\n    \
+             tyrt_trace_ring[tyrt_trace_head & 63u] = (tyrt_trace_rec){ .tag = tag, .value = value };\n    \
+             tyrt_trace_head++;\n\
              #ifdef TY_TRACE_ECHO\n    \
              printf(\"[trace] %s = %g\\n\", tag, value);\n\
              #endif\n\
@@ -1475,7 +1512,7 @@ pub fn generate(p: &Program, opts: &CodegenOptions) -> String {
         out.push_str("/* ---- constants (folded at compile time) ---- */\n");
         for id in used {
             let c = &p.consts[id];
-            let _ = writeln!(out, "static const {} ty_c_{} = {};", g.cfield(&c.ty), c.name, const_init(&g, &c.value, &c.ty));
+            let _ = writeln!(out, "static const {} tyk_{} = {};", g.cfield(&c.ty), c.name, const_init(&g, &c.value, &c.ty));
         }
         out.push('\n');
     }

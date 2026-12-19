@@ -15,6 +15,9 @@ USAGE:
     tyc emit-c <file.ty> [-o out.c] [--header out.h] [--target T]
     tyc build  <file.ty> [-o exe] [--cc CC] [--link file.c]... [--cflag F]... [--target T]
     tyc run    <file.ty> [--cc CC] [--link file.c]... [--cflag F]... [--trace]
+    tyc stack-check <file.ty> [--cc CC] [--cflag F]...
+                     compare the frame model (target host) with the C compiler's
+                     -fstack-usage report for the generated code
     tyc parse  <file.ty>
     tyc explain <CODE>
     tyc --version
@@ -248,11 +251,102 @@ fn run() -> Result<(), ExitCode> {
                 }
             }
         }
+        "stack-check" => stack_check(a),
         other => {
             eprintln!("error: unknown command `{}`\n\n{}", other, USAGE);
             Err(ExitCode::from(2))
         }
     }
+}
+
+/// Cross-check the abstract frame model against the C compiler's own
+/// `-fstack-usage` numbers for the generated code (host target).
+fn stack_check(mut a: Args) -> Result<(), ExitCode> {
+    a.target = Target::HOST;
+    let an = load(&a)?;
+    let p = an.program.as_ref().unwrap();
+    let rt = an.rt.as_ref().unwrap();
+    let c = codegen::generate(p, &CodegenOptions { emit_main: false });
+    let dir = work_dir();
+    let c_path = dir.join("stack_check.c");
+    let o_path = dir.join("stack_check.o");
+    std::fs::write(&c_path, c).map_err(|_| ExitCode::from(2))?;
+    let status = Command::new(&a.cc)
+        .args(["-std=c11", "-O2", "-fstack-usage", "-c"])
+        .args(&a.cflags)
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&o_path)
+        .current_dir(&dir)
+        .status();
+    if !matches!(status, Ok(s) if s.success()) {
+        eprintln!("error: `{}` failed to compile the generated C with -fstack-usage", a.cc);
+        return Err(ExitCode::from(2));
+    }
+    let su = std::fs::read_to_string(dir.join("stack_check.su")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    // file:line:col:function<TAB>bytes<TAB>qualifiers
+    let mut cc_frame: std::collections::HashMap<String, (u64, String)> = Default::default();
+    for line in su.lines() {
+        let mut parts = line.split('\t');
+        let (Some(loc), Some(bytes), qual) = (parts.next(), parts.next(), parts.next().unwrap_or("")) else { continue };
+        let func = loc.rsplit(':').next().unwrap_or("").to_string();
+        if let Ok(b) = bytes.trim().parse::<u64>() {
+            cc_frame.insert(func, (b, qual.to_string()));
+        }
+    }
+    // worst-case depth with the compiler's frames over the same call DAG
+    fn cc_worst(
+        p: &tachyon::hir::Program,
+        rt: &tachyon::realtime::RtAnalysis,
+        cc: &std::collections::HashMap<String, (u64, String)>,
+        f: usize,
+        seen: &mut Vec<usize>,
+    ) -> Option<u64> {
+        let fd = &p.fns[f];
+        if fd.is_extern {
+            return fd.attrs.stack_max.map(|s| s.0);
+        }
+        if seen.contains(&f) {
+            return None;
+        }
+        seen.push(f);
+        let own = cc.get(&format!("ty_{}", fd.name)).map(|x| x.0)?;
+        let mut deepest = 0;
+        for c in &rt.calls[f] {
+            deepest = deepest.max(cc_worst(p, rt, cc, c.callee, seen)?);
+        }
+        seen.pop();
+        Some(own + deepest)
+    }
+    println!("stack check: frame model (target `host`) vs `{} -O2 -fstack-usage`", a.cc);
+    println!("{:<28} {:>9} {:>9} {:>10} {:>10}  status", "function", "model", "cc", "model-max", "cc-max");
+    let mut bad = false;
+    for e in &rt.stack {
+        let f = &p.fns[e.func];
+        if !f.attrs.realtime {
+            continue;
+        }
+        let (ccf, qual) = cc_frame.get(&format!("ty_{}", f.name)).cloned().unwrap_or((0, "inlined".into()));
+        let ccw = cc_worst(p, rt, &cc_frame, e.func, &mut Vec::new());
+        let mw = e.worst.unwrap_or(0);
+        let ok = ccw.is_some_and(|w| w <= mw) && qual.trim() == "static";
+        bad |= !ok;
+        println!(
+            "{:<28} {:>7} B {:>7} B {:>8} B {:>8}  {}",
+            f.name,
+            e.frame.total,
+            ccf,
+            mw,
+            ccw.map(|w| format!("{} B", w)).unwrap_or_else(|| "?".into()),
+            if ok { "ok (model is conservative)".to_string() } else { format!("CHECK ({})", qual.trim()) }
+        );
+    }
+    if bad {
+        eprintln!("warning: the compiler's stack usage exceeds the model for some functions");
+        return Err(ExitCode::from(1));
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {

@@ -177,6 +177,7 @@ impl<'a> Checker<'a> {
                     if self.declare_type(&e.name) {
                         let mut variants: Vec<String> = Vec::new();
                         for v in &e.variants {
+                            self.ident_ok(&v.name, v.span);
                             if variants.contains(&v.name) {
                                 self.err(Diagnostic::error(
                                     "E1002",
@@ -207,6 +208,7 @@ impl<'a> Checker<'a> {
                 }
                 ast::Item::Const(c) => {
                     self.no_attrs(&c.attrs, "const");
+                    self.ident_ok(&c.name.name, c.name.span);
                     if self.declare_value(&c.name) {
                         let idx = self.p.consts.len();
                         self.const_names.insert(c.name.name.clone(), idx);
@@ -221,11 +223,19 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ast::Item::Fn(f) => {
+                    self.ident_ok(&f.name.name, f.name.span);
                     if self.declare_value(&f.name) {
                         self.fn_names.insert(f.name.name.clone(), usize::MAX);
                     }
                 }
                 ast::Item::Extern(f) => {
+                    if f.name.name.starts_with("ty_") || f.name.name.starts_with("tyc_") || f.name.name.starts_with("tyk_") || f.name.name.starts_with("tyrt_") {
+                        self.err(Diagnostic::error(
+                            "E1008",
+                            f.name.span,
+                            format!("extern function `{}` uses a prefix reserved for compiler-generated C names", f.name.name),
+                        ));
+                    }
                     if self.declare_value(&f.name) {
                         self.fn_names.insert(f.name.name.clone(), usize::MAX);
                     }
@@ -241,6 +251,7 @@ impl<'a> Checker<'a> {
                 }
                 let mut fields: Vec<(String, Type)> = Vec::new();
                 for f in &s.fields {
+                    self.ident_ok(&f.name.name, f.name.span);
                     let ty = self.resolve_type(&f.ty);
                     if fields.iter().any(|(n, _)| *n == f.name.name) {
                         self.err(Diagnostic::error(
@@ -320,6 +331,16 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Reject identifiers reserved for the C back end (E1008).
+    pub(crate) fn ident_ok(&mut self, name: &str, span: Span) {
+        if name.contains("__") {
+            self.err(
+                Diagnostic::error("E1008", span, format!("identifier `{}` contains `__`, which is reserved", name))
+                    .note("double underscores are used by the compiler to build unique C names"),
+            );
+        }
+    }
+
     fn no_attrs(&mut self, attrs: &[ast::Attr], what: &str) {
         for a in attrs {
             self.err(Diagnostic::error(
@@ -331,6 +352,15 @@ impl<'a> Checker<'a> {
     }
 
     fn declare_type(&mut self, name: &ast::Ident) -> bool {
+        self.ident_ok(&name.name, name.span);
+        if self.fn_names.contains_key(&name.name) || self.const_names.contains_key(&name.name) {
+            self.err(Diagnostic::error(
+                "E1002",
+                name.span,
+                format!("the name `{}` is already used by a function or constant", name.name),
+            ));
+            return false;
+        }
         if RESERVED_TYPES.contains(&name.name.as_str()) {
             self.err(Diagnostic::error(
                 "E1002",
@@ -347,6 +377,14 @@ impl<'a> Checker<'a> {
     }
 
     fn declare_value(&mut self, name: &ast::Ident) -> bool {
+        if self.type_names.contains_key(&name.name) {
+            self.err(Diagnostic::error(
+                "E1002",
+                name.span,
+                format!("the name `{}` is already used by a type", name.name),
+            ));
+            return false;
+        }
         if RESERVED_VALUES.contains(&name.name.as_str()) {
             self.err(Diagnostic::error(
                 "E1002",
@@ -368,6 +406,7 @@ impl<'a> Checker<'a> {
         let mut spans = Vec::new();
         let mut decls: Vec<&ast::FsmStateDecl> = Vec::new();
         for s in &f.states {
+            self.ident_ok(&s.name.name, s.name.span);
             if states.contains(&s.name.name) {
                 self.err(Diagnostic::error(
                     "E4106",
@@ -1002,6 +1041,7 @@ impl<'a> Checker<'a> {
         let mut ps: Vec<ParamSig> = Vec::new();
         let mut locals = Vec::new();
         for p in params {
+            self.ident_ok(&p.name.name, p.name.span);
             let ty = self.resolve_type(&p.ty);
             if ps.iter().any(|q| q.name == p.name.name) {
                 self.err(Diagnostic::error(
@@ -1185,6 +1225,7 @@ impl<'a> Checker<'a> {
 
     // ================================================================ locals
     pub(crate) fn declare(&mut self, name: &str, ty: Type, mutable: bool, kind: LocalKind, span: Span) -> usize {
+        self.ident_ok(name, span);
         let id = self.fx.locals.len();
         self.fx.locals.push(Local { name: name.to_string(), ty, mutable, by_ref: false, kind, span });
         self.fx.scopes.last_mut().unwrap().insert(name.to_string(), id);

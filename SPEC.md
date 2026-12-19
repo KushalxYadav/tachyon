@@ -286,15 +286,22 @@ for the selected target (`--target cortex-m` default, or `host`):
 frame(f) = round_up(overhead + Σ slots, stack_align)
 slots    = every parameter (mut params = one pointer), every `let`,
            pattern binding, `for` variable and its bound, `loop(max)`
-           counter, and every compiler temporary — each aligned to its
-           natural alignment, with NO slot reuse
+           counter, every compiler temporary, every aggregate-typed call
+           result, and the function's own aggregate return value — each
+           aligned to its natural alignment, with NO slot reuse
 worst(f) = frame(f) + max(worst(callee) for callee in calls(f))
 ```
 
 | Target | pointer | f64/i64 align | overhead (return addr + frame ptr) | stack align |
 |---|---|---|---|---|
-| `cortex-m` | 4 | 8 | 8 | 8 |
-| `host` (x86-64/AArch64) | 8 | 8 | 16 | 16 |
+| `cortex-m` | 4 | 8 | 40 (`push {r4-r11, lr}` + pad) | 8 |
+| `host` (x86-64/AArch64) | 8 | 8 | 64 (return address + callee-saved GPRs) | 16 |
+
+The model is deliberately conservative and is *checked against reality*:
+`tyc stack-check file.ty` compiles the generated C with `-O2 -fstack-usage`
+and verifies, per function and along every worst-case chain, that the C
+compiler's actual frames never exceed the model (the test suite does this for
+every example and run test).
 
 Builtin math has a fixed model cost (`sin/cos/tan/atan2`: 32 bytes;
 everything else is inlined: 0). `tyc check --stack-report` prints the

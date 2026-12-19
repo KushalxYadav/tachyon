@@ -107,3 +107,38 @@ fn examples_compile() {
         panic!("{}", failures.join("\n"));
     }
 }
+
+/// The abstract frame model must dominate the real C compiler frames.
+#[test]
+fn stack_model_is_conservative() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tyc = env!("CARGO_BIN_EXE_tyc");
+    let mut compilers = vec!["cc".to_string()];
+    if Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        compilers.push("clang".into());
+    }
+    let mut failures = Vec::new();
+    for dir in ["examples", "tests/run"] {
+        for e in std::fs::read_dir(root.join(dir)).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("ty") {
+                continue;
+            }
+            for cc in &compilers {
+                let out = Command::new(tyc).args(["stack-check", "--cc", cc]).arg(&path).output().unwrap();
+                if !out.status.success() {
+                    failures.push(format!(
+                        "{} ({}):\n{}{}",
+                        path.display(),
+                        cc,
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+            }
+        }
+    }
+    if !failures.is_empty() {
+        panic!("{}", failures.join("\n"));
+    }
+}

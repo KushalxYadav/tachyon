@@ -64,7 +64,13 @@ struct Collect<'a> {
 impl<'a> Collect<'a> {
     fn expr(&mut self, e: &Expr) {
         match &e.kind {
-            ExprKind::Call(fid, _) => self.calls.push(CallSite { callee: *fid, span: e.span }),
+            ExprKind::Call(fid, _) => {
+                self.calls.push(CallSite { callee: *fid, span: e.span });
+                // aggregate results are materialised in the caller's frame
+                if e.ty.is_aggregate() {
+                    self.temps.push(e.ty.clone());
+                }
+            }
             ExprKind::Print { .. } => self.prints.push(e.span),
             ExprKind::Builtin(b, _) => self.builtin_cost = self.builtin_cost.max(b.stack_cost()),
             ExprKind::Match(s, _) => {
@@ -503,6 +509,11 @@ fn frame_of(prog: &Program, f: &FnDef, temps: &[Type], builtin_cost: u64, target
         } else {
             locals += slot(&mut off, s, a);
         }
+    }
+    // the function's own aggregate return value is built in a frame slot
+    if f.ret.is_aggregate() {
+        let (s, a) = prog.layout(&f.ret, target);
+        tmp += slot(&mut off, s, a);
     }
     for t in temps {
         let (s, a) = prog.layout(t, target);

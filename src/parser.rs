@@ -9,20 +9,46 @@ use crate::lexer::{Tok, Token};
 
 type PResult<T> = Result<T, ()>;
 
+/// Maximum syntactic nesting depth; bounds recursion in every later pass.
+pub const MAX_DEPTH: u32 = 256;
+
 pub struct Parser<'d> {
     toks: Vec<Token>,
     pos: usize,
     diags: &'d mut Diags,
     no_struct: bool,
+    depth: u32,
+    depth_reported: bool,
 }
 
 pub fn parse(toks: Vec<Token>, diags: &mut Diags) -> Program {
-    let mut p = Parser { toks, pos: 0, diags, no_struct: false };
+    let mut p = Parser { toks, pos: 0, diags, no_struct: false, depth: 0, depth_reported: false };
     p.program()
 }
 
 impl<'d> Parser<'d> {
     // ---------------------------------------------------------------- utils
+    fn enter(&mut self) -> PResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            self.depth -= 1;
+            if !self.depth_reported {
+                self.depth_reported = true;
+                let sp = self.span();
+                self.diags.push(Diagnostic::error(
+                    "E0101",
+                    sp,
+                    format!("nesting is too deep (limit {} levels)", MAX_DEPTH),
+                ));
+            }
+            // skip the rest of the input: recovery inside a pathological
+            // nest would only produce cascading errors
+            self.pos = self.toks.len() - 1;
+            return Err(());
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> &Tok {
         &self.toks[self.pos].tok
     }
@@ -330,6 +356,14 @@ impl<'d> Parser<'d> {
 
     // ---------------------------------------------------------------- types
     fn ty(&mut self) -> PResult<TypeExpr> {
+        let saved = self.depth;
+        self.enter()?;
+        let r = self.ty_inner();
+        self.depth = saved;
+        r
+    }
+
+    fn ty_inner(&mut self) -> PResult<TypeExpr> {
         let lo = self.span();
         if self.eat(&Tok::LParen) {
             self.expect(Tok::RParen)?;
@@ -363,8 +397,18 @@ impl<'d> Parser<'d> {
     }
 
     fn unit_expr(&mut self) -> PResult<UnitExpr> {
+        let saved = self.depth;
+        let r = self.unit_expr_inner();
+        self.depth = saved;
+        r
+    }
+
+    fn unit_expr_inner(&mut self) -> PResult<UnitExpr> {
         let mut lhs = self.unit_pow()?;
         loop {
+            if matches!(self.peek(), Tok::Star | Tok::Slash) {
+                self.enter()?;
+            }
             let mul = if self.at(&Tok::Star) {
                 true
             } else if self.at(&Tok::Slash) {
@@ -386,6 +430,14 @@ impl<'d> Parser<'d> {
     }
 
     fn unit_pow(&mut self) -> PResult<UnitExpr> {
+        let saved = self.depth;
+        self.enter()?;
+        let r = self.unit_pow_inner();
+        self.depth = saved;
+        r
+    }
+
+    fn unit_pow_inner(&mut self) -> PResult<UnitExpr> {
         let atom = self.unit_atom()?;
         if self.eat(&Tok::Caret) {
             let neg = self.eat(&Tok::Minus);
@@ -428,6 +480,14 @@ impl<'d> Parser<'d> {
 
     // ---------------------------------------------------------------- blocks & statements
     fn block(&mut self) -> PResult<Block> {
+        let saved = self.depth;
+        self.enter()?;
+        let r = self.block_inner();
+        self.depth = saved;
+        r
+    }
+
+    fn block_inner(&mut self) -> PResult<Block> {
         let lo = self.expect(Tok::LBrace)?;
         let saved = self.no_struct;
         self.no_struct = false;
@@ -616,11 +676,19 @@ impl<'d> Parser<'d> {
     }
 
     fn binary(&mut self, min_prec: u8) -> PResult<Expr> {
+        let saved = self.depth;
+        let r = self.binary_inner(min_prec);
+        self.depth = saved;
+        r
+    }
+
+    fn binary_inner(&mut self, min_prec: u8) -> PResult<Expr> {
         let mut lhs = self.cast()?;
         while let Some((op, prec, ntok)) = self.binop() {
             if prec < min_prec {
                 break;
             }
+            self.enter()?;
             for _ in 0..ntok {
                 self.bump();
             }
@@ -632,8 +700,16 @@ impl<'d> Parser<'d> {
     }
 
     fn cast(&mut self) -> PResult<Expr> {
+        let saved = self.depth;
+        let r = self.cast_inner();
+        self.depth = saved;
+        r
+    }
+
+    fn cast_inner(&mut self) -> PResult<Expr> {
         let mut e = self.unary()?;
         while self.eat(&Tok::As) {
+            self.enter()?;
             let ty = self.ty()?;
             let span = e.span.to(ty.span);
             e = Expr { kind: ExprKind::Cast(Box::new(e), ty), span };
@@ -642,6 +718,14 @@ impl<'d> Parser<'d> {
     }
 
     fn unary(&mut self) -> PResult<Expr> {
+        let saved = self.depth;
+        self.enter()?;
+        let r = self.unary_inner();
+        self.depth = saved;
+        r
+    }
+
+    fn unary_inner(&mut self) -> PResult<Expr> {
         let lo = self.span();
         let op = match self.peek() {
             Tok::Minus => Some(UnOp::Neg),
@@ -677,8 +761,18 @@ impl<'d> Parser<'d> {
     }
 
     fn postfix(&mut self) -> PResult<Expr> {
+        let saved = self.depth;
+        let r = self.postfix_inner();
+        self.depth = saved;
+        r
+    }
+
+    fn postfix_inner(&mut self) -> PResult<Expr> {
         let mut e = self.primary()?;
         loop {
+            if matches!(self.peek(), Tok::LParen | Tok::Dot | Tok::LBracket | Tok::Question) {
+                self.enter()?;
+            }
             match self.peek() {
                 Tok::LParen => {
                     let args = self.call_args()?;
@@ -890,6 +984,13 @@ impl<'d> Parser<'d> {
     }
 
     fn if_expr(&mut self) -> PResult<Expr> {
+        let saved = self.depth;
+        let r = self.enter().and_then(|_| self.if_expr_inner());
+        self.depth = saved;
+        r
+    }
+
+    fn if_expr_inner(&mut self) -> PResult<Expr> {
         let lo = self.expect(Tok::If)?;
         let cond = self.expr_no_struct()?;
         let then = self.block()?;
@@ -907,6 +1008,14 @@ impl<'d> Parser<'d> {
     }
 
     fn pattern(&mut self) -> PResult<Pattern> {
+        let saved = self.depth;
+        self.enter()?;
+        let r = self.pattern_inner();
+        self.depth = saved;
+        r
+    }
+
+    fn pattern_inner(&mut self) -> PResult<Pattern> {
         let lo = self.span();
         match self.peek().clone() {
             Tok::Ident(n) if n == "_" => {
