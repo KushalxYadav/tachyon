@@ -1,0 +1,32 @@
+extern "C" fn untrusted_log(v: f32);
+@realtime @stack_max(32) extern "C" fn hal_read_baro() -> f32[Pa];
+
+fn helper(x: f32) -> f32 { return x * 2.0; }
+
+@realtime
+fn rt_helper(x: f32) -> f32 { return x * 2.0; }
+
+@realtime
+fn control(x: f32, n: i32) -> f32 {
+    let a = helper(x); //~ E4002
+    let b = rt_helper(x);
+    untrusted_log(x); //~ E4004
+    let p = hal_read_baro();
+    println("x = {}", x); //~ E4004
+    trace("x", x);
+    let mut acc: f32 = 0.0;
+    while acc < 10.0 { acc = acc + 1.0; } //~ E4003
+    loop { break; } //~ E4003
+    for i in 0..n { acc = acc + 1.0; } //~ E4003
+    for i in 0..16 { acc = acc + 1.0; }
+    loop(max = 8) { acc = acc + 1.0; if acc > 3.0 { break; } }
+    return acc + a + b;
+}
+
+// Non-real-time code may do all of the above.
+fn background(n: i32) {
+    let mut i = 0;
+    while i < n { i = i + 1; }
+    println("done {}", i);
+    untrusted_log(1.0);
+}

@@ -1,0 +1,54 @@
+// Complementary-filter pitch estimator over a (simulated) IMU HAL.
+// Demonstrates trusted FFI with declared stack cost, RingBuf smoothing,
+// angle units (rad vs deg) and Result-based sensor fault handling.
+
+const ALPHA: f32 = 0.98;
+const DT: f32[s] = 2.5[ms].to[s]();          // 400 Hz
+const MAX_ACCEL: f32[m/s^2] = 4.0 * 9.81[m/s^2];
+
+// Trusted HAL entry points (implemented in C: see imu_attitude.c).
+@realtime @stack_max(32) extern "C" fn hal_accel_x() -> f32[m/s^2];
+@realtime @stack_max(32) extern "C" fn hal_accel_z() -> f32[m/s^2];
+@realtime @stack_max(32) extern "C" fn hal_gyro_y() -> f32[deg/s];
+
+enum ImuFault { Saturated }
+
+struct Attitude {
+    pitch: f32[rad],
+    ax: RingBuf<f32[m/s^2], 8>,
+    az: RingBuf<f32[m/s^2], 8>,
+    faults: i32,
+}
+
+@realtime
+fn read_accel() -> Result<f32[m/s^2], ImuFault> {
+    let ax = hal_accel_x();
+    if abs(ax) > MAX_ACCEL { return Err(ImuFault::Saturated); }
+    return Ok(ax);
+}
+
+@task(rate = 400[Hz])
+@stack_max(512)
+fn estimate(mut att: Attitude) {
+    match read_accel() {
+        Ok(ax) => att.ax.push(ax),
+        Err(_) => att.faults = att.faults + 1,
+    }
+    att.az.push(hal_accel_z());
+    // gyro integration: deg/s * s = deg, converted explicitly to rad
+    let gyro_pitch: f32[rad] = att.pitch + (hal_gyro_y() * DT).to[rad]();
+    let ax_avg = att.ax.average().unwrap_or(0.0[m/s^2]);
+    let az_avg = att.az.average().unwrap_or(9.81[m/s^2]);
+    let accel_pitch: f32[rad] = atan2(ax_avg, az_avg);
+    att.pitch = ALPHA * gyro_pitch + (1.0 - ALPHA) * accel_pitch;
+}
+
+fn main() {
+    let mut att = Attitude { pitch: 0.0[rad], ax: RingBuf::new(), az: RingBuf::new(), faults: 0 };
+    for i in 0..2000 {
+        estimate(mut att);
+        if i % 400 == 399 {
+            println("t={} pitch={} faults={}", ((i + 1) as f32) * DT, att.pitch.to[deg](), att.faults);
+        }
+    }
+}

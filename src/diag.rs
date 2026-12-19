@@ -1,0 +1,280 @@
+//! Source spans, diagnostics and rustc-style rendering.
+
+use std::fmt::Write as _;
+
+/// A half-open byte range `[lo, hi)` into the source text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+pub struct Span {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl Span {
+    pub const DUMMY: Span = Span { lo: 0, hi: 0 };
+
+    pub fn new(lo: usize, hi: usize) -> Span {
+        Span { lo: lo as u32, hi: hi as u32 }
+    }
+
+    /// Smallest span covering both `self` and `other`.
+    pub fn to(self, other: Span) -> Span {
+        Span { lo: self.lo.min(other.lo), hi: self.hi.max(other.hi) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+/// A single compiler diagnostic with a stable error code.
+#[derive(Clone, Debug)]
+pub struct Diagnostic {
+    pub severity: Severity,
+    pub code: &'static str,
+    pub message: String,
+    pub span: Span,
+    pub label: Option<String>,
+    pub secondary: Vec<(Span, String)>,
+    pub notes: Vec<String>,
+    pub help: Vec<String>,
+}
+
+impl Diagnostic {
+    pub fn error(code: &'static str, span: Span, message: impl Into<String>) -> Diagnostic {
+        Diagnostic {
+            severity: Severity::Error,
+            code,
+            message: message.into(),
+            span,
+            label: None,
+            secondary: Vec::new(),
+            notes: Vec::new(),
+            help: Vec::new(),
+        }
+    }
+
+    pub fn warning(code: &'static str, span: Span, message: impl Into<String>) -> Diagnostic {
+        let mut d = Diagnostic::error(code, span, message);
+        d.severity = Severity::Warning;
+        d
+    }
+
+    pub fn label(mut self, l: impl Into<String>) -> Self {
+        self.label = Some(l.into());
+        self
+    }
+
+    pub fn secondary(mut self, span: Span, l: impl Into<String>) -> Self {
+        self.secondary.push((span, l.into()));
+        self
+    }
+
+    pub fn note(mut self, n: impl Into<String>) -> Self {
+        self.notes.push(n.into());
+        self
+    }
+
+    pub fn help(mut self, h: impl Into<String>) -> Self {
+        self.help.push(h.into());
+        self
+    }
+}
+
+/// Accumulates diagnostics across compiler passes.
+#[derive(Default, Debug)]
+pub struct Diags {
+    pub items: Vec<Diagnostic>,
+}
+
+impl Diags {
+    pub fn new() -> Diags {
+        Diags::default()
+    }
+
+    pub fn push(&mut self, d: Diagnostic) {
+        self.items.push(d);
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.items.iter().any(|d| d.severity == Severity::Error)
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.items.iter().filter(|d| d.severity == Severity::Error).count()
+    }
+
+    /// Sort diagnostics by source position (stable for equal positions).
+    pub fn sort(&mut self) {
+        self.items.sort_by_key(|d| (d.span.lo, d.span.hi));
+    }
+}
+
+/// A source file with a precomputed line table.
+#[derive(Debug, Clone)]
+pub struct SourceFile {
+    pub name: String,
+    pub text: String,
+    line_starts: Vec<usize>,
+}
+
+impl SourceFile {
+    pub fn new(name: impl Into<String>, text: impl Into<String>) -> SourceFile {
+        let text = text.into();
+        let mut line_starts = vec![0];
+        for (i, b) in text.bytes().enumerate() {
+            if b == b'\n' {
+                line_starts.push(i + 1);
+            }
+        }
+        SourceFile { name: name.into(), text, line_starts }
+    }
+
+    /// 1-based (line, column) of a byte offset. Columns count characters.
+    pub fn line_col(&self, pos: u32) -> (usize, usize) {
+        let pos = (pos as usize).min(self.text.len());
+        let line = match self.line_starts.binary_search(&pos) {
+            Ok(l) => l,
+            Err(l) => l - 1,
+        };
+        let start = self.line_starts[line];
+        let col = self.text[start..pos].chars().count() + 1;
+        (line + 1, col)
+    }
+
+    /// Text of a 1-based line, without its trailing newline.
+    pub fn line_text(&self, line: usize) -> &str {
+        let start = self.line_starts[line - 1];
+        let end = if line < self.line_starts.len() { self.line_starts[line] } else { self.text.len() };
+        self.text[start..end].trim_end_matches(['\n', '\r'])
+    }
+
+    /// Column range (1-based start, width) of a span clipped to its first line.
+    fn columns(&self, span: Span) -> (usize, usize, usize) {
+        let (line, col) = self.line_col(span.lo);
+        let (end_line, end_col) = self.line_col(span.hi);
+        let text = self.line_text(line);
+        let width = if end_line == line {
+            end_col.saturating_sub(col).max(1)
+        } else {
+            (text.chars().count() + 1).saturating_sub(col).max(1)
+        };
+        (line, col, width)
+    }
+
+    /// One source line followed by one underline row per (span, marker, label).
+    fn snippet(&self, out: &mut String, marks: &[(Span, char, Option<&str>)], gutter: usize) {
+        let line = self.line_col(marks[0].0.lo).0;
+        let text = self.line_text(line);
+        let _ = writeln!(out, "{:>gutter$} |", "");
+        let _ = writeln!(out, "{:>gutter$} | {}", line, text);
+        for (span, marker, label) in marks {
+            let (_, col, width) = self.columns(*span);
+            let pad: String = text.chars().take(col - 1).map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
+            let m: String = std::iter::repeat_n(*marker, width).collect();
+            match label {
+                Some(l) if !l.is_empty() => {
+                    let _ = writeln!(out, "{:>gutter$} | {}{} {}", "", pad, m, l);
+                }
+                _ => {
+                    let _ = writeln!(out, "{:>gutter$} | {}{}", "", pad, m);
+                }
+            }
+        }
+    }
+
+    /// Render a diagnostic in a rustc-like human readable format.
+    pub fn render(&self, d: &Diagnostic) -> String {
+        let mut out = String::new();
+        let kind = match d.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        };
+        let _ = writeln!(out, "{}[{}]: {}", kind, d.code, d.message);
+        let (line, col) = self.line_col(d.span.lo);
+        let mut max_line = line;
+        for (s, _) in &d.secondary {
+            max_line = max_line.max(self.line_col(s.lo).0);
+        }
+        let gutter = max_line.to_string().len();
+        let _ = writeln!(out, "{:>gutter$}--> {}:{}:{}", "", self.name, line, col);
+        // labels on the primary line share its snippet; others get their own
+        let mut marks: Vec<(Span, char, Option<&str>)> = vec![(d.span, '^', d.label.as_deref())];
+        let mut others = Vec::new();
+        for (s, l) in &d.secondary {
+            if self.line_col(s.lo).0 == line && *s != d.span {
+                marks.push((*s, '-', Some(l.as_str())));
+            } else if self.line_col(s.lo).0 != line {
+                others.push((*s, l.as_str()));
+            }
+        }
+        self.snippet(&mut out, &marks, gutter);
+        for (s, l) in others {
+            let (sl, sc) = self.line_col(s.lo);
+            let _ = writeln!(out, "{:>gutter$}::: {}:{}:{}", "", self.name, sl, sc);
+            self.snippet(&mut out, &[(s, '-', Some(l))], gutter);
+        }
+        if !d.notes.is_empty() || !d.help.is_empty() {
+            let _ = writeln!(out, "{:>gutter$} |", "");
+        }
+        for n in &d.notes {
+            let mut lines = n.lines();
+            if let Some(first) = lines.next() {
+                let _ = writeln!(out, "{:>gutter$} = note: {}", "", first);
+            }
+            for rest in lines {
+                let _ = writeln!(out, "{:>gutter$}         {}", "", rest);
+            }
+        }
+        for h in &d.help {
+            let _ = writeln!(out, "{:>gutter$} = help: {}", "", h);
+        }
+        out
+    }
+
+    /// Render all diagnostics followed by a summary line.
+    pub fn render_all(&self, diags: &Diags) -> String {
+        let mut out = String::new();
+        for d in &diags.items {
+            out.push_str(&self.render(d));
+            out.push('\n');
+        }
+        let n = diags.error_count();
+        if n > 0 {
+            let _ = writeln!(
+                out,
+                "error: could not compile `{}` due to {} previous error{}",
+                self.name,
+                n,
+                if n == 1 { "" } else { "s" }
+            );
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_col_basic() {
+        let f = SourceFile::new("t.ty", "ab\ncde\n\nf");
+        assert_eq!(f.line_col(0), (1, 1));
+        assert_eq!(f.line_col(3), (2, 1));
+        assert_eq!(f.line_col(5), (2, 3));
+        assert_eq!(f.line_col(8), (4, 1));
+        assert_eq!(f.line_text(2), "cde");
+    }
+
+    #[test]
+    fn render_has_code_and_location() {
+        let f = SourceFile::new("t.ty", "let x = a + b;\n");
+        let d = Diagnostic::error("E2002", Span::new(8, 13), "unit mismatch").label("here");
+        let r = f.render(&d);
+        assert!(r.contains("error[E2002]: unit mismatch"));
+        assert!(r.contains("t.ty:1:9"));
+        assert!(r.contains("^^^^^ here"));
+    }
+}

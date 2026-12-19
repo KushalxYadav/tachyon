@@ -1,0 +1,34 @@
+struct State { a: f32, b: f32 }
+
+fn swap(mut x: f32, mut y: f32) {
+    let t = x;
+    x = y;
+    y = t;
+}
+
+fn update(mut s: State, v: f32) { s.a = v; }
+fn read(s: State) -> f32 { return s.a; }
+
+fn f() {
+    let mut a: f32 = 1.0;
+    let mut b: f32 = 2.0;
+    swap(mut a, mut b);
+    swap(mut a, mut a); //~ E3001
+    let mut s = State { a: 1.0, b: 2.0 };
+    update(mut s, s.a); //~ E3001
+    update(mut s, 3.0);
+    swap(mut s.a, mut s.b);
+    swap(mut s.a, mut s.a); //~ E3001
+    update(s, 1.0); //~ E3003
+    let v = read(mut s); //~ E3003
+    let imm = State { a: 0.0, b: 0.0 };
+    update(mut imm, 1.0); //~ E3002
+    imm.a = 2.0; //~ E3002
+    let k = 1;
+    k = 2; //~ E3002
+    3 = 4; //~ E3006
+}
+
+fn param_imm(p: State) {
+    p.a = 1.0; //~ E3002
+}

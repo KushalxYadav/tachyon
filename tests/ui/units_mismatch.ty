@@ -1,0 +1,11 @@
+// E2002: operands of + - and comparisons need identical dimension AND scale.
+fn f(a: f32[m], b: f32[cm], t: f32[s]) -> f32[m] {
+    let x = a + b; //~ E2002
+    let y = a - t; //~ E2002
+    if a < b { } //~ E2002
+    let ok: f32[m] = a + b.to[m]();
+    let z = 1.0[m] + 50.0[cm]; //~ E2002
+    let w = a + 2.0; //~ E2002
+    let m: f32[m] = clamp(a, 0.0[m], 10.0[cm]); //~ E2002
+    return ok;
+}

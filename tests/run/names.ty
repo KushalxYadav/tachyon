@@ -1,0 +1,21 @@
+// Identifiers that would clash with C keywords, libc names, macros, extern
+// functions or the compiler's own prefixes must still compile and run.
+struct Option_i32 { value: i32 }          // vs monomorphised Option<i32>
+struct S { int: i32, X: i32, _hidden: i32 }
+enum Mode { name, Idle }                  // variant called `name`
+extern "C" fn host_counter() -> i32;
+
+fn add_i32(a: i32, b: i32) -> i32 { return a + b; }
+
+fn main() {
+    let o = Option_i32 { value: 1 };
+    let real: Option<i32> = Some(2);
+    let s = S { int: 3, X: 4, _hidden: 5 };
+    let INT32_MIN = 6;
+    let tyrt_add_i32 = 7;
+    let host_counter_v = host_counter();
+    let NULL = 8;
+    let m = Mode::name;
+    println("{} {} {} {} {} {} {} {} {} {}", o.value, real.unwrap_or(0), s.int, s.X, s._hidden, INT32_MIN, tyrt_add_i32, NULL, host_counter_v, m);
+    println("{}", add_i32(INT32_MIN, NULL));
+}

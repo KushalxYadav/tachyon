@@ -1,0 +1,21 @@
+fsm Bad1 initial(A) {
+    state A -> B;
+    state B -> A;
+    state C -> A;  //~ E4102
+}
+
+fsm Bad2 initial(A) {
+    state A -> B;
+    state B;       //~ E4103
+}
+
+fsm Ok1 initial(A) {
+    state A -> B;
+    terminal state B;
+}
+
+fsm Bad3 initial(Start) { //~ E4106
+    state A -> Bogus; //~ E4106
+    state A -> A; //~ E4106
+    terminal state T -> A; //~ E4106 //~ E4102
+}

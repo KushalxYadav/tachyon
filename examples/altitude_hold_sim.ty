@@ -1,0 +1,124 @@
+// Closed-loop altitude-hold simulation: verified FSM + unit-checked PID +
+// statically budgeted 100 Hz control task. Run with `tyc run`.
+
+const GRAVITY: f32[m/s^2] = 9.81[m/s^2];
+const MAX_THRUST: f32[m/s^2] = 24.0[m/s^2];
+const DT: f32[s] = 10.0[ms].to[s]();
+const TARGET: f32[m] = 10.0[m];
+
+struct PidController {
+    kp: f32[1/s^2],
+    ki: f32[1/s^3],
+    kd: f32[1/s],
+    integral: f32[m*s],
+    prev_error: f32[m],
+}
+
+fsm FlightMode initial(Idle) {
+    state Idle     -> Armed;
+    state Armed    -> Takeoff | Idle;
+    state Takeoff  -> Hover | Failsafe;
+    state Hover    -> Land | Failsafe;
+    state Land     -> Idle | Failsafe;
+    state Failsafe -> Idle;
+}
+
+struct Vehicle {
+    mode: FlightMode,
+    pid: PidController,
+    alt: f32[m],
+    vel: f32[m/s],
+    hover_ticks: i32,
+}
+
+@realtime
+@stack_max(256)
+fn compute_vertical_accel(
+    mut pid: PidController,
+    target_alt: f32[m],
+    current_alt: f32[m],
+    dt: f32[s]
+) -> f32[m/s^2] {
+    let err: f32[m] = target_alt - current_alt;
+    pid.integral = clamp(pid.integral + err * dt, -10.0[m*s], 10.0[m*s]);
+    let deriv: f32[m/s] = (err - pid.prev_error) / dt;
+    pid.prev_error = err;
+
+    let command: f32[m/s^2] =
+        (pid.kp * err) +
+        (pid.ki * pid.integral) +
+        (pid.kd * deriv) +
+        GRAVITY;
+
+    return clamp(command, 0.0[m/s^2], MAX_THRUST);
+}
+
+// The 100 Hz control loop. `@task` implies `@realtime`; the stack budget is
+// proven over the whole call DAG (this task + the PID).
+@task(rate = 100[Hz])
+@stack_max(384)
+fn control(mut v: Vehicle) {
+    let mut thrust: f32[m/s^2] = 0.0[m/s^2];
+    match v.mode {
+        Idle => v.mode -> Armed,
+        Armed => {
+            v.pid.prev_error = TARGET - v.alt;
+            v.mode -> Takeoff;
+        }
+        Takeoff => {
+            thrust = compute_vertical_accel(mut v.pid, TARGET, v.alt, DT);
+            if abs(v.alt - TARGET) < 0.2[m] && abs(v.vel) < 0.2[m/s] {
+                v.mode -> Hover;
+            }
+        }
+        Hover => {
+            thrust = compute_vertical_accel(mut v.pid, TARGET, v.alt, DT);
+            v.hover_ticks = v.hover_ticks + 1;
+            if v.hover_ticks >= 100 { v.mode -> Land; }
+        }
+        Land => {
+            thrust = compute_vertical_accel(mut v.pid, 0.0[m], v.alt, DT);
+            if v.alt < 0.05[m] { v.mode -> Idle; }
+        }
+        Failsafe => v.mode -> Idle,
+    }
+    // rigid-body vertical dynamics (semi-implicit Euler)
+    let accel: f32[m/s^2] = thrust - GRAVITY;
+    let on_ground = v.alt <= 0.0[m] && accel < 0.0[m/s^2];
+    if on_ground {
+        v.vel = 0.0[m/s];
+        v.alt = 0.0[m];
+    } else {
+        v.vel = v.vel + accel * DT;
+        v.alt = max(v.alt + v.vel * DT, 0.0[m]);
+    }
+    trace("alt", v.alt);
+}
+
+fn main() {
+    let mut v = Vehicle {
+        mode: FlightMode::new(),
+        pid: PidController {
+            kp: 4.0[1/s^2],
+            ki: 0.1[1/s^3],
+            kd: 3.0[1/s],
+            integral: 0.0[m*s],
+            prev_error: 0.0[m],
+        },
+        alt: 0.0[m],
+        vel: 0.0[m/s],
+        hover_ticks: 0,
+    };
+    for tick in 0..2000 {
+        let before = v.mode;
+        control(mut v);
+        if v.mode != before || tick % 100 == 0 {
+            let t: f32[s] = (tick as f32) * DT;
+            println("t={} mode={} alt={} vel={}", t, v.mode, v.alt, v.vel);
+        }
+        if v.mode == FlightMode::Idle && tick > 10 {
+            println("landed after {} ticks", tick);
+            return;
+        }
+    }
+}

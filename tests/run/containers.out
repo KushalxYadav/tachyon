@@ -1,0 +1,10 @@
+empty: true avg none: true
+len 4 cap 4 full true
+oldest 2 m/s^2 latest 5 m/s^2
+avg 3.5 m/s^2
+get(9) = None
+cleared len 0
+sum 24
+set true false -> 50
+get 2 -1
+rep 0 3

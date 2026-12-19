@@ -1,0 +1,11 @@
+9 5 14 3 1
+div0 = 0 rem0 = 0
+wrap = -2147483648
+neg i8 = -128
+u8 wrap = 4
+shifts 16 -4
+bits 8 15 9
+float 10 1.5
+cast 3 -2147483648 255
+bool true false
+abs 5 2.5 min 3 max 3.5 clamp 10

@@ -1,0 +1,204 @@
+# Tachyon error index
+
+Every diagnostic carries a stable code. Run `tyc explain <CODE>` for the text below.
+This file is generated from `src/errors.rs` (`TACHYON_BLESS=1 cargo test --test docs`).
+
+## Lexical and syntax
+
+### E0001 — unexpected character
+
+The lexer met a character that cannot start any Tachyon token.
+
+### E0002 — unterminated literal or comment
+
+A string literal or block comment was not closed before end of file.
+
+### E0003 — malformed numeric literal
+
+A numeric literal is out of range or has an invalid digit/exponent.
+
+### E0101 — syntax error
+
+The parser expected a different token. The message names what was expected.
+
+### E0102 — invalid attribute
+
+Unknown attribute, attribute on the wrong item, or malformed attribute arguments. Known attributes: @realtime, @stack_max(BYTES), @task(rate = F[Hz]).
+
+## Names
+
+### E1001 — undefined name
+
+A variable, constant, function or variant was referenced but never declared in scope.
+
+### E1002 — duplicate definition
+
+Two items, fields, parameters, variants or fsm states share the same name.
+
+### E1003 — undefined type
+
+A type name does not refer to a primitive, struct, enum, fsm or built-in container.
+
+### E1004 — unknown, missing or duplicate field
+
+A struct literal or field access names a field the struct does not have, omits a field, or initialises a field twice.
+
+### E1005 — unknown unit
+
+A unit annotation names an unknown unit symbol. See SPEC.md section 3 for the table.
+
+### E1006 — unknown method
+
+The receiver type has no built-in method of that name.
+
+### E1007 — wrong number of arguments
+
+A call passes a different number of arguments than the callee declares.
+
+### E1008 — reserved identifier
+
+Identifiers containing `__` are reserved for the compiler's C name mangling, and `extern "C"` functions may not use the `ty` prefixes the compiler emits.
+
+## Types and physical units
+
+### E2001 — type mismatch
+
+An expression's type differs from the type required by its context. Tachyon performs no implicit numeric conversions; use `as`.
+
+### E2002 — unit mismatch between operands
+
+`+`, `-`, `%`, comparisons, `min`, `max` and `clamp` require operands with the same dimension AND the same scale. `1.0[m] + 50.0[cm]` is rejected: convert explicitly with `.to[m]()`.
+
+### E2003 — unit mismatch at a typed boundary
+
+A value with one unit was passed, returned, assigned or bound where another unit is declared, e.g. `f32[deg]` where `f32[rad]` is expected (trig functions require rad). Convert explicitly with `.to[unit]()`.
+
+### E2004 — square root of a non-square unit
+
+`sqrt` halves every dimension exponent; an odd exponent (or a non-square scale) has no physical square root.
+
+### E2005 — invalid unit conversion
+
+`.to[u]()` only rescales between units of identical dimension; integer conversions must have an exact integer factor.
+
+### E2006 — unit on a non-unit type
+
+Units may only annotate f32, f64, i32 and i64.
+
+### E2008 — cannot infer type
+
+`None`, `Ok(..)`, `Err(..)`, `RingBuf::new()` and empty arrays need an expected type from an annotation, parameter or return type.
+
+### E2009 — non-exhaustive match
+
+A `match` over an enum, bool, Option or Result does not cover every case. Add the missing arms or a `_` arm.
+
+### E2010 — invalid `?` operator
+
+`?` applies to Option/Result inside a function returning a compatible Option/Result (same error type for Result).
+
+### E2011 — unsupported operation for type
+
+The operator, builtin or formatting directive is not defined for this type.
+
+### E2012 — invalid cast
+
+`as` converts only between numeric types (units are preserved or must match).
+
+### E2013 — missing return value
+
+A function with a non-unit return type can reach its end without returning a value.
+
+### E2014 — not a compile-time constant
+
+Constant initialisers, array sizes and repeat counts must be evaluable at compile time.
+
+### E2015 — format string mismatch
+
+The number of `{}` placeholders differs from the number of arguments, or the format is not a string literal.
+
+### E2016 — recursive type has infinite size
+
+A struct contains itself by value (directly or through containers).
+
+### E2017 — invalid program entry point
+
+`fn main` must take no parameters and return `()` or `i32`.
+
+## Memory safety
+
+### E3001 — exclusivity violation
+
+Law of Exclusivity: while a place is passed as `mut`, no other argument of the same call may access an overlapping place (`swap(mut a, mut a)`, `update(mut s, s.x)`). Disjoint struct fields (`f(mut s.a, s.b)`) are allowed.
+
+### E3002 — mutation of an immutable place
+
+Only `let mut` bindings and `mut` parameters may be assigned or passed as `mut`.
+
+### E3003 — `mut` marker mismatch
+
+A `mut` parameter must receive `mut place` at the call site, and `mut` may only be written for `mut` parameters. The argument must be a place (variable/field/element).
+
+### E3004 — constant index out of bounds
+
+An index known at compile time lies outside `0..N` of an `Array<T, N>`.
+
+### E3005 — index not provably in bounds
+
+Indexing with `a[i]` requires a compile-time proof that `i` is in `0..N` (constants and `for i in a..b` with constant bounds qualify). Use `.get(i)` (returns Option<T>) or `.set(i, v)` (returns bool) for runtime indices.
+
+### E3006 — invalid assignment target
+
+Only variables, fields and array elements can be assigned.
+
+## Real-time verifier
+
+### E4001 — recursion in real-time code
+
+Functions marked @realtime/@stack_max/@task, and everything they call, must form an acyclic call graph so that stack depth is statically bounded.
+
+### E4002 — call to non-real-time function
+
+Real-time functions may only call other @realtime functions, real-time-safe builtins and `@realtime extern "C"` functions.
+
+### E4003 — unbounded loop in real-time code
+
+`while` and bare `loop` are forbidden in real-time code. Use `for i in A..B` with compile-time constant bounds or `loop(max = N) { .. }`.
+
+### E4004 — allocation, blocking I/O or untrusted FFI in real-time code
+
+print/println may block and allocate inside libc; `extern "C"` functions are untrusted unless marked @realtime. Use `trace(tag, value)` for real-time logging.
+
+### E4005 — stack budget exceeded
+
+The worst-case stack depth of the call DAG rooted at a @stack_max(N) function exceeds N bytes under the target's frame model. The diagnostic lists the offending call chain with a per-function byte breakdown.
+
+### E4006 — invalid real-time attribute
+
+@stack_max needs a positive integer byte count; @task needs `rate = X[Hz]` with a frequency unit and a positive rate; a task takes no parameters or a single `mut` state parameter, and returns `()`.
+
+## Verified finite state machines
+
+### E4101 — illegal state transition
+
+`place -> State` is only legal if EVERY state the place may hold at that program point (from flow analysis) declares `State` as a successor. Narrow with `match` or `==`.
+
+### E4102 — unreachable state
+
+A declared state cannot be reached from the fsm's initial state.
+
+### E4103 — unintended sink state
+
+A state without outgoing transitions must be declared `terminal state X;`.
+
+### E4104 — non-exhaustive match on fsm
+
+A `match` over an fsm value must cover every state (or use `_`).
+
+### E4105 — forged fsm state
+
+FSM values are created only with `Fsm::new()` (initial state) and change only via `place -> State`. Assigning a value of a type containing an fsm, or constructing a state value outside a pattern or comparison, is rejected.
+
+### E4106 — malformed fsm declaration
+
+Duplicate state, unknown target or initial state, or a `terminal` state with outgoing transitions.

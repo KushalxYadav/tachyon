@@ -1,0 +1,48 @@
+enum SensorError { Timeout, OutOfRange }
+
+fn read(ok: bool) -> Result<f32[m], SensorError> {
+    if ok { return Ok(1.0[m]); }
+    return Err(SensorError::Timeout);
+}
+
+fn twice(ok: bool) -> Result<f32[m], SensorError> {
+    let v = read(ok)?;
+    return Ok(v + v);
+}
+
+fn first(o: Option<i32>) -> Option<i32> {
+    let v = o?;
+    return Some(v * 2);
+}
+
+fn bad_try(ok: bool) -> f32[m] {
+    let v = read(ok)?; //~ E2010
+    return v;
+}
+
+fn classify(r: Result<f32[m], SensorError>) -> i32 {
+    match r {
+        Ok(v) => 0,
+        Err(SensorError::Timeout) => 1,
+    } //~^^^ E2009
+}
+
+fn classify_ok(r: Result<f32[m], SensorError>) -> i32 {
+    match r {
+        Ok(_) => 0,
+        Err(SensorError::Timeout) => 1,
+        Err(SensorError::OutOfRange) => 2,
+    }
+}
+
+fn opt(o: Option<f32>) -> f32 {
+    match o {
+        Some(x) => x,
+    } //~^^ E2009
+}
+
+fn infer() {
+    let n = None; //~ E2008
+    let x: Option<f32> = None;
+    let v = x.unwrap(); //~ E1006
+}

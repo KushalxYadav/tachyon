@@ -1,0 +1,32 @@
+fsm FlightMode initial(Idle) {
+    state Idle     -> Armed;
+    state Armed    -> Takeoff | Idle;
+    state Takeoff  -> Hover | Failsafe;
+    state Hover    -> Land | Failsafe;
+    state Land     -> Idle | Failsafe;
+    state Failsafe -> Idle;
+}
+
+struct Drone { mode: FlightMode, alt: f32[m] }
+
+fn forging(mut d: Drone) {
+    let m = FlightMode::Hover; //~ E4105
+    d.mode = FlightMode::new(); //~ E4105
+    let other = Drone { mode: FlightMode::new(), alt: 1.0[m] };
+    d = other; //~ E4105
+}
+
+fn incomplete(m: FlightMode) -> i32 {
+    match m { //~ E4104
+        Idle => 0,
+        Armed => 1,
+    }
+}
+
+fn typo(m: FlightMode) -> i32 {
+    match m {
+        Idel => 0, //~ E1001
+        _ => 1,
+    }
+}
+

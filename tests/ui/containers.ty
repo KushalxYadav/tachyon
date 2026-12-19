@@ -1,0 +1,29 @@
+struct Imu { accel: RingBuf<f32[m/s^2], 8> }
+
+fn feed(mut imu: Imu, a: f32[m/s^2]) -> f32[m/s^2] {
+    imu.accel.push(a);
+    imu.accel.push(1.0[m]); //~ E2003
+    let n: i32 = imu.accel.len();
+    let cap = imu.accel.capacity();
+    let latest = imu.accel.latest().unwrap_or(0.0[m/s^2]);
+    match imu.accel.average() {
+        Some(avg) => avg,
+        None => 0.0[m/s^2],
+    }
+}
+
+fn frozen(imu: Imu) {
+    imu.accel.push(1.0[m/s^2]); //~ E3002
+    let x = imu.accel[0]; //~ E2011
+}
+
+fn make() {
+    let mut b: RingBuf<i32, 4> = RingBuf::new();
+    b.push(3);
+    let c = RingBuf::new(); //~ E2008
+    let ints: RingBuf<i32, 4> = RingBuf::new();
+    let avg = ints.average(); //~ E2011
+    println("len = {}", b.len());
+    println("{} {}", 1); //~ E2015
+    println("x = {}", ints); //~ E2011
+}

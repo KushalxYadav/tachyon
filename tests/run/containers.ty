@@ -1,0 +1,38 @@
+struct Imu { accel: RingBuf<f32[m/s^2], 4> }
+
+fn sum(a: Array<i32, 5>) -> i32 {
+    let mut s = 0;
+    for i in 0..a.len() { s = s + a[i]; }
+    return s;
+}
+
+fn main() {
+    let mut imu = Imu { accel: RingBuf::new() };
+    println("empty: {} avg none: {}", imu.accel.is_empty(), imu.accel.average().is_none());
+    for i in 0..6 {
+        imu.accel.push((i as f32) * 1.0[m/s^2]);
+    }
+    println("len {} cap {} full {}", imu.accel.len(), imu.accel.capacity(), imu.accel.is_full());
+    println("oldest {} latest {}", imu.accel.get(0).unwrap_or(0.0[m/s^2]), imu.accel.latest().unwrap_or(0.0[m/s^2]));
+    match imu.accel.average() {
+        Some(a) => println("avg {}", a),
+        None => println("no data"),
+    }
+    match imu.accel.get(9) {
+        Some(v) => println("bad {}", v),
+        None => println("get(9) = None"),
+    }
+    imu.accel.clear();
+    println("cleared len {}", imu.accel.len());
+
+    let mut arr: Array<i32, 5> = [1, 2, 3, 4, 5];
+    arr[0] = 10;
+    println("sum {}", sum(arr));
+    let ok = arr.set(4, 50);
+    let bad = arr.set(7, 1);
+    println("set {} {} -> {}", ok, bad, arr[4]);
+    println("get {} {}", arr.get(1).unwrap_or(-1), arr.get(-1).unwrap_or(-1));
+    let zeros: Array<f32, 3> = [0.0; 3];
+    let threes: Array<i64, 3> = [3; 3];
+    println("rep {} {}", zeros[2], threes[1]);
+}

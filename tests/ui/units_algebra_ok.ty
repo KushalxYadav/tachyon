@@ -1,0 +1,44 @@
+// Unit algebra that must type-check.
+struct Body { mass: f32[kg], accel: f32[m/s^2] }
+
+fn force(b: Body) -> f32[N] {
+    return b.mass * b.accel; // kg*m/s^2 == N
+}
+
+fn energy(f: f32[N], d: f32[m]) -> f32[J] { return f * d; }
+
+fn power(e: f32[J], t: f32[s]) -> f32[W] { return e / t; }
+
+fn speed(d: f32[km], t: f32[h]) -> f32[m/s] {
+    return d.to[m]() / t.to[s]();
+}
+
+fn hyp(x: f32[m], y: f32[m]) -> f32[m] {
+    return sqrt(x * x + y * y);
+}
+
+fn rate(r: f32[rpm]) -> f32[rad/s] { return r.to[rad/s](); }
+
+fn dimensionless(a: f32[m], b: f32[m]) -> f32 { return a / b; }
+
+fn bearing(dy: f32[m], dx: f32[m]) -> f32[deg] { return atan2(dy, dx).to[deg](); }
+
+fn ints(a: i32[mm]) -> i32[um] { return a.to[um](); }
+
+fn scale(v: f64[m/s]) -> f64[m/s] { return 2.0 * v; }
+
+fn pressure(p: f32[hPa]) -> f32[Pa] { return p.to[Pa](); }
+
+fn freq(t: f32[ms]) -> f32[Hz] { return 1.0 / t.to[s](); }
+
+fn dimensionless_alias(a: f32[1]) -> f32 {
+    let b: f32 = a;
+    let c: f32[1] = b * 2.0;
+    let k: f32[m/m] = c;
+    return k;
+}
+
+fn wide(a: i64[ms], b: f64[deg]) -> f64[rad] {
+    let t: i64[us] = a.to[us]();
+    return b.to[rad]();
+}

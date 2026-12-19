@@ -1,0 +1,114 @@
+fsm FlightMode initial(Idle) {
+    state Idle     -> Armed;
+    state Armed    -> Takeoff | Idle;
+    state Takeoff  -> Hover | Failsafe;
+    state Hover    -> Land | Failsafe;
+    state Land     -> Idle | Failsafe;
+    state Failsafe -> Idle;
+}
+
+struct Drone { mode: FlightMode, alt: f32[m] }
+
+fn straight_line() {
+    let mut m = FlightMode::new();
+    m -> Armed;
+    m -> Takeoff;
+    m -> Hover;
+    m -> Idle; //~ E4101
+}
+
+fn unknown(mut m: FlightMode) {
+    m -> Failsafe; //~ E4101
+}
+
+fn narrowed(mut m: FlightMode) {
+    match m {
+        Idle => m -> Armed,
+        Armed => m -> Takeoff,
+        Takeoff => m -> Hover,
+        _ => m -> Failsafe, //~ E4101
+    }
+}
+
+fn narrowed2(mut m: FlightMode, emergency: bool) {
+    match m {
+        Idle => m -> Armed,
+        Armed => m -> Takeoff,
+        Takeoff => m -> Hover,
+        FlightMode::Hover => if emergency { m -> Failsafe; } else { m -> Land; },
+        Land => m -> Idle,
+        Failsafe => m -> Idle,
+    }
+}
+
+fn wildcard(mut m: FlightMode) {
+    match m {
+        Idle => m -> Armed,
+        _ => m -> Failsafe, //~ E4101
+    }
+}
+
+fn by_compare(mut m: FlightMode) {
+    if m == FlightMode::Hover {
+        m -> Land;
+    }
+    if m != FlightMode::Land {
+        return;
+    }
+    m -> Idle;
+}
+
+fn joined(c: bool) {
+    let mut m = FlightMode::new();
+    m -> Armed;
+    if c { m -> Takeoff; }
+    m -> Hover; //~ E4101
+}
+
+fn in_loop() {
+    let mut m = FlightMode::new();
+    for i in 0..10 {
+        m -> Armed; //~ E4101
+    }
+}
+
+fn in_loop_ok() {
+    let mut m = FlightMode::new();
+    for i in 0..10 {
+        match m {
+            Idle => m -> Armed,
+            Armed => m -> Idle,
+            _ => {}
+        }
+    }
+}
+
+fn struct_field(mut d: Drone) {
+    match d.mode {
+        Hover => d.mode -> Land,
+        _ => {}
+    }
+    d.mode -> Idle; //~ E4101
+}
+
+fn struct_lit() {
+    let mut d = Drone { mode: FlightMode::new(), alt: 0.0[m] };
+    d.mode -> Armed;
+}
+
+fn after_call(mut m: FlightMode) {
+    match m {
+        Idle => {
+            reset(mut m);
+            m -> Armed; //~ E4101
+        }
+        _ => {}
+    }
+}
+
+fn reset(mut m: FlightMode) {
+    match m {
+        Failsafe => m -> Idle,
+        _ => {}
+    }
+}

@@ -1,0 +1,17 @@
+// E2003: units must match exactly at typed boundaries.
+fn heading(rad_in: f32[rad]) -> f32[rad] { return rad_in; }
+
+fn f(yaw: f32[deg], d: f32[m], t: f32[s]) {
+    let h = heading(yaw); //~ E2003
+    let good = heading(yaw.to[rad]());
+    let s = sin(yaw); //~ E2003
+    let c = cos(yaw.to[rad]());
+    let v: f32[m/s] = d * t; //~ E2003
+    let ok: f32[m/s] = d / t;
+    let bad: f32[m] = 3.0; //~ E2003
+    let raw: f32 = sin(0.5); //~ E2003
+}
+
+fn ret_wrong(d: f32[m]) -> f32[cm] {
+    return d; //~ E2003
+}

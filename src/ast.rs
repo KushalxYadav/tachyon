@@ -1,0 +1,299 @@
+//! Untyped abstract syntax tree produced by the parser.
+
+use crate::diag::Span;
+
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone)]
+pub enum Item {
+    Fn(FnDecl),
+    Extern(ExternDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Const(ConstDecl),
+    Fsm(FsmDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Attr {
+    pub name: Ident,
+    pub args: Vec<AttrArg>,
+    pub has_parens: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttrArg {
+    pub key: Option<Ident>,
+    pub value: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub struct Param {
+    pub mutable: bool,
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnDecl {
+    pub attrs: Vec<Attr>,
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExternDecl {
+    pub attrs: Vec<Attr>,
+    pub abi: String,
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FieldDecl {
+    pub name: Ident,
+    pub ty: TypeExpr,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDecl {
+    pub attrs: Vec<Attr>,
+    pub name: Ident,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub attrs: Vec<Attr>,
+    pub name: Ident,
+    pub variants: Vec<Ident>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub attrs: Vec<Attr>,
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FsmStateDecl {
+    pub name: Ident,
+    pub terminal: bool,
+    pub targets: Vec<Ident>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct FsmDecl {
+    pub attrs: Vec<Attr>,
+    pub name: Ident,
+    pub initial: Ident,
+    pub states: Vec<FsmStateDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct TypeExpr {
+    pub kind: TypeExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypeExprKind {
+    /// `()`
+    Void,
+    Named {
+        name: Ident,
+        args: Vec<GenericArg>,
+        unit: Option<UnitExpr>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum GenericArg {
+    Type(TypeExpr),
+    Int(u128, Span),
+}
+
+#[derive(Debug, Clone)]
+pub struct UnitExpr {
+    pub kind: UnitExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum UnitExprKind {
+    One,
+    Name(String),
+    Mul(Box<UnitExpr>, Box<UnitExpr>),
+    Div(Box<UnitExpr>, Box<UnitExpr>),
+    Pow(Box<UnitExpr>, i32),
+}
+
+#[derive(Debug, Clone)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail: Option<Box<Expr>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Stmt {
+    Let { mutable: bool, name: Ident, ty: Option<TypeExpr>, init: Expr, span: Span },
+    Expr(Expr),
+    While { cond: Expr, body: Block, span: Span },
+    For { var: Ident, start: Expr, end: Expr, body: Block, span: Span },
+    Loop { max: Option<Expr>, body: Block, span: Span },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+impl BinOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
+        }
+    }
+
+    pub fn is_comparison(self) -> bool {
+        matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct CallArg {
+    pub mutable: bool,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct Arm {
+    pub pat: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExprKind {
+    Int(u128, Option<UnitExpr>),
+    Float(f64, Option<UnitExpr>),
+    Bool(bool),
+    Str(String),
+    Path(Vec<Ident>),
+    Unary(UnOp, Box<Expr>),
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    Assign(Option<BinOp>, Box<Expr>, Box<Expr>),
+    Transition(Box<Expr>, Vec<Ident>),
+    Call(Box<Expr>, Vec<CallArg>),
+    Method {
+        recv: Box<Expr>,
+        name: Ident,
+        unit: Option<UnitExpr>,
+        args: Vec<CallArg>,
+    },
+    Field(Box<Expr>, Ident),
+    Index(Box<Expr>, Box<Expr>),
+    StructLit(Ident, Vec<(Ident, Expr)>),
+    ArrayLit(Vec<Expr>),
+    ArrayRepeat(Box<Expr>, Box<Expr>),
+    If(Box<Expr>, Block, Option<Box<Expr>>),
+    Match(Box<Expr>, Vec<Arm>),
+    Block(Block),
+    Try(Box<Expr>),
+    Cast(Box<Expr>, TypeExpr),
+    Return(Option<Box<Expr>>),
+    Break,
+    Continue,
+    /// `()`
+    Unit,
+}
+
+#[derive(Debug, Clone)]
+pub struct Pattern {
+    pub kind: PatKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum PatKind {
+    Wild,
+    /// A single identifier: a binding, `None`, or a bare variant/state name.
+    Ident(Ident),
+    /// `A::B`
+    Path(Vec<Ident>),
+    /// `Some(p)`, `Ok(p)`, `Err(p)`
+    Ctor(Ident, Box<Pattern>),
+    Int(i128),
+    Bool(bool),
+}

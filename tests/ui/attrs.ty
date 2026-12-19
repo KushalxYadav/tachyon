@@ -1,0 +1,24 @@
+@fast //~ E0102
+fn a() {}
+
+@stack_max(0) //~ E4006
+fn b() {}
+
+@task(rate = 400[m]) //~ E4006
+fn c() {}
+
+@task(rate = 400[Hz])
+fn d() {}
+
+@task(rate = 1[kHz])
+fn e(x: i32) {} //~ E4006
+
+struct St { n: i32 }
+
+@task(rate = 1[kHz])
+fn e2(mut s: St) { s.n = s.n + 1; }
+
+@realtime
+struct S { a: i32 } //~^ E0102
+
+fn main(x: i32) {} //~ E2017
