@@ -2,7 +2,7 @@
 
 use crate::diag::{Diags, SourceFile};
 use crate::hir::{self, Target};
-use crate::{check, lexer, parser};
+use crate::{check, fsm, lexer, parser, realtime};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -20,6 +20,7 @@ pub struct Analysis {
     pub file: SourceFile,
     pub diags: Diags,
     pub program: Option<hir::Program>,
+    pub rt: Option<realtime::RtAnalysis>,
 }
 
 impl Analysis {
@@ -36,11 +37,15 @@ pub fn analyze(name: &str, text: &str, opts: &Options) -> Analysis {
     let ast = parser::parse(toks, &mut diags);
     if diags.has_errors() {
         diags.sort();
-        return Analysis { file, diags, program: None };
+        return Analysis { file, diags, program: None, rt: None };
     }
     let program = check::check(&ast, &mut diags);
-    let _ = opts;
+    let mut rt = None;
+    if !diags.has_errors() {
+        rt = Some(realtime::verify(&program, &opts.target, &mut diags));
+        fsm::verify(&program, &mut diags);
+    }
     diags.sort();
     let program = if diags.has_errors() { None } else { Some(program) };
-    Analysis { file, diags, program }
+    Analysis { file, diags, program, rt }
 }

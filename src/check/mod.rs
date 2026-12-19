@@ -402,6 +402,7 @@ impl<'a> Checker<'a> {
         };
         let mut succ = vec![Vec::new(); states.len()];
         let mut terminal = vec![false; states.len()];
+        let mut bad_target = vec![false; states.len()];
         for (i, s) in decls.iter().enumerate() {
             terminal[i] = s.terminal;
             if s.terminal && !s.targets.is_empty() {
@@ -422,6 +423,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                     None => {
+                        bad_target[i] = true;
                         let mut d = Diagnostic::error(
                             "E4106",
                             t.span,
@@ -459,7 +461,7 @@ impl<'a> Checker<'a> {
                     .help("add a transition into this state or remove it"),
                 );
             }
-            if succ[i].is_empty() && !terminal[i] && i < decls.len() {
+            if succ[i].is_empty() && !terminal[i] && !bad_target[i] && i < decls.len() {
                 self.err(
                     Diagnostic::error(
                         "E4103",

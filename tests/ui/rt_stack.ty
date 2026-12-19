@@ -1,0 +1,39 @@
+struct Big { samples: Array<f32, 32> }
+
+@realtime
+fn filter(b: Big) -> f32 {          // by value: 128-byte param slot
+    let mut acc: f32 = 0.0;
+    for i in 0..32 { acc = acc + b.samples[i]; }
+    return acc;
+}
+
+@realtime
+fn filter_ref(mut b: Big) -> f32 {  // by reference: one pointer
+    let mut acc: f32 = 0.0;
+    for i in 0..32 { acc = acc + b.samples[i]; }
+    return acc;
+}
+
+@stack_max(128)
+fn too_deep(b: Big) -> f32 { //~ E4005
+    return filter(b);
+}
+
+@stack_max(256)
+fn fits(mut b: Big) -> f32 {
+    return filter_ref(mut b);
+}
+
+@realtime extern "C" fn mystery() -> f32;
+
+@stack_max(1024)
+fn unknown_cost() -> f32 { //~ E4005
+    return mystery();
+}
+
+@task(rate = 400[Hz])
+@stack_max(64)
+fn tick() {
+    let x = 1.0[m];
+    trace("x", x);
+}

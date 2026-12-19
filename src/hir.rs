@@ -649,7 +649,7 @@ pub fn places_accessed(e: &Expr, out: &mut Vec<(Place, Span)>) {
 }
 
 /// Calls `f` on every direct sub-expression of `e` (statement bodies included).
-pub fn visit_children(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+pub fn visit_children<'e>(e: &'e Expr, f: &mut dyn FnMut(&'e Expr)) {
     match &e.kind {
         ExprKind::Int(_)
         | ExprKind::Float(_)
@@ -709,7 +709,7 @@ pub fn visit_children(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-pub fn visit_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
+pub fn visit_block<'e>(b: &'e Block, f: &mut dyn FnMut(&'e Expr)) {
     for s in &b.stmts {
         match s {
             Stmt::Let(_, e) | Stmt::Expr(e) => f(e),

@@ -1,0 +1,454 @@
+//! Flow-sensitive verification of fsm transitions (E4101).
+//!
+//! For every fsm-typed place we track the set of states it may hold
+//! (a bitset; absent = any state). `match` arms and `==`/`!=` conditions
+//! narrow the set, control-flow joins take the union, loops are iterated
+//! to a fixpoint. `place -> S` is legal iff every possible current state
+//! declares `S` as a successor.
+
+use std::collections::{BTreeMap, HashSet};
+
+use crate::ast::{BinOp, UnOp};
+use crate::diag::{Diagnostic, Diags, Span};
+use crate::hir::*;
+
+type Env = BTreeMap<Place, u64>;
+type St = Option<Env>;
+
+fn join(a: St, b: St) -> St {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(a), Some(b)) => {
+            let mut out = Env::new();
+            for (k, va) in &a {
+                if let Some(vb) = b.get(k) {
+                    out.insert(k.clone(), va | vb);
+                }
+            }
+            Some(out)
+        }
+    }
+}
+
+struct LoopFlow {
+    breaks: St,
+    conts: St,
+}
+
+struct Flow<'a> {
+    prog: &'a Program,
+    f: &'a FnDef,
+    diags: &'a mut Diags,
+    report: bool,
+    reported: HashSet<Span>,
+    loops: Vec<LoopFlow>,
+}
+
+pub fn verify(prog: &Program, diags: &mut Diags) {
+    for f in &prog.fns {
+        let Some(body) = &f.body else { continue };
+        if !f.locals.iter().any(|l| prog.contains_fsm(&l.ty)) {
+            continue;
+        }
+        let mut fl = Flow { prog, f, diags, report: true, reported: HashSet::new(), loops: Vec::new() };
+        fl.block(body, Some(Env::new()));
+    }
+}
+
+impl<'a> Flow<'a> {
+    fn fsm_of(&self, t: &Type) -> Option<usize> {
+        match t {
+            Type::Fsm(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    fn all(&self, fid: usize) -> u64 {
+        self.prog.fsms[fid].all_states()
+    }
+
+    fn lookup(&self, env: &Env, p: &Place, fid: usize) -> u64 {
+        env.get(p).copied().unwrap_or_else(|| self.all(fid))
+    }
+
+    /// Forget everything known about places overlapping `p`.
+    fn kill(env: &mut Env, p: &Place) {
+        env.retain(|k, _| !k.overlaps(p));
+    }
+
+    fn trackable(p: &Place) -> bool {
+        p.path.iter().all(|e| !matches!(e, PathElem::Index(None)))
+    }
+
+    fn place_str(&self, e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Local(id) => self.f.locals[*id].name.clone(),
+            ExprKind::Field(b, i) => match &b.ty {
+                Type::Struct(s) => format!("{}.{}", self.place_str(b), self.prog.structs[*s].fields[*i].0),
+                _ => self.place_str(b),
+            },
+            ExprKind::Index(b, i) => match i.kind {
+                ExprKind::Int(v) => format!("{}[{}]", self.place_str(b), v),
+                _ => format!("{}[..]", self.place_str(b)),
+            },
+            _ => "<value>".into(),
+        }
+    }
+
+    fn names(&self, fid: usize, bits: u64) -> Vec<String> {
+        let f = &self.prog.fsms[fid];
+        (0..f.states.len()).filter(|i| bits & (1 << i) != 0).map(|i| f.states[i].clone()).collect()
+    }
+
+    /// The set of states an fsm-typed value expression may evaluate to.
+    fn value_states(&self, env: &Env, e: &Expr) -> Option<u64> {
+        let fid = self.fsm_of(&e.ty)?;
+        match &e.kind {
+            ExprKind::FsmNew(i) => Some(1 << self.prog.fsms[*i].initial),
+            _ => {
+                let p = place_of(e)?;
+                if !Self::trackable(&p) {
+                    return None;
+                }
+                Some(self.lookup(env, &p, fid))
+            }
+        }
+    }
+
+    /// Record what is known about a freshly bound/assigned place `p := e`.
+    fn bind(&self, env: &mut Env, p: &Place, e: &Expr) {
+        match &e.ty {
+            Type::Fsm(_) => {
+                if let Some(bits) = self.value_states(env, e) {
+                    env.insert(p.clone(), bits);
+                }
+            }
+            Type::Struct(_) => match &e.kind {
+                ExprKind::StructLit(_, fields) => {
+                    for (i, fe) in fields.iter().enumerate() {
+                        if self.prog.contains_fsm(&fe.ty) {
+                            let mut q = p.clone();
+                            q.path.push(PathElem::Field(i));
+                            self.bind(env, &q, fe);
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(src) = place_of(e) {
+                        let copies: Vec<(Place, u64)> = env
+                            .iter()
+                            .filter(|(k, _)| k.root == src.root && k.path.starts_with(&src.path))
+                            .map(|(k, v)| {
+                                let mut q = p.clone();
+                                q.path.extend_from_slice(&k.path[src.path.len()..]);
+                                (q, *v)
+                            })
+                            .collect();
+                        env.extend(copies);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn narrow(&self, cond: &Expr, st: St) -> (St, St) {
+        let Some(env) = st else { return (None, None) };
+        match &cond.kind {
+            ExprKind::Binary(op @ (BinOp::Eq | BinOp::Ne), l, r) => {
+                let (place_e, state) = match (&l.kind, &r.kind) {
+                    (_, ExprKind::FsmState(_, s)) => (l, *s),
+                    (ExprKind::FsmState(_, s), _) => (r, *s),
+                    _ => return (Some(env.clone()), Some(env)),
+                };
+                let Some(fid) = self.fsm_of(&place_e.ty) else { return (Some(env.clone()), Some(env)) };
+                let Some(p) = place_of(place_e).filter(Self::trackable) else {
+                    return (Some(env.clone()), Some(env));
+                };
+                let cur = self.lookup(&env, &p, fid);
+                let bit = 1u64 << state;
+                let mk = |bits: u64| -> St {
+                    if bits == 0 {
+                        None
+                    } else {
+                        let mut e = env.clone();
+                        e.insert(p.clone(), bits);
+                        Some(e)
+                    }
+                };
+                let (eq, ne) = (mk(cur & bit), mk(cur & !bit));
+                if *op == BinOp::Eq {
+                    (eq, ne)
+                } else {
+                    (ne, eq)
+                }
+            }
+            ExprKind::Binary(BinOp::And, a, b) => {
+                let (at, af) = self.narrow(a, Some(env));
+                let (bt, bf) = self.narrow(b, at);
+                (bt, join(af, bf))
+            }
+            ExprKind::Binary(BinOp::Or, a, b) => {
+                let (at, af) = self.narrow(a, Some(env));
+                let (bt, bf) = self.narrow(b, af);
+                (join(at, bt), bf)
+            }
+            ExprKind::Unary(UnOp::Not, x) => {
+                let (t, f) = self.narrow(x, Some(env));
+                (f, t)
+            }
+            _ => (Some(env.clone()), Some(env)),
+        }
+    }
+
+    fn exprs<'e>(&mut self, xs: impl IntoIterator<Item = &'e Expr>, mut st: St) -> St {
+        for x in xs {
+            st = self.expr(x, st);
+        }
+        st
+    }
+
+    fn expr(&mut self, e: &Expr, st: St) -> St {
+        st.as_ref()?;
+        match &e.kind {
+            ExprKind::Assign(place, val) => {
+                let mut st = self.expr(val, st);
+                if let (Some(env), Some(p)) = (&mut st, place_of(place)) {
+                    Self::kill(env, &p);
+                    if Self::trackable(&p) {
+                        self.bind(env, &p, val);
+                    }
+                }
+                st
+            }
+            ExprKind::Transition(place, fid, target) => {
+                let mut st = self.expr(place, st);
+                let Some(env) = &mut st else { return None };
+                let p = place_of(place);
+                let cur = match &p {
+                    Some(p) if Self::trackable(p) => self.lookup(env, p, *fid),
+                    _ => self.all(*fid),
+                };
+                let def = &self.prog.fsms[*fid];
+                let illegal: u64 = (0..def.states.len())
+                    .filter(|&s| cur & (1 << s) != 0 && !def.succ[s].contains(target))
+                    .fold(0, |acc, s| acc | (1 << s));
+                if illegal != 0 && self.report && self.reported.insert(e.span) {
+                    let pname = self.place_str(place);
+                    let bad = self.names(*fid, illegal);
+                    let possible = self.names(*fid, cur);
+                    let tname = &def.states[*target];
+                    let mut d = Diagnostic::error(
+                        "E4101",
+                        e.span,
+                        format!(
+                            "illegal transition `{} -> {}`: fsm `{}` declares no transition {} -> {}",
+                            pname,
+                            tname,
+                            def.name,
+                            bad.join(" | "),
+                            tname
+                        ),
+                    )
+                    .note(format!("at this point `{}` may be in state{}: {}", pname, if possible.len() > 1 { "s" } else { "" }, possible.join(", ")));
+                    for s in 0..def.states.len() {
+                        if illegal & (1 << s) != 0 {
+                            let succ: Vec<&str> = def.succ[s].iter().map(|&t| def.states[t].as_str()).collect();
+                            let succ = if succ.is_empty() { "none (terminal)".to_string() } else { succ.join(" | ") };
+                            d = d.note(format!("legal transitions from {}: {}", def.states[s], succ));
+                        }
+                    }
+                    if possible.len() > bad.len() || possible.len() > 1 {
+                        d = d.help(format!("narrow the current state first, e.g. `match {} {{ .. }}` or `if {} == {}::X {{ .. }}`", pname, pname, def.name));
+                    }
+                    self.diags.push(d.secondary(def.span, "fsm declared here"));
+                }
+                if let Some(p) = p {
+                    Self::kill(env, &p);
+                    if Self::trackable(&p) {
+                        env.insert(p, 1 << target);
+                    }
+                }
+                st
+            }
+            ExprKind::Call(_, args) => {
+                let mut st = st;
+                for a in args {
+                    st = self.expr(&a.expr, st);
+                }
+                if let Some(env) = &mut st {
+                    for a in args {
+                        if a.mutable {
+                            if let Some(p) = place_of(&a.expr) {
+                                Self::kill(env, &p);
+                            }
+                        }
+                    }
+                }
+                st
+            }
+            ExprKind::Method(m, recv, args) => {
+                let st = self.expr(recv, st);
+                let mut st = self.exprs(args.iter(), st);
+                if m.mutates() {
+                    if let (Some(env), Some(p)) = (&mut st, place_of(recv)) {
+                        Self::kill(env, &p);
+                    }
+                }
+                st
+            }
+            ExprKind::If(c, t, els) => {
+                let st = self.expr(c, st);
+                let (ts, fs) = self.narrow(c, st);
+                let t_out = self.block(t, ts);
+                let f_out = match els {
+                    Some(x) => self.expr(x, fs),
+                    None => fs,
+                };
+                join(t_out, f_out)
+            }
+            ExprKind::Match(s, arms) => {
+                let st = self.expr(s, st);
+                let fsm = self.fsm_of(&s.ty);
+                let place = place_of(s).filter(Self::trackable);
+                let mut covered = 0u64;
+                let mut out: St = None;
+                for arm in arms {
+                    let arm_st = match (&st, fsm, &place) {
+                        (Some(env), Some(fid), Some(p)) => {
+                            let cur = self.lookup(env, p, fid);
+                            let bits = match arm.pat {
+                                Pat::Fsm(k) => cur & (1 << k),
+                                _ => cur & !covered,
+                            };
+                            if let Pat::Fsm(k) = arm.pat {
+                                covered |= 1 << k;
+                            }
+                            if bits == 0 {
+                                None
+                            } else {
+                                let mut e2 = env.clone();
+                                e2.insert(p.clone(), bits);
+                                Some(e2)
+                            }
+                        }
+                        _ => st.clone(),
+                    };
+                    let r = self.expr(&arm.body, arm_st);
+                    out = join(out, r);
+                }
+                out
+            }
+            ExprKind::Block(b) => self.block(b, st),
+            ExprKind::Binary(BinOp::And | BinOp::Or, l, r) => {
+                let st = self.expr(l, st);
+                let r_out = self.expr(r, st.clone());
+                join(st, r_out)
+            }
+            ExprKind::Return(v) => {
+                if let Some(v) = v {
+                    self.expr(v, st);
+                }
+                None
+            }
+            ExprKind::Break => {
+                if let Some(l) = self.loops.last_mut() {
+                    l.breaks = join(l.breaks.take(), st);
+                }
+                None
+            }
+            ExprKind::Continue => {
+                if let Some(l) = self.loops.last_mut() {
+                    l.conts = join(l.conts.take(), st);
+                }
+                None
+            }
+            _ => {
+                let mut kids: Vec<&Expr> = Vec::new();
+                visit_children(e, &mut |c| kids.push(c));
+                let out = self.exprs(kids, st);
+                if e.ty == Type::Never {
+                    None
+                } else {
+                    out
+                }
+            }
+        }
+    }
+
+    fn block(&mut self, b: &Block, mut st: St) -> St {
+        for s in &b.stmts {
+            st = self.stmt(s, st);
+        }
+        if let Some(t) = &b.tail {
+            st = self.expr(t, st);
+        }
+        st
+    }
+
+    fn fix<F>(&mut self, entry: St, mut body: F) -> (St, LoopFlow)
+    where
+        F: FnMut(&mut Self, St) -> St,
+    {
+        let report = self.report;
+        self.report = false;
+        let mut inp = entry.clone();
+        for _ in 0..64 {
+            self.loops.push(LoopFlow { breaks: None, conts: None });
+            let out = body(self, inp.clone());
+            let lf = self.loops.pop().unwrap();
+            let next = join(entry.clone(), join(out, lf.conts));
+            if next == inp {
+                break;
+            }
+            inp = next;
+        }
+        // final pass with reporting restored, from the fixpoint
+        self.report = report;
+        self.loops.push(LoopFlow { breaks: None, conts: None });
+        let out = body(self, inp.clone());
+        let mut lf = self.loops.pop().unwrap();
+        lf.conts = join(lf.conts, out);
+        (inp, lf)
+    }
+
+    fn stmt(&mut self, s: &Stmt, st: St) -> St {
+        st.as_ref()?;
+        match s {
+            Stmt::Let(id, e) => {
+                let mut st = self.expr(e, st);
+                if let Some(env) = &mut st {
+                    let p = Place { root: *id, path: Vec::new() };
+                    Self::kill(env, &p);
+                    self.bind(env, &p, e);
+                }
+                st
+            }
+            Stmt::Expr(e) => self.expr(e, st),
+            Stmt::While { cond, body, .. } => {
+                let (inp, lf) = self.fix(st, |fl, s| {
+                    let s = fl.expr(cond, s);
+                    let (t, _) = fl.narrow(cond, s);
+                    fl.block(body, t)
+                });
+                let s = self.expr(cond, inp);
+                let (_, f) = self.narrow(cond, s);
+                join(f, lf.breaks)
+            }
+            Stmt::For { start, end, body, .. } => {
+                let st = self.expr(start, st);
+                let st = self.expr(end, st);
+                let (inp, lf) = self.fix(st, |fl, s| fl.block(body, s));
+                join(inp, lf.breaks)
+            }
+            Stmt::Loop { max, body, .. } => {
+                let (inp, lf) = self.fix(st, |fl, s| fl.block(body, s));
+                if max.is_some() {
+                    join(inp, lf.breaks)
+                } else {
+                    lf.breaks
+                }
+            }
+        }
+    }
+}

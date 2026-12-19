@@ -1,0 +1,22 @@
+@realtime
+fn fact(n: i32) -> i32 {
+    if n <= 1 { return 1; }
+    return n * fact(n - 1); //~ E4001
+}
+
+@realtime
+fn ping(n: i32) -> i32 {
+    if n == 0 { return 0; }
+    return pong(n - 1); //~ E4001
+}
+
+@realtime
+fn pong(n: i32) -> i32 {
+    return ping(n); //~ E4001
+}
+
+// recursion outside real-time code is permitted
+fn fib(n: i32) -> i32 {
+    if n < 2 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
