@@ -1,0 +1,24 @@
+// Flight modes as a verified fsm, exported to other modules.
+import lib::pid;
+
+pub fsm Mode initial(Ground) {
+    state Ground -> Climb;
+    state Climb  -> Hold;
+    state Hold   -> Ground;
+}
+
+pub enum Event { Tick, Reached }
+
+@realtime
+pub fn advance(mut m: Mode, e: Event) {
+    match m {
+        Ground => m -> Climb,
+        Climb => if e == Event::Reached { m -> Hold; },
+        Hold => {}
+    }
+}
+
+@realtime
+pub fn control(mut c: pid::Pid, err: f32[m]) -> f32[m/s^2] {
+    return pid::step(mut c, err, 0.01[s]);
+}

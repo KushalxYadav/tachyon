@@ -30,6 +30,8 @@ pub enum Tok {
     True,
     False,
     As,
+    Pub,
+    Import,
     // delimiters
     LParen,
     RParen,
@@ -110,6 +112,8 @@ impl Tok {
             Tok::True => "true",
             Tok::False => "false",
             Tok::As => "as",
+            Tok::Pub => "pub",
+            Tok::Import => "import",
             Tok::LParen => "(",
             Tok::RParen => ")",
             Tok::LBrace => "{",
@@ -183,6 +187,8 @@ fn keyword(s: &str) -> Option<Tok> {
         "true" => Tok::True,
         "false" => Tok::False,
         "as" => Tok::As,
+        "pub" => Tok::Pub,
+        "import" => Tok::Import,
         _ => return None,
     })
 }
@@ -192,6 +198,7 @@ struct Lexer<'a> {
     text: &'a str,
     pos: usize,
     out: Vec<Token>,
+    base: usize,
 }
 
 impl<'a> Lexer<'a> {
@@ -200,7 +207,11 @@ impl<'a> Lexer<'a> {
     }
 
     fn push(&mut self, tok: Tok, lo: usize) {
-        self.out.push(Token { tok, span: Span::new(lo, self.pos) });
+        self.out.push(Token { tok, span: Span::new(self.base + lo, self.base + self.pos) });
+    }
+
+    fn sp(&self, lo: usize, hi: usize) -> Span {
+        Span::new(self.base + lo, self.base + hi)
     }
 
     fn skip_trivia(&mut self, diags: &mut Diags) {
@@ -219,7 +230,7 @@ impl<'a> Lexer<'a> {
                 while depth > 0 {
                     if self.pos >= self.src.len() {
                         diags.push(
-                            Diagnostic::error("E0002", Span::new(start, start + 2), "unterminated block comment")
+                            Diagnostic::error("E0002", self.sp(start, start + 2), "unterminated block comment")
                                 .label("comment starts here"),
                         );
                         return;
@@ -285,7 +296,7 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
         }
         let raw: String = self.text[digits_start..self.pos].chars().filter(|c| *c != '_').collect();
-        let span = Span::new(lo, self.pos);
+        let span = self.sp(lo, self.pos);
         if bad_suffix {
             diags.push(
                 Diagnostic::error("E0003", span, "malformed numeric literal")
@@ -319,7 +330,7 @@ impl<'a> Lexer<'a> {
         let mut s = String::new();
         loop {
             if self.pos >= self.src.len() {
-                diags.push(Diagnostic::error("E0002", Span::new(lo, lo + 1), "unterminated string literal"));
+                diags.push(Diagnostic::error("E0002", self.sp(lo, lo + 1), "unterminated string literal"));
                 break;
             }
             let ch = self.text[self.pos..].chars().next().unwrap();
@@ -340,7 +351,7 @@ impl<'a> Lexer<'a> {
                         _ => {
                             diags.push(Diagnostic::error(
                                 "E0002",
-                                Span::new(self.pos, self.pos + 2),
+                                self.sp(self.pos, self.pos + 2),
                                 "unknown escape sequence in string literal",
                             ));
                             '?'
@@ -350,7 +361,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                 }
                 '\n' => {
-                    diags.push(Diagnostic::error("E0002", Span::new(lo, self.pos), "unterminated string literal"));
+                    diags.push(Diagnostic::error("E0002", self.sp(lo, self.pos), "unterminated string literal"));
                     break;
                 }
                 c => {
@@ -441,7 +452,7 @@ impl<'a> Lexer<'a> {
                     self.pos += ch.len_utf8();
                     diags.push(Diagnostic::error(
                         "E0001",
-                        Span::new(lo, self.pos),
+                        self.sp(lo, self.pos),
                         format!("unexpected character `{}`", ch.escape_default()),
                     ));
                     continue;
@@ -451,13 +462,18 @@ impl<'a> Lexer<'a> {
             self.push(tok1, lo);
         }
         let end = self.src.len();
-        self.out.push(Token { tok: Tok::Eof, span: Span::new(end, end) });
+        self.out.push(Token { tok: Tok::Eof, span: self.sp(end, end) });
     }
 }
 
 /// Tokenize `src`. Always returns a token stream terminated by `Tok::Eof`.
 pub fn lex(src: &str, diags: &mut Diags) -> Vec<Token> {
-    let mut lx = Lexer { src: src.as_bytes(), text: src, pos: 0, out: Vec::new() };
+    lex_at(src, 0, diags)
+}
+
+/// Tokenize a file whose first byte sits at global offset `base`.
+pub fn lex_at(src: &str, base: u32, diags: &mut Diags) -> Vec<Token> {
+    let mut lx = Lexer { src: src.as_bytes(), text: src, pos: 0, out: Vec::new(), base: base as usize };
     lx.run(diags);
     lx.out
 }

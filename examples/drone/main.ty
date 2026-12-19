@@ -1,0 +1,55 @@
+// Multi-module altitude-hold simulation. Run with:
+//   tyc run examples/drone/main.ty
+// Imports resolve relative to this file: control/pid.ty, flight/vehicle.ty.
+import control::pid;
+import flight::vehicle as vehicle;
+
+const DT: f32[s] = 10.0[ms].to[s]();
+const TARGET: f32[m] = 10.0[m];
+
+// The 100 Hz control task; its stack budget is proven across modules.
+@task(rate = 100[Hz])
+@stack_max(512)
+fn control(mut v: vehicle::Vehicle) {
+    let mut thrust: f32[m/s^2] = 0.0[m/s^2];
+    match v.mode {
+        Idle => v.mode -> Armed,
+        Armed => {
+            v.pid.prev_error = TARGET - v.alt;
+            v.mode -> Takeoff;
+        }
+        Takeoff => {
+            thrust = pid::compute_vertical_accel(mut v.pid, TARGET, v.alt, DT);
+            if abs(v.alt - TARGET) < 0.2[m] && abs(v.vel) < 0.2[m/s] {
+                v.mode -> Hover;
+            }
+        }
+        Hover => {
+            thrust = pid::compute_vertical_accel(mut v.pid, TARGET, v.alt, DT);
+            v.hover_ticks = v.hover_ticks + 1;
+            if v.hover_ticks >= 100 { v.mode -> Land; }
+        }
+        Land => {
+            thrust = pid::compute_vertical_accel(mut v.pid, 0.0[m], v.alt, DT);
+            if v.alt < 0.05[m] { v.mode -> Idle; }
+        }
+        Failsafe => v.mode -> Idle,
+    }
+    vehicle::integrate(mut v, thrust, DT);
+}
+
+fn main() {
+    let mut v = vehicle::new(pid::new(4.0[1/s^2], 0.1[1/s^3], 3.0[1/s]));
+    for tick in 0..2000 {
+        let before = v.mode;
+        control(mut v);
+        if v.mode != before {
+            let t: f32[s] = (tick as f32) * DT;
+            println("t={} mode={} alt={}", t, v.mode, v.alt);
+        }
+        if v.mode == vehicle::FlightMode::Idle && tick > 10 {
+            println("landed after {} ticks", tick);
+            return;
+        }
+    }
+}

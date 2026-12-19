@@ -15,6 +15,22 @@ pub enum Item {
     Enum(EnumDecl),
     Const(ConstDecl),
     Fsm(FsmDecl),
+    Import(ImportDecl),
+}
+
+/// `import a::b::c [as x];` — loads `a/b/c.ty` relative to the root file.
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    pub path: Vec<Ident>,
+    pub alias: Option<Ident>,
+    pub span: Span,
+}
+
+impl ImportDecl {
+    /// The name the importing module uses for the imported one.
+    pub fn local_name(&self) -> &Ident {
+        self.alias.as_ref().unwrap_or_else(|| self.path.last().expect("empty import path"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +64,7 @@ pub struct Param {
 #[derive(Debug, Clone)]
 pub struct FnDecl {
     pub attrs: Vec<Attr>,
+    pub public: bool,
     pub name: Ident,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
@@ -58,6 +75,7 @@ pub struct FnDecl {
 #[derive(Debug, Clone)]
 pub struct ExternDecl {
     pub attrs: Vec<Attr>,
+    pub public: bool,
     pub abi: String,
     pub name: Ident,
     pub params: Vec<Param>,
@@ -74,6 +92,7 @@ pub struct FieldDecl {
 #[derive(Debug, Clone)]
 pub struct StructDecl {
     pub attrs: Vec<Attr>,
+    pub public: bool,
     pub name: Ident,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
@@ -82,6 +101,7 @@ pub struct StructDecl {
 #[derive(Debug, Clone)]
 pub struct EnumDecl {
     pub attrs: Vec<Attr>,
+    pub public: bool,
     pub name: Ident,
     pub variants: Vec<Ident>,
     pub span: Span,
@@ -90,6 +110,7 @@ pub struct EnumDecl {
 #[derive(Debug, Clone)]
 pub struct ConstDecl {
     pub attrs: Vec<Attr>,
+    pub public: bool,
     pub name: Ident,
     pub ty: TypeExpr,
     pub value: Expr,
@@ -107,6 +128,7 @@ pub struct FsmStateDecl {
 #[derive(Debug, Clone)]
 pub struct FsmDecl {
     pub attrs: Vec<Attr>,
+    pub public: bool,
     pub name: Ident,
     pub initial: Ident,
     pub states: Vec<FsmStateDecl>,
@@ -123,11 +145,8 @@ pub struct TypeExpr {
 pub enum TypeExprKind {
     /// `()`
     Void,
-    Named {
-        name: Ident,
-        args: Vec<GenericArg>,
-        unit: Option<UnitExpr>,
-    },
+    /// `name`, or `module::name` when `module` is set.
+    Named { module: Option<Ident>, name: Ident, args: Vec<GenericArg>, unit: Option<UnitExpr> },
 }
 
 #[derive(Debug, Clone)]
@@ -264,7 +283,8 @@ pub enum ExprKind {
     },
     Field(Box<Expr>, Ident),
     Index(Box<Expr>, Box<Expr>),
-    StructLit(Ident, Vec<(Ident, Expr)>),
+    /// `Name { .. }` or `module::Name { .. }`
+    StructLit(Vec<Ident>, Vec<(Ident, Expr)>),
     ArrayLit(Vec<Expr>),
     ArrayRepeat(Box<Expr>, Box<Expr>),
     If(Box<Expr>, Block, Option<Box<Expr>>),

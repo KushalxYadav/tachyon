@@ -62,29 +62,36 @@ impl<'a> Checker<'a> {
             }
             ast::PatKind::Path(segs) => {
                 let shown = segs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
-                if segs.len() != 2 {
+                if segs.len() < 2 {
                     return self.pat_mismatch(p.span, &shown, ty);
                 }
-                let (tn, vn) = (&segs[0].name, &segs[1].name);
+                let prefix = &segs[..segs.len() - 1];
+                let resolved = match self.type_prefix(prefix) {
+                    Some((t, used)) if used == prefix.len() => Some(t.to_type()),
+                    _ => None,
+                };
+                let tn = &prefix.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+                let vn = &segs[segs.len() - 1].name;
+                let vspan = segs[segs.len() - 1].span;
                 match ty {
-                    Type::Enum(i) if self.p.enums[*i].name == *tn => {
+                    Type::Enum(i) if resolved.as_ref() == Some(ty) => {
                         match self.p.enums[*i].variants.iter().position(|x| x == vn) {
                             Some(v) => Pat::Enum(v),
                             None => {
                                 self.err(Diagnostic::error(
                                     "E1001",
-                                    segs[1].span,
+                                    vspan,
                                     format!("enum `{}` has no variant `{}`", tn, vn),
                                 ));
                                 Pat::Wild
                             }
                         }
                     }
-                    Type::Fsm(i) if self.p.fsms[*i].name == *tn => match self.p.fsms[*i].state_index(vn) {
+                    Type::Fsm(i) if resolved.as_ref() == Some(ty) => match self.p.fsms[*i].state_index(vn) {
                         Some(s) => Pat::Fsm(s),
                         None => {
                             let mut d =
-                                Diagnostic::error("E1001", segs[1].span, format!("fsm `{}` has no state `{}`", tn, vn));
+                                Diagnostic::error("E1001", vspan, format!("fsm `{}` has no state `{}`", tn, vn));
                             if let Some(s) = suggest(vn, self.p.fsms[*i].states.iter().map(String::as_str)) {
                                 d = d.help(format!("did you mean `{}`?", s));
                             }

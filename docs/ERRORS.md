@@ -59,6 +59,14 @@ A call passes a different number of arguments than the callee declares.
 
 Identifiers containing `__` are reserved for the compiler's C name mangling, and `extern "C"` functions may not use the `ty` prefixes the compiler emits.
 
+### E1009 — unresolved module
+
+An `import` names a module whose file does not exist (`import a::b;` loads `a/b.ty` relative to the root file's directory), or a path uses a module name that was not imported in this file.
+
+### E1010 — private item
+
+An item of another module is used but not declared `pub` there. Items are private to their module unless marked `pub`.
+
 ## Types and physical units
 
 ### E2001 — type mismatch

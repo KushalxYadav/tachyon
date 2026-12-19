@@ -1,0 +1,4 @@
+// Errors inside an imported module are reported against this file.
+pub fn mixed(a: f32[m], b: f32[s]) -> f32[m] {
+    return a + b; //~ E2002
+}

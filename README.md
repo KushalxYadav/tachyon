@@ -172,6 +172,36 @@ error[E4101]: illegal transition `m -> Fly`: fsm `Mode` declares no transition F
 States can't be forged (`E4105`): fsm values come from `Fsm::new()` and change
 only through transitions; `match` must be exhaustive (`E4104`).
 
+## Modules
+
+Programs can span several files. `import a::b;` loads `a/b.ty` relative to
+the root file, items are private unless marked `pub`, and every proof (units,
+exclusivity, FSM transitions, recursion, stack budgets) runs across the whole
+program:
+
+```tachyon
+import control::pid;
+import flight::vehicle as vehicle;
+
+const DT: f32[s] = 10.0[ms].to[s]();
+
+@task(rate = 100[Hz])
+@stack_max(512)
+fn control(mut v: vehicle::Vehicle) {
+    match v.mode {
+        vehicle::FlightMode::Hover => {
+            let t = pid::compute_vertical_accel(mut v.pid, 10.0[m], v.alt, DT);
+            vehicle::integrate(mut v, t, DT);
+        }
+        _ => {}
+    }
+}
+```
+
+Diagnostics point into whichever file holds the problem, reports use
+qualified names (`control::pid::compute_vertical_accel`), and the C output
+names module items `ty_control__pid__compute_vertical_accel`.
+
 ## Quick start
 
 ```bash
@@ -188,6 +218,10 @@ cargo build --release
 
 ```bash
 ./target/release/tyc run examples/imu_attitude.ty --link examples/imu_attitude.c
+```
+
+```bash
+./target/release/tyc run examples/drone/main.ty
 ```
 
 ```bash
@@ -210,6 +244,7 @@ cargo build --release
 | `examples/flight_controller.ty` | the canonical PID + flight-mode FSM |
 | `examples/altitude_hold_sim.ty` | closed-loop simulation: 100 Hz `@task`, verified FSM mission, stack budget |
 | `examples/imu_attitude.ty` (+ `.c` HAL stub) | trusted FFI with declared stack cost, `RingBuf` smoothing, `deg`↔`rad`, `Result` faults |
+| `examples/drone/main.ty` (+ `control/`, `flight/`) | the altitude-hold simulation split into modules with `import` and `pub` |
 
 ## Architecture
 
@@ -254,7 +289,8 @@ and saturating float→int casts).
 Tachyon v0.1 is a complete, working vertical slice, not a production
 toolchain. Known limits, by design or not yet done:
 
-* Single-file programs; no modules, user generics, methods/traits or closures.
+* No user generics, methods/traits or closures. Modules are files imported
+  by path (see SPEC §2.2); there is no package manager or separate compilation.
 * No mutable globals and no model of ISR/task concurrency: state is passed
   explicitly (`mut` parameters, task state). Hardware access is via
   `extern "C"`.

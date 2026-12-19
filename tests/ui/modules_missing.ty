@@ -1,0 +1,2 @@
+import mods::does_not_exist; //~ E1009
+fn main() {}

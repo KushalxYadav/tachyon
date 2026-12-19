@@ -292,7 +292,7 @@ impl<'a> Checker<'a> {
                 }
                 return mk(ExprKind::Local(id), ty, sp);
             }
-            if let Some(&id) = self.const_names.get(name) {
+            if let Some(id) = self.const_in(self.cur, &path[0]) {
                 self.const_value(id);
                 let ty = self.p.consts[id].ty.clone();
                 return mk(ExprKind::Const(id), ty, sp);
@@ -309,7 +309,7 @@ impl<'a> Checker<'a> {
                     }
                 };
             }
-            if self.fn_names.contains_key(name) {
+            if self.fn_names.contains_key(&(self.cur, name.clone())) {
                 self.err(
                     Diagnostic::error("E2011", sp, format!("`{}` is a function, not a value", name))
                         .help("functions are not first-class values; call it with `(...)`"),
@@ -318,71 +318,109 @@ impl<'a> Checker<'a> {
             }
             let mut d = Diagnostic::error("E1001", sp, format!("cannot find value `{}` in this scope", name));
             let mut cands: Vec<String> = self.fx.scopes.iter().flat_map(|s| s.keys().cloned()).collect();
-            cands.extend(self.const_names.keys().cloned());
+            cands.extend(self.local_names(&self.const_names));
             if let Some(s) = suggest(name, cands.iter().map(String::as_str)) {
                 d = d.help(format!("did you mean `{}`?", s));
             }
             self.err(d);
             return error_expr(sp);
         }
+        // `module::CONST`
         if path.len() == 2 {
-            let (a, b) = (&path[0], &path[1]);
-            match self.type_names.get(&a.name).copied() {
-                Some(TypeName::Enum(i)) => {
-                    return match self.p.enums[i].variants.iter().position(|v| *v == b.name) {
-                        Some(v) => mk(ExprKind::EnumVariant(i, v), Type::Enum(i), sp),
-                        None => {
-                            let mut d = Diagnostic::error(
-                                "E1001",
-                                b.span,
-                                format!("enum `{}` has no variant `{}`", a.name, b.name),
-                            );
-                            if let Some(s) = suggest(&b.name, self.p.enums[i].variants.iter().map(String::as_str)) {
-                                d = d.help(format!("did you mean `{}::{}`?", a.name, s));
-                            }
-                            self.err(d);
-                            error_expr(sp)
-                        }
-                    };
+            if let Some(m) = self.module_alias(&path[0].name) {
+                let (a, b) = (&path[0], &path[1]);
+                if let Some(id) = self.const_in(m, b) {
+                    self.const_value(id);
+                    let ty = self.p.consts[id].ty.clone();
+                    return mk(ExprKind::Const(id), ty, sp);
                 }
-                Some(TypeName::Fsm(i)) => {
-                    let Some(s) = self.p.fsms[i].state_index(&b.name) else {
-                        let mut d =
-                            Diagnostic::error("E1001", b.span, format!("fsm `{}` has no state `{}`", a.name, b.name));
-                        if let Some(s) = suggest(&b.name, self.p.fsms[i].states.iter().map(String::as_str)) {
-                            d = d.help(format!("did you mean `{}::{}`?", a.name, s));
-                        }
-                        self.err(d);
-                        return error_expr(sp);
-                    };
-                    if !allow_state {
-                        self.err(
-                            Diagnostic::error(
-                                "E4105",
-                                sp,
-                                format!("cannot construct fsm state `{}::{}` directly", a.name, b.name),
-                            )
-                            .label("forged state value")
-                            .note("fsm states may only appear in patterns and as operands of `==` / `!=`")
-                            .help(format!(
-                                "start in the initial state with `{}::new()` and change state with `place -> {}`",
-                                a.name, b.name
-                            )),
-                        );
-                    }
-                    return mk(ExprKind::FsmState(i, s), Type::Fsm(i), sp);
+                let key = (m, b.name.clone());
+                let mut d = if self.fn_names.contains_key(&key) {
+                    Diagnostic::error("E2011", sp, format!("`{}::{}` is a function, not a value", a.name, b.name))
+                        .help("functions are not first-class values; call it with `(...)`")
+                } else if self.type_names.contains_key(&key) {
+                    Diagnostic::error("E1001", sp, format!("`{}::{}` is a type, not a value", a.name, b.name))
+                } else {
+                    Diagnostic::error(
+                        "E1001",
+                        b.span,
+                        format!("module `{}` has no value `{}`", self.modules[m].name, b.name),
+                    )
+                };
+                let cands: Vec<String> =
+                    self.const_names.keys().filter(|(mm, _)| *mm == m).map(|(_, n)| n.clone()).collect();
+                if let Some(sg) = suggest(&b.name, cands.iter().map(String::as_str)) {
+                    d = d.help(format!("did you mean `{}::{}`?", a.name, sg));
                 }
-                _ => {}
+                self.err(d);
+                return error_expr(sp);
             }
+        }
+        // `Type::Variant` / `module::Type::Variant`
+        let Some((tn, used)) = self.type_prefix(path) else {
+            let shown = path.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
             self.err(Diagnostic::error(
                 "E1001",
                 sp,
-                format!("cannot find `{}::{}`: `{}` is not an enum or fsm", a.name, b.name, a.name),
+                format!("cannot find `{}`: `{}` is not an enum, fsm or imported module", shown, path[0].name),
             ));
             return error_expr(sp);
+        };
+        if path.len() != used + 1 {
+            self.err(Diagnostic::error("E1001", sp, "expected a path of the form `Type::Variant`"));
+            return error_expr(sp);
         }
-        self.err(Diagnostic::error("E1001", sp, "nested paths are not supported"));
-        error_expr(sp)
+        let tname = path[..used].iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+        let b = &path[used];
+        match tn {
+            TypeName::Enum(i) => match self.p.enums[i].variants.iter().position(|v| *v == b.name) {
+                Some(v) => mk(ExprKind::EnumVariant(i, v), Type::Enum(i), sp),
+                None => {
+                    let mut d =
+                        Diagnostic::error("E1001", b.span, format!("enum `{}` has no variant `{}`", tname, b.name));
+                    if let Some(s) = suggest(&b.name, self.p.enums[i].variants.iter().map(String::as_str)) {
+                        d = d.help(format!("did you mean `{}::{}`?", tname, s));
+                    }
+                    self.err(d);
+                    error_expr(sp)
+                }
+            },
+            TypeName::Fsm(i) => {
+                let Some(s) = self.p.fsms[i].state_index(&b.name) else {
+                    let mut d =
+                        Diagnostic::error("E1001", b.span, format!("fsm `{}` has no state `{}`", tname, b.name));
+                    if let Some(s) = suggest(&b.name, self.p.fsms[i].states.iter().map(String::as_str)) {
+                        d = d.help(format!("did you mean `{}::{}`?", tname, s));
+                    }
+                    self.err(d);
+                    return error_expr(sp);
+                };
+                if !allow_state {
+                    self.err(
+                        Diagnostic::error(
+                            "E4105",
+                            sp,
+                            format!("cannot construct fsm state `{}::{}` directly", tname, b.name),
+                        )
+                        .label("forged state value")
+                        .note("fsm states may only appear in patterns and as operands of `==` / `!=`")
+                        .help(format!(
+                            "start in the initial state with `{}::new()` and change state with `place -> {}`",
+                            tname, b.name
+                        )),
+                    );
+                }
+                mk(ExprKind::FsmState(i, s), Type::Fsm(i), sp)
+            }
+            TypeName::Struct(_) => {
+                self.err(Diagnostic::error(
+                    "E1001",
+                    sp,
+                    format!("cannot find `{}::{}`: `{}` is a struct, not an enum or fsm", tname, b.name, tname),
+                ));
+                error_expr(sp)
+            }
+        }
     }
 
     fn unary(&mut self, op: UnOp, x: &ast::Expr, sp: Span, expected: Option<&Type>) -> Expr {
@@ -620,24 +658,24 @@ impl<'a> Checker<'a> {
             }
         };
         let fsm_name = self.p.fsms[fid].name.clone();
-        let sname = match state {
-            [s] => s,
-            [ty, s] => {
-                if ty.name != fsm_name {
-                    self.err(Diagnostic::error(
-                        "E2001",
-                        ty.span,
-                        format!("expected a state of fsm `{}`, found `{}::{}`", fsm_name, ty.name, s.name),
-                    ));
-                    return mk(ExprKind::Error, Type::Void, sp);
-                }
-                s
-            }
-            _ => {
-                self.err(Diagnostic::error("E1001", sp, "invalid state path"));
+        let Some(sname) = state.last() else {
+            self.err(Diagnostic::error("E1001", sp, "invalid state path"));
+            return mk(ExprKind::Error, Type::Void, sp);
+        };
+        if state.len() > 1 {
+            let prefix = &state[..state.len() - 1];
+            let ok =
+                matches!(self.type_prefix(prefix), Some((TypeName::Fsm(i), used)) if i == fid && used == prefix.len());
+            if !ok {
+                let shown = state.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("::");
+                self.err(Diagnostic::error(
+                    "E2001",
+                    prefix[0].span.to(prefix[prefix.len() - 1].span),
+                    format!("expected a state of fsm `{}`, found `{}`", fsm_name, shown),
+                ));
                 return mk(ExprKind::Error, Type::Void, sp);
             }
-        };
+        }
         let Some(si) = self.p.fsms[fid].state_index(&sname.name) else {
             let mut d =
                 Diagnostic::error("E1001", sname.span, format!("fsm `{}` has no state `{}`", fsm_name, sname.name));
@@ -750,9 +788,15 @@ impl<'a> Checker<'a> {
         mk(ExprKind::Index(Box::new(b), Box::new(i)), elem, sp)
     }
 
-    fn struct_lit(&mut self, name: &ast::Ident, fields: &[(ast::Ident, ast::Expr)], sp: Span) -> Expr {
-        let si = match self.type_names.get(&name.name).copied() {
-            Some(TypeName::Struct(i)) => i,
+    fn struct_lit(&mut self, path: &[ast::Ident], fields: &[(ast::Ident, ast::Expr)], sp: Span) -> Expr {
+        let shown = path.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("::");
+        let found = match self.type_prefix(path) {
+            Some((TypeName::Struct(i), used)) if used == path.len() => Some(i),
+            _ => None,
+        };
+        let name = &ast::Ident { name: shown.clone(), span: path[0].span.to(path[path.len() - 1].span) };
+        let si = match found {
+            Some(i) => i,
             _ => {
                 self.err(Diagnostic::error("E1003", name.span, format!("cannot find struct `{}`", name.name)));
                 for (_, f) in fields {

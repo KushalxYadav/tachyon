@@ -1,0 +1,22 @@
+// Real-time proofs see through module boundaries.
+import mods::geo;
+import mods::cycle_a;
+
+@realtime
+fn uses_non_rt(v: geo::Vec2) -> f32[m] {
+    return geo::len(v); //~ E4002
+}
+
+@realtime
+fn rec(n: i32) -> i32 {
+    return cycle_a::ping(n); //~ E4002
+}
+
+@stack_max(16)
+fn tiny(v: geo::Vec2) -> f32[m] { //~ E4005
+    return geo::rt_len(v);
+}
+
+fn transitions(mut n: geo::Nav) {
+    n -> geo::Nav::Hold; //~ E4101
+}

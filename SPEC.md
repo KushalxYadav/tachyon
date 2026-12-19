@@ -25,7 +25,7 @@ Design goals, in priority order:
   `else if` chains) is limited to 256 levels (`E0101`), which bounds the
   recursion of every compiler pass.
 * Keywords: `fn let mut const struct enum fsm extern if else while for in loop
-  match return break continue true false as`.
+  match return break continue true false as pub import`.
   Contextual words (ordinary identifiers elsewhere): `state`, `terminal`,
   `initial` (inside `fsm`), `max` (inside `loop(...)`), `rate` (inside `@task`).
 * Integer literals: `42`, `1_000`, `0xFF`, `0b1010`.
@@ -44,10 +44,12 @@ enum Name { A, B, C }
 fsm Name initial(S0) { state S0 -> S1 | S2; ...; terminal state Done; }
 @attrs fn name(mut p: T, q: U) -> R { ... }
 @realtime extern "C" fn hal_read() -> f32[Pa];
+import sensors::imu;          // see §2.2
+pub fn exported() { ... }     // `pub` makes an item visible to other modules
 ```
 
-Items may appear in any order (whole-file name resolution). Duplicate names are
-`E1002`.
+Items may appear in any order (whole-program name resolution). Duplicate names
+within a module are `E1002`.
 
 ### 2.1 Attributes
 
@@ -58,6 +60,46 @@ Items may appear in any order (whole-file name resolution). Duplicate names are
 | `@task(rate = F[Hz])` | `fn` | periodic task; implies `@realtime`; takes no parameters or one `mut` state parameter; returns `()`; rate must be a positive frequency. The C output defines `TY_TASK_<NAME>_RATE_HZ` and `TY_TASK_<NAME>_PERIOD_US` |
 
 Unknown or misplaced attributes are `E0102`; malformed real-time attributes are `E4006`.
+
+### 2.2 Modules
+
+A program is a root file plus the modules it imports, transitively.
+
+```tachyon
+import control::pid;            // loads control/pid.ty, referred to as `pid`
+import flight::vehicle as v;    // loads flight/vehicle.ty, referred to as `v`
+
+fn step(mut s: v::Vehicle) -> f32[m/s^2] {
+    return pid::compute(mut s.pid, 10.0[m], s.alt, pid::DT);
+}
+```
+
+* `import a::b::c;` loads `a/b/c.ty` **relative to the root file's
+  directory**, whichever module contains the import. A missing file is
+  `E1009`. Each module is loaded once, so import cycles are allowed.
+* An import binds a local module name: the last path segment, or the name
+  after `as`. Two imports with the same local name, or an item named like an
+  imported module, are `E1002`. Module names are not transitive: a module
+  must import what it uses.
+* Items are **private** to their module unless declared `pub`
+  (`pub fn`, `pub struct`, `pub enum`, `pub fsm`, `pub const`,
+  `pub extern "C" fn`). Using another module's private item is `E1010`.
+  Struct fields, enum variants and fsm states are visible wherever their
+  type is.
+* Qualified paths: `m::f(..)`, `m::CONST`, `m::Type` (in types and struct
+  literals), `m::Enum::Variant`, `m::Fsm::new()`, `m::Fsm::State` (in
+  patterns, comparisons and transitions). An unknown qualifier is `E1009`.
+* Every proof is whole-program: units, exclusivity, fsm transitions,
+  recursion (across modules) and stack budgets (along call chains through
+  any number of modules). Diagnostics point into whichever file holds the
+  offending code, and qualified names (`control::pid::step`) appear in
+  messages and reports.
+* `fn main` is the entry point only in the root file.
+* In C, module items are named `ty_<module>__<item>` with `::` spelled `__`
+  (e.g. `ty_control__pid__compute`). User identifiers can never contain
+  `__`, and a name registry suffixes the rare remaining clash, so every
+  emitted symbol is unique. Identical `extern "C"` declarations may appear in
+  several modules; conflicting ones are `E1002`.
 
 ## 3. Types and physical units
 

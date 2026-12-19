@@ -116,6 +116,8 @@ impl Diags {
 pub struct SourceFile {
     pub name: String,
     pub text: String,
+    /// Offset of this file's first byte in the global span space.
+    pub base: u32,
     line_starts: Vec<usize>,
 }
 
@@ -128,12 +130,17 @@ impl SourceFile {
                 line_starts.push(i + 1);
             }
         }
-        SourceFile { name: name.into(), text, line_starts }
+        SourceFile { name: name.into(), text, base: 0, line_starts }
+    }
+
+    /// Whether a global offset falls inside this file (end of file included).
+    pub fn contains(&self, pos: u32) -> bool {
+        pos >= self.base && (pos - self.base) as usize <= self.text.len()
     }
 
     /// 1-based (line, column) of a byte offset. Columns count characters.
     pub fn line_col(&self, pos: u32) -> (usize, usize) {
-        let pos = (pos as usize).min(self.text.len());
+        let pos = (pos.saturating_sub(self.base) as usize).min(self.text.len());
         let line = match self.line_starts.binary_search(&pos) {
             Ok(l) => l,
             Err(l) => l - 1,
@@ -186,72 +193,126 @@ impl SourceFile {
 
     /// Render a diagnostic in a rustc-like human readable format.
     pub fn render(&self, d: &Diagnostic) -> String {
-        let mut out = String::new();
-        let kind = match d.severity {
-            Severity::Error => "error",
-            Severity::Warning => "warning",
-        };
-        let _ = writeln!(out, "{}[{}]: {}", kind, d.code, d.message);
-        let (line, col) = self.line_col(d.span.lo);
-        let mut max_line = line;
-        for (s, _) in &d.secondary {
-            max_line = max_line.max(self.line_col(s.lo).0);
-        }
-        let gutter = max_line.to_string().len();
-        let _ = writeln!(out, "{:>gutter$}--> {}:{}:{}", "", self.name, line, col);
-        // labels on the primary line share its snippet; others get their own
-        let mut marks: Vec<(Span, char, Option<&str>)> = vec![(d.span, '^', d.label.as_deref())];
-        let mut others = Vec::new();
-        for (s, l) in &d.secondary {
-            if self.line_col(s.lo).0 == line && *s != d.span {
-                marks.push((*s, '-', Some(l.as_str())));
-            } else if self.line_col(s.lo).0 != line {
-                others.push((*s, l.as_str()));
-            }
-        }
-        self.snippet(&mut out, &marks, gutter);
-        for (s, l) in others {
-            let (sl, sc) = self.line_col(s.lo);
-            let _ = writeln!(out, "{:>gutter$}::: {}:{}:{}", "", self.name, sl, sc);
-            self.snippet(&mut out, &[(s, '-', Some(l))], gutter);
-        }
-        if !d.notes.is_empty() || !d.help.is_empty() {
-            let _ = writeln!(out, "{:>gutter$} |", "");
-        }
-        for n in &d.notes {
-            let mut lines = n.lines();
-            if let Some(first) = lines.next() {
-                let _ = writeln!(out, "{:>gutter$} = note: {}", "", first);
-            }
-            for rest in lines {
-                let _ = writeln!(out, "{:>gutter$}         {}", "", rest);
-            }
-        }
-        for h in &d.help {
-            let _ = writeln!(out, "{:>gutter$} = help: {}", "", h);
-        }
-        out
+        render_diag(d, &|_| self)
     }
 
     /// Render all diagnostics followed by a summary line.
     pub fn render_all(&self, diags: &Diags) -> String {
-        let mut out = String::new();
-        for d in &diags.items {
-            out.push_str(&self.render(d));
-            out.push('\n');
-        }
-        let n = diags.error_count();
-        if n > 0 {
-            let _ = writeln!(
-                out,
-                "error: could not compile `{}` due to {} previous error{}",
-                self.name,
-                n,
-                if n == 1 { "" } else { "s" }
-            );
-        }
-        out
+        render_all_with(diags, &self.name, &|_| self)
     }
+}
+
+/// Every source file of a program, laid out in one global offset space so a
+/// `Span` identifies its file without carrying a file id.
+#[derive(Debug, Clone, Default)]
+pub struct SourceMap {
+    /// Display name of the root file.
+    pub name: String,
+    pub files: Vec<SourceFile>,
+}
+
+impl SourceMap {
+    pub fn new(name: impl Into<String>) -> SourceMap {
+        SourceMap { name: name.into(), files: Vec::new() }
+    }
+
+    /// Add a file; returns its index. Files are separated by a one-byte gap.
+    pub fn add(&mut self, name: impl Into<String>, text: impl Into<String>) -> usize {
+        let mut f = SourceFile::new(name, text);
+        f.base = self.files.last().map(|l| l.base + l.text.len() as u32 + 1).unwrap_or(0);
+        self.files.push(f);
+        self.files.len() - 1
+    }
+
+    pub fn file_of(&self, pos: u32) -> &SourceFile {
+        self.files.iter().rev().find(|f| pos >= f.base).or(self.files.first()).expect("empty source map")
+    }
+
+    /// 1-based (line, column) of a global offset within its own file.
+    pub fn line_col(&self, pos: u32) -> (usize, usize) {
+        self.file_of(pos).line_col(pos)
+    }
+
+    pub fn render(&self, d: &Diagnostic) -> String {
+        render_diag(d, &|pos| self.file_of(pos))
+    }
+
+    pub fn render_all(&self, diags: &Diags) -> String {
+        render_all_with(diags, &self.name, &|pos| self.file_of(pos))
+    }
+}
+
+type Lookup<'a> = dyn Fn(u32) -> &'a SourceFile + 'a;
+
+fn render_diag<'a>(d: &Diagnostic, file_of: &Lookup<'a>) -> String {
+    let mut out = String::new();
+    let kind = match d.severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+    };
+    let _ = writeln!(out, "{}[{}]: {}", kind, d.code, d.message);
+    let pf = file_of(d.span.lo);
+    let (line, col) = pf.line_col(d.span.lo);
+    let mut max_line = line;
+    for (s, _) in &d.secondary {
+        max_line = max_line.max(file_of(s.lo).line_col(s.lo).0);
+    }
+    let gutter = max_line.to_string().len();
+    let _ = writeln!(out, "{:>gutter$}--> {}:{}:{}", "", pf.name, line, col);
+    // labels on the primary line share its snippet; others get their own
+    let mut marks: Vec<(Span, char, Option<&str>)> = vec![(d.span, '^', d.label.as_deref())];
+    let mut others = Vec::new();
+    for (s, l) in &d.secondary {
+        let sf = file_of(s.lo);
+        let same_line = std::ptr::eq(sf, pf) && sf.line_col(s.lo).0 == line;
+        if same_line && *s != d.span {
+            marks.push((*s, '-', Some(l.as_str())));
+        } else if !same_line {
+            others.push((*s, l.as_str()));
+        }
+    }
+    pf.snippet(&mut out, &marks, gutter);
+    for (s, l) in others {
+        let sf = file_of(s.lo);
+        let (sl, sc) = sf.line_col(s.lo);
+        let _ = writeln!(out, "{:>gutter$}::: {}:{}:{}", "", sf.name, sl, sc);
+        sf.snippet(&mut out, &[(s, '-', Some(l))], gutter);
+    }
+    if !d.notes.is_empty() || !d.help.is_empty() {
+        let _ = writeln!(out, "{:>gutter$} |", "");
+    }
+    for n in &d.notes {
+        let mut lines = n.lines();
+        if let Some(first) = lines.next() {
+            let _ = writeln!(out, "{:>gutter$} = note: {}", "", first);
+        }
+        for rest in lines {
+            let _ = writeln!(out, "{:>gutter$}         {}", "", rest);
+        }
+    }
+    for h in &d.help {
+        let _ = writeln!(out, "{:>gutter$} = help: {}", "", h);
+    }
+    out
+}
+
+fn render_all_with<'a>(diags: &Diags, name: &str, file_of: &Lookup<'a>) -> String {
+    let mut out = String::new();
+    for d in &diags.items {
+        out.push_str(&render_diag(d, file_of));
+        out.push('\n');
+    }
+    let n = diags.error_count();
+    if n > 0 {
+        let _ = writeln!(
+            out,
+            "error: could not compile `{}` due to {} previous error{}",
+            name,
+            n,
+            if n == 1 { "" } else { "s" }
+        );
+    }
+    out
 }
 
 #[cfg(test)]

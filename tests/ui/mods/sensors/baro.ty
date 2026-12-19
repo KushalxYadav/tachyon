@@ -1,0 +1,7 @@
+// A module importing another module (relative to the root file's directory).
+import mods::geo;
+
+pub fn altitude(p: f32[hPa]) -> f32[m] {
+    let v = geo::Vec2 { x: 0.0[m], y: (1013.25[hPa] - p).value() * 8.3[m] };
+    return geo::len(v);
+}

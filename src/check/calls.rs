@@ -111,61 +111,76 @@ impl<'a> Checker<'a> {
                 return error_expr(sp);
             }
         };
-        if path.len() == 2 {
-            let (a, b) = (&path[0].name, &path[1].name);
-            if b == "new" {
-                if a == "RingBuf" {
-                    self.reject_mut_markers(args, "`RingBuf::new`");
-                    if !self.arity("RingBuf::new", args, 0, sp) {
-                        return error_expr(sp);
-                    }
-                    return match expected {
-                        Some(t @ Type::RingBuf(..)) => mk(ExprKind::RingNew, t.clone(), sp),
-                        _ => {
-                            self.err(
-                                Diagnostic::error(
-                                    "E2008",
-                                    sp,
-                                    "cannot infer the element type and capacity of `RingBuf::new()`",
-                                )
-                                .help(
-                                    "annotate the binding, e.g. `let mut buf: RingBuf<f32[m], 16> = RingBuf::new();`",
-                                ),
-                            );
-                            error_expr(sp)
-                        }
-                    };
+        if path.len() == 2 && path[0].name == "RingBuf" && path[1].name == "new" {
+            self.reject_mut_markers(args, "`RingBuf::new`");
+            if !self.arity("RingBuf::new", args, 0, sp) {
+                return error_expr(sp);
+            }
+            return match expected {
+                Some(t @ Type::RingBuf(..)) => mk(ExprKind::RingNew, t.clone(), sp),
+                _ => {
+                    self.err(
+                        Diagnostic::error(
+                            "E2008",
+                            sp,
+                            "cannot infer the element type and capacity of `RingBuf::new()`",
+                        )
+                        .help("annotate the binding, e.g. `let mut buf: RingBuf<f32[m], 16> = RingBuf::new();`"),
+                    );
+                    error_expr(sp)
                 }
-                if let Some(TypeName::Fsm(i)) = self.type_names.get(a).copied() {
+            };
+        }
+        let shown = path.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("::");
+        // `Fsm::new()` / `module::Fsm::new()`
+        if path.len() >= 2 && path[path.len() - 1].name == "new" && self.module_alias(&path[0].name).is_none()
+            || path.len() == 3 && path[2].name == "new"
+        {
+            let prefix = &path[..path.len() - 1];
+            if let Some((TypeName::Fsm(i), used)) = self.type_prefix(prefix) {
+                if used == prefix.len() {
                     self.reject_mut_markers(args, "an fsm constructor");
-                    if !self.arity(&format!("{}::new", a), args, 0, sp) {
+                    if !self.arity(&shown, args, 0, sp) {
                         return error_expr(sp);
                     }
                     return mk(ExprKind::FsmNew(i), Type::Fsm(i), sp);
                 }
             }
-            self.err(Diagnostic::error("E1001", callee.span, format!("cannot find function `{}::{}`", a, b)));
+            self.err(Diagnostic::error("E1001", callee.span, format!("cannot find function `{}`", shown)));
             return error_expr(sp);
         }
-        if path.len() != 1 {
-            self.err(Diagnostic::error("E1001", callee.span, "nested paths are not supported"));
-            return error_expr(sp);
-        }
-        let name = path[0].name.as_str();
-        match name {
+        // `module::function()`
+        let (fn_mod, fn_ident) = match path.as_slice() {
+            [f] => (self.cur, f),
+            [m, f] => match self.resolve_alias(m) {
+                Some(mi) => (mi, f),
+                None => return error_expr(sp),
+            },
+            _ => {
+                self.err(Diagnostic::error("E1001", callee.span, format!("cannot find function `{}`", shown)));
+                return error_expr(sp);
+            }
+        };
+        let name = shown.as_str();
+        match if path.len() == 1 { name } else { "" } {
             "Some" | "Ok" | "Err" => return self.ctor(name, args, sp, expected),
             "print" | "println" => return self.print(name == "println", args, sp),
             "trace" => return self.trace(args, sp),
             _ => {}
         }
-        if let Some(b) = Builtin::from_name(name) {
+        if let (Some(b), 1) = (Builtin::from_name(name), path.len()) {
             return self.builtin(b, name, args, sp);
         }
-        let Some(&fid) = self.fn_names.get(name) else {
+        let Some(fid) = self.fn_in(fn_mod, fn_ident) else {
             let mut d = Diagnostic::error("E1001", callee.span, format!("cannot find function `{}`", name));
-            let cands: Vec<String> =
-                self.fn_names.keys().cloned().chain(super::RESERVED_VALUES.iter().map(|s| s.to_string())).collect();
-            if let Some(s) = suggest(name, cands.iter().map(String::as_str)) {
+            let cands: Vec<String> = self
+                .fn_names
+                .keys()
+                .filter(|(m, _)| *m == fn_mod)
+                .map(|(_, n)| n.clone())
+                .chain(super::RESERVED_VALUES.iter().map(|s| s.to_string()))
+                .collect();
+            if let Some(s) = suggest(&fn_ident.name, cands.iter().map(String::as_str)) {
                 d = d.help(format!("did you mean `{}`?", s));
             }
             self.err(d);
