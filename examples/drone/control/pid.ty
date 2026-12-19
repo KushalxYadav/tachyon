@@ -11,28 +11,30 @@ pub struct PidController {
     prev_error: f32[m],
 }
 
-pub fn new(kp: f32[1/s^2], ki: f32[1/s^3], kd: f32[1/s]) -> PidController {
-    return PidController { kp: kp, ki: ki, kd: kd, integral: 0.0[m*s], prev_error: 0.0[m] };
-}
+impl PidController {
+    pub fn new(kp: f32[1/s^2], ki: f32[1/s^3], kd: f32[1/s]) -> PidController {
+        return PidController { kp: kp, ki: ki, kd: kd, integral: 0.0[m*s], prev_error: 0.0[m] };
+    }
 
-@realtime
-@stack_max(256)
-pub fn compute_vertical_accel(
-    mut pid: PidController,
-    target_alt: f32[m],
-    current_alt: f32[m],
-    dt: f32[s]
-) -> f32[m/s^2] {
-    let err: f32[m] = target_alt - current_alt;
-    pid.integral = clamp(pid.integral + err * dt, -10.0[m*s], 10.0[m*s]);
-    let deriv: f32[m/s] = (err - pid.prev_error) / dt;
-    pid.prev_error = err;
+    @realtime
+    @stack_max(256)
+    pub fn compute_vertical_accel(
+        mut self,
+        target_alt: f32[m],
+        current_alt: f32[m],
+        dt: f32[s]
+    ) -> f32[m/s^2] {
+        let err: f32[m] = target_alt - current_alt;
+        self.integral = clamp(self.integral + err * dt, -10.0[m*s], 10.0[m*s]);
+        let deriv: f32[m/s] = (err - self.prev_error) / dt;
+        self.prev_error = err;
 
-    let command: f32[m/s^2] =
-        (pid.kp * err) +
-        (pid.ki * pid.integral) +
-        (pid.kd * deriv) +
-        GRAVITY;
+        let command: f32[m/s^2] =
+            (self.kp * err) +
+            (self.ki * self.integral) +
+            (self.kd * deriv) +
+            GRAVITY;
 
-    return clamp(command, 0.0[m/s^2], MAX_THRUST);
+        return clamp(command, 0.0[m/s^2], MAX_THRUST);
+    }
 }

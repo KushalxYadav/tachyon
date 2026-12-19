@@ -1,0 +1,35 @@
+import mods::geo;
+
+struct P { a: f32, b: f32 }
+
+impl P {
+    fn make() -> P { return P { a: 0.0, b: 0.0 }; }
+    fn set(mut self, v: f32) { self.a = v; }
+    fn get(self) -> f32 { return self.a; }
+    fn get(self) -> f32 { return self.b; } //~ E1002
+}
+
+impl Missing { //~ E1003
+    fn f(self) {}
+}
+
+fsm F initial(A) { state A -> B; state B -> A; }
+
+impl F {
+    fn new() -> F { return F::new(); } //~ E1002
+}
+
+fn uses() {
+    let p = P::make();
+    p.set(1.0); //~ E3002
+    P::make().set(1.0); //~ E3006
+    let mut q = P::make();
+    q.set(q.b); //~ E3001
+    let r = q.make(); //~ E1006
+    q.set(1.0, 2.0); //~ E1007
+    P::set(q, 1.0); //~ E3003
+    let s = P::nope(); //~ E1001
+    let u = q.nope(); //~ E1006
+    let v = geo::Vec2::origin();
+    let w = v.secret(); //~ E1010
+}

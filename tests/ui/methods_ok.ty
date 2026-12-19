@@ -1,0 +1,48 @@
+// Methods, associated functions, UFCS, methods on enums/fsms and on types
+// from other modules.
+import mods::geo;
+
+struct Counter { n: i32 }
+
+impl Counter {
+    fn zero() -> Counter { return Counter { n: 0 }; }
+    fn bump(mut self, by: i32) { self.n = self.n + by; }
+    fn get(self) -> i32 { return self.n; }
+    fn twice(mut self) { self.bump(1); self.bump(1); }
+}
+
+enum Dir { Left, Right }
+
+impl Dir {
+    fn flip(self) -> Dir {
+        match self { Left => Dir::Right, Right => Dir::Left }
+    }
+}
+
+fsm Door initial(Closed) {
+    state Closed -> Open;
+    state Open   -> Closed;
+}
+
+impl Door {
+    fn cycle(mut self) {
+        match self {
+            Closed => self -> Open,
+            Open => self -> Closed,
+        }
+    }
+}
+
+fn main() {
+    let mut c = Counter::zero();
+    c.bump(2);
+    Counter::bump(mut c, 3);
+    c.twice();
+    let d = Dir::Left.flip();
+    let mut door = Door::new();
+    door.cycle();
+    let mut v = geo::Vec2::origin();
+    v.shift(3.0[m]);
+    let n2: f32[m^2] = v.norm2();
+    println("{} {} {} {}", c.get(), d, door, n2);
+}

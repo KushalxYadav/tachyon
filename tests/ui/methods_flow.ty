@@ -1,0 +1,22 @@
+// Post-typecheck proofs inside and around methods.
+fsm F initial(A) { state A -> B; state B -> A; }
+
+impl F {
+    fn to_b(mut self) { self -> B; } //~ E4101
+    fn safe(mut self) { match self { A => self -> B, B => self -> A } }
+}
+
+struct S { v: f32 }
+
+impl S {
+    fn slow(self) -> f32 { return self.v; }
+    @realtime
+    fn fast(self) -> f32 { return self.slow(); } //~ E4002
+}
+
+fn caller() {
+    let mut f = F::new();
+    f -> B;
+    f.safe();
+    f -> B; //~ E4101
+}

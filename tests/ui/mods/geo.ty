@@ -21,3 +21,10 @@ pub fn rt_len(v: Vec2) -> f32[m] { return sqrt(v.x * v.x + v.y * v.y); }
 fn private_helper() -> i32 { return 1; }
 
 struct Hidden { a: i32 }
+
+impl Vec2 {
+    pub fn origin() -> Vec2 { return Vec2 { x: 0.0[m], y: 0.0[m] }; }
+    pub fn norm2(self) -> f32[m^2] { return self.x * self.x + self.y * self.y; }
+    pub fn shift(mut self, dx: f32[m]) { self.x = self.x + dx; }
+    fn secret(self) -> i32 { return 7; }
+}

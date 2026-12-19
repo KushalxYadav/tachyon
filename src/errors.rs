@@ -33,14 +33,16 @@ catalog! {
     "E1002" => "duplicate definition":
         "Two items, fields, parameters, variants or fsm states share the same name.",
     "E1003" => "undefined type":
-        "A type name does not refer to a primitive, struct, enum, fsm or built-in container.",
+        "A type name does not refer to a primitive, struct, enum, fsm or built-in container, or\n\
+         an `impl` block names a type that is not declared in the same module.",
     "E1004" => "unknown, missing or duplicate field":
         "A struct literal or field access names a field the struct does not have, omits a\n\
          field, or initialises a field twice.",
     "E1005" => "unknown unit":
         "A unit annotation names an unknown unit symbol. See SPEC.md section 3 for the table.",
     "E1006" => "unknown method":
-        "The receiver type has no built-in method of that name.",
+        "The receiver type has no built-in or `impl` method of that name, or the function\n\
+         is an associated function (no `self`), which is called as `Type::f(..)`.",
     "E1007" => "wrong number of arguments":
         "A call passes a different number of arguments than the callee declares.",
     "E1008" => "reserved identifier":

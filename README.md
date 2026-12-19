@@ -190,17 +190,21 @@ const DT: f32[s] = 10.0[ms].to[s]();
 fn control(mut v: vehicle::Vehicle) {
     match v.mode {
         vehicle::FlightMode::Hover => {
-            let t = pid::compute_vertical_accel(mut v.pid, 10.0[m], v.alt, DT);
-            vehicle::integrate(mut v, t, DT);
+            let t = v.pid.compute_vertical_accel(10.0[m], v.alt, DT);
+            v.integrate(t, DT);
         }
         _ => {}
     }
 }
 ```
 
+Types get methods with `impl` blocks: `mut self` methods are mutating calls
+that obey the same exclusivity rules as `mut` arguments, and associated
+functions are called as `pid::PidController::new(..)` (SPEC §2.3).
+
 Diagnostics point into whichever file holds the problem, reports use
-qualified names (`control::pid::compute_vertical_accel`), and the C output
-names module items `ty_control__pid__compute_vertical_accel`.
+qualified names (`control::pid::PidController::compute_vertical_accel`), and
+the C output names it `ty_control__pid__PidController__compute_vertical_accel`.
 
 ## Quick start
 
@@ -244,7 +248,7 @@ cargo build --release
 | `examples/flight_controller.ty` | the canonical PID + flight-mode FSM |
 | `examples/altitude_hold_sim.ty` | closed-loop simulation: 100 Hz `@task`, verified FSM mission, stack budget |
 | `examples/imu_attitude.ty` (+ `.c` HAL stub) | trusted FFI with declared stack cost, `RingBuf` smoothing, `deg`↔`rad`, `Result` faults |
-| `examples/drone/main.ty` (+ `control/`, `flight/`) | the altitude-hold simulation split into modules with `import` and `pub` |
+| `examples/drone/main.ty` (+ `control/`, `flight/`) | the altitude-hold simulation split into modules (`import`, `pub`) with methods (`impl`) |
 
 ## Architecture
 
@@ -289,8 +293,9 @@ and saturating float→int casts).
 Tachyon v0.1 is a complete, working vertical slice, not a production
 toolchain. Known limits, by design or not yet done:
 
-* No user generics, methods/traits or closures. Modules are files imported
-  by path (see SPEC §2.2); there is no package manager or separate compilation.
+* No user generics, traits or closures. Modules are files imported by path
+  (SPEC §2.2), with no package manager or separate compilation; methods are
+  plain `impl` blocks without dynamic dispatch (SPEC §2.3).
 * No mutable globals and no model of ISR/task concurrency: state is passed
   explicitly (`mut` parameters, task state). Hardware access is via
   `extern "C"`.

@@ -37,7 +37,7 @@ Two items, fields, parameters, variants or fsm states share the same name.
 
 ### E1003 — undefined type
 
-A type name does not refer to a primitive, struct, enum, fsm or built-in container.
+A type name does not refer to a primitive, struct, enum, fsm or built-in container, or an `impl` block names a type that is not declared in the same module.
 
 ### E1004 — unknown, missing or duplicate field
 
@@ -49,7 +49,7 @@ A unit annotation names an unknown unit symbol. See SPEC.md section 3 for the ta
 
 ### E1006 — unknown method
 
-The receiver type has no built-in method of that name.
+The receiver type has no built-in or `impl` method of that name, or the function is an associated function (no `self`), which is called as `Type::f(..)`.
 
 ### E1007 — wrong number of arguments
 
