@@ -1,0 +1,19 @@
+[package]
+name = "tachyon"
+version = "0.1.0"
+edition = "2021"
+description = "Tachyon (.ty): a statically verified systems language for robotics, drones and hard real-time embedded systems"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "tyc"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+debug = false

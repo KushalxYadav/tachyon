@@ -1,0 +1,329 @@
+# Tachyon Language Specification (v0.1)
+
+Tachyon (`.ty`) is a compiled, statically typed systems language for robotics,
+autonomous drones and hard real-time embedded systems. `tyc` compiles Tachyon to
+portable, freestanding-friendly **C11**, then (optionally) invokes a C compiler.
+
+Design goals, in priority order:
+
+1. **Zero-cost compile-time SI dimensional analysis** — `f32[m/s^2]`.
+2. **Memory safety without GC or lifetimes** — value semantics, `mut`
+   exclusivity, fixed-capacity stack containers, no heap.
+3. **Hard real-time static proofs** — `@realtime`, `@stack_max(N)`, `@task(rate = F[Hz])`.
+4. **Verified finite state machines** — `fsm` with transition, reachability,
+   sink-state and exhaustiveness proofs.
+
+---
+
+## 1. Lexical structure
+
+* Comments: `// line` and nestable `/* block */`.
+* Identifiers: `[A-Za-z_][A-Za-z0-9_]*`.
+* Keywords: `fn let mut const struct enum fsm extern if else while for in loop
+  match return break continue true false as`.
+  Contextual words (ordinary identifiers elsewhere): `state`, `terminal`,
+  `initial` (inside `fsm`), `max` (inside `loop(...)`), `rate` (inside `@task`).
+* Integer literals: `42`, `1_000`, `0xFF`, `0b1010`.
+  Float literals: `1.0`, `9.81`, `1e-3`, `2.5E6`.
+* String literals: `"..."` with escapes `\n \t \r \\ \" \0`. Strings only appear
+  as arguments of `print`, `println` and `trace`.
+* Operators: `+ - * / % == != < <= > >= && || ! & | ^ << >> = += -= *= /= %=
+  -> => . .. :: ? @`.
+
+## 2. Items
+
+```tachyon
+const NAME: Type = const_expr;
+struct Name { field: Type, ... }
+enum Name { A, B, C }
+fsm Name initial(S0) { state S0 -> S1 | S2; ...; terminal state Done; }
+@attrs fn name(mut p: T, q: U) -> R { ... }
+@realtime extern "C" fn hal_read() -> f32[Pa];
+```
+
+Items may appear in any order (whole-file name resolution). Duplicate names are
+`E1002`.
+
+### 2.1 Attributes
+
+| Attribute | Applies to | Meaning |
+|---|---|---|
+| `@realtime` | `fn`, `extern "C" fn` | function is verified (fn) / trusted (extern) real-time code |
+| `@stack_max(N)` | `fn`, `extern "C" fn` | fn: verified worst-case stack ≤ N bytes (implies `@realtime`). extern: *declared* worst-case stack usage |
+| `@task(rate = F[Hz])` | `fn` | periodic task; implies `@realtime`; takes no parameters; rate must be a positive frequency |
+
+Unknown or misplaced attributes are `E0102`; malformed real-time attributes are `E4006`.
+
+## 3. Types and physical units
+
+### 3.1 Primitive types
+
+`i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 bool`, the unit type `()`, and
+`str` (string literals, formatting only).
+
+### 3.2 Units
+
+Square brackets *directly attached* to `f32`, `f64`, `i32`, `i64` (in types)
+or to a numeric literal (in expressions) denote a physical unit:
+
+```tachyon
+let g: f32[m/s^2] = 9.81[m/s^2];
+```
+
+Because primitive type names and numeric literals can never be indexed, this is
+LL(1)-unambiguous with indexing (`a[i]`), comparisons and generics
+(`Array<f32[m], 8>`). Units on any other type are `E2006`.
+
+Unit expression grammar:
+
+```
+unit  := term (('*' | '/') term)*        // left associative
+term  := atom ('^' '-'? INT)?
+atom  := IDENT | '1' | '(' unit ')'
+```
+
+A unit is an integer exponent vector over the base dimensions
+**[M (kg), L (m), T (s), I (A), Θ (K), Angle (rad)]** plus an exact scale factor,
+stored as a reduced rational times a power of π (so `deg = π/180 rad` is exact).
+
+| Symbol | Dimension | Scale | | Symbol | Dimension | Scale |
+|---|---|---|---|---|---|---|
+| `kg` | M | 1 | | `rad` | Angle | 1 |
+| `g` | M | 1/1000 | | `deg` | Angle | π/180 |
+| `m` | L | 1 | | `rpm` | Angle·T⁻¹ | π/30 |
+| `km` | L | 1000 | | `Hz` | T⁻¹ | 1 |
+| `cm` | L | 1/100 | | `kHz` | T⁻¹ | 1000 |
+| `mm` | L | 1/1000 | | `N` | M·L·T⁻² | 1 |
+| `um` | L | 1/10⁶ | | `J` | M·L²·T⁻² | 1 |
+| `s` | T | 1 | | `W` | M·L²·T⁻³ | 1 |
+| `ms` | T | 1/1000 | | `V` | M·L²·T⁻³·I⁻¹ | 1 |
+| `us` | T | 1/10⁶ | | `mV` | M·L²·T⁻³·I⁻¹ | 1/1000 |
+| `min` | T | 60 | | `Pa` | M·L⁻¹·T⁻² | 1 |
+| `h` | T | 3600 | | `hPa` | M·L⁻¹·T⁻² | 100 |
+| `A` | I | 1 | | `kPa` | M·L⁻¹·T⁻² | 1000 |
+| `mA` | I | 1/1000 | | `K` | Θ | 1 |
+
+`f32[1]` and bare `f32` are the same (dimensionless) type. Two units are equal
+iff their dimension vectors **and** scales are equal, so `f32[N]` and
+`f32[kg*m/s^2]` are the same type, while `f32[m]` and `f32[cm]` are not.
+
+### 3.3 Unit algebra (compile time only)
+
+| Operation | Rule | Error |
+|---|---|---|
+| `+ - %`, `== != < <= > >=`, `min max clamp` | identical dimension **and** scale | `E2002` |
+| `*` | exponents add, scales multiply | – |
+| `/` | exponents subtract, scales divide | – |
+| unary `-`, `abs` | unit preserved | – |
+| `sqrt(x)` | every exponent halved; scale must be a perfect square | `E2004` |
+| `sin cos tan` | argument must be exactly `[rad]`; result dimensionless | `E2003` |
+| `atan2(y, x)` | `y`, `x` same unit; result `[rad]` | `E2002` |
+| `x.to[u]()` | same dimension required; lowers to a constant multiply | `E2005` |
+| `x.value()` | explicit unit erasure → dimensionless | – |
+| typed boundary (argument, return, `let` annotation, assignment, field init) | identical unit | `E2003` |
+
+Integer `.to[u]()` requires an exact integer factor (`i32[m].to[mm]()` is fine,
+`i32[mm].to[m]()` is `E2005`). Units are erased before C emission; the only
+runtime trace of a unit is the constant factor of an explicit `.to[u]()`.
+
+### 3.4 Numeric literals
+
+Unsuffixed literals are *flexible*: an integer literal adopts any integer or
+float type demanded by context, a float literal any float type. Without
+context integers default to `i32` and floats to `f64`. A literal's unit is part
+of its type (`2.0` is dimensionless; `2.0[m]` has unit `m`).
+There are no implicit conversions between distinct numeric types: use `as`.
+`x as T` converts the numeric kind and **preserves** the unit when `T` has no
+unit annotation; with an annotation the units must match (`E2012`).
+Float→int casts saturate (NaN → 0).
+
+Integer arithmetic wraps (two's complement). Integer division or remainder by
+zero yields `0` (no traps, no exceptions).
+
+### 3.5 Compound and built-in generic types
+
+| Type | Description |
+|---|---|
+| `struct S { .. }` | product type, value semantics |
+| `enum E { A, B }` | C-like enumeration |
+| `fsm F initial(S) {..}` | verified state machine value (§6) |
+| `Array<T, N>` | fixed array, `N` = integer literal or integer `const` |
+| `RingBuf<T, N>` | O(1) fixed-capacity circular buffer |
+| `Option<T>` | `Some(v)` / `None` |
+| `Result<T, E>` | `Ok(v)` / `Err(e)` |
+
+## 4. Expressions and statements
+
+```
+let [mut] x [: T] = e;           // bindings are immutable unless `mut`
+place = e;  place op= e;         // place := local | place.field | place[idx]
+place -> State;                  // fsm transition (§6)
+if c { .. } else { .. }          // expression
+match e { pat => e, .. }         // expression; exhaustive
+{ stmts; tail }                  // block expression
+while c { .. }
+for i in a..b { .. }             // half-open; bounds evaluated once
+loop { .. }                      // unbounded
+loop(max = N) { .. }             // runs the body at most N times
+return [e]; break; continue;
+e?                               // Option/Result propagation
+```
+
+Precedence (high → low): postfix (`()` `.f` `.m()` `[i]` `?`), unary (`-` `!`),
+`as`, `* / %`, `+ -`, `<< >>`, `&`, `^`, `|`, comparisons, `&&`, `||`,
+assignment / transition. Struct literals are not allowed in `if`/`while`/`match`
+heads (as in Rust). Evaluation order is strictly left to right.
+
+Patterns: `_`, a binding name, integer/bool literals, `Some(p)`, `None`,
+`Ok(p)`, `Err(p)`, `Enum::Variant`, `Fsm::State` or a bare state/variant name.
+
+### 4.1 Built-in functions
+
+| Builtin | Real-time safe | Notes |
+|---|---|---|
+| `abs(x)`, `min(a,b)`, `max(a,b)`, `clamp(x,lo,hi)` | yes | numeric, unit rules §3.3 |
+| `sqrt(x)` | yes | float only |
+| `sin(x) cos(x) tan(x)`, `atan2(y,x)` | yes | float, radians |
+| `trace("tag", x)` | yes | lock-free fixed ring of 64 records; `tyc run` echoes it |
+| `print(fmt, ..)`, `println(fmt, ..)` | **no** (`E4004`) | `{}` placeholders; units are printed after the value |
+
+### 4.2 Built-in methods
+
+| Receiver | Method | Result |
+|---|---|---|
+| numeric | `.to[u]()` | rescaled value |
+| numeric | `.value()` | dimensionless value |
+| `Array<T,N>` | `.len()` | `i32` (compile-time constant `N`) |
+| `Array<T,N>` | `.get(i)` | `Option<T>` |
+| `Array<T,N>` | `.set(i, v)` | `bool` (false if out of range; mutates) |
+| `RingBuf<T,N>` | `RingBuf::new()` | empty buffer (type from context) |
+| `RingBuf<T,N>` | `.push(v)` | `()` – overwrites the oldest element when full (mutates) |
+| `RingBuf<T,N>` | `.len()`, `.capacity()` | `i32` |
+| `RingBuf<T,N>` | `.is_empty()`, `.is_full()` | `bool` |
+| `RingBuf<T,N>` | `.get(i)` | `Option<T>`; `0` = oldest |
+| `RingBuf<T,N>` | `.latest()` | `Option<T>` |
+| `RingBuf<T,N>` | `.average()` | `Option<T>` (float `T` only), unit preserved |
+| `RingBuf<T,N>` | `.clear()` | `()` (mutates) |
+| `Option<T>` | `.is_some()`, `.is_none()`, `.unwrap_or(d)` | |
+| `Result<T,E>` | `.is_ok()`, `.is_err()`, `.unwrap_or(d)` | |
+| fsm value | `F::new()` | the initial state |
+
+There is no `unwrap`: no operation in Tachyon can panic.
+
+## 5. Memory safety
+
+* **Value semantics.** Assignment and argument passing copy. There is no heap,
+  no GC, no exceptions and no unwinding. All storage is static or on the stack.
+* **`mut` at both ends.** A parameter declared `mut p: T` is passed by
+  reference; the caller must write `f(mut place)`, where `place` is a mutable
+  local, `mut` parameter, field or element (`E3003`). Writing to an immutable
+  binding is `E3002`.
+* **Law of Exclusivity (`E3001`).** In one call, a place passed `mut` may not
+  overlap any place accessed by another argument (or by the receiver of a
+  mutating method). Places overlap when one is a prefix of the other;
+  distinct fields of a struct are disjoint, as are distinct constant indices.
+* **Bounds.** `a[i]` on `Array<T, N>` must be *proven* in bounds at compile
+  time by interval analysis: integer literals, integer constants, immutable
+  bindings of such, `for` variables with constant bounds, and `+ - * %` over
+  those. A provably out-of-range constant index is `E3004`; an unproven index
+  is `E3005` — use `.get(i)` / `.set(i, v)`.
+
+## 6. Verified finite state machines
+
+```tachyon
+fsm FlightMode initial(Idle) {
+    state Idle     -> Armed;
+    state Armed    -> Takeoff | Idle;
+    ...
+    terminal state Crashed;
+}
+```
+
+Declaration proofs:
+
+* `E4106` duplicate state, unknown target/initial, or `terminal` with targets.
+* `E4102` every state must be reachable from `initial(..)`.
+* `E4103` a state without successors must be marked `terminal`.
+
+Use-site proofs:
+
+* Values: `F::new()` yields the initial state. `F::S` may appear only in
+  patterns and as an operand of `==`/`!=`; assigning to any place whose type
+  contains an fsm is forbidden (`E4105`). The **only** way to change state is
+  the transition statement `place -> S`.
+* `E4101`: a flow-sensitive analysis tracks, for every fsm-typed place, the set
+  of states it may hold. `place -> S` is legal only if **every** possible
+  current state declares `S` as a successor. `match place { .. }` arms and
+  `if place == F::S` / `!=` narrow the set; joins take the union; loops are
+  iterated to a fixpoint; places of unknown provenance (parameters, call
+  results) may hold any state; passing a place `mut` resets its knowledge.
+* `E4104`: a `match` over an fsm must cover all states (or have `_`).
+
+## 7. Real-time verification
+
+A function is *real-time* if it carries `@realtime`, `@stack_max(N)` or `@task`.
+For every real-time function the compiler proves on the typed HIR:
+
+1. **E4001 no recursion** – Tarjan SCC over the whole-program call graph; any
+   real-time function in a cycle is rejected with the cycle path.
+2. **E4002 real-time calls only** – callees must be real-time functions or
+   `@realtime extern "C"` declarations.
+3. **E4003 bounded loops only** – `while` and bare `loop` are rejected; `for`
+   ranges must have compile-time constant bounds; `loop(max = N)` is bounded
+   by construction.
+4. **E4004 no allocation / blocking / untrusted FFI** – `print`, `println`
+   and non-`@realtime` externs are rejected.
+5. **E4005 static stack budget** – the worst-case stack depth of the call DAG
+   rooted at each `@stack_max(N)` function must be ≤ N. Real-time externs
+   reachable from a budgeted function must declare their own `@stack_max(K)`.
+
+### 7.1 Frame model
+
+The verifier uses an explicit, documented, conservative abstract frame model
+for the selected target (`--target cortex-m` default, or `host`):
+
+```
+frame(f) = round_up(overhead + Σ slots, stack_align)
+slots    = every parameter (mut params = one pointer), every `let`,
+           pattern binding, `for` variable and its bound, `loop(max)`
+           counter, and every compiler temporary — each aligned to its
+           natural alignment, with NO slot reuse
+worst(f) = frame(f) + max(worst(callee) for callee in calls(f))
+```
+
+| Target | pointer | f64/i64 align | overhead (return addr + frame ptr) | stack align |
+|---|---|---|---|---|
+| `cortex-m` | 4 | 8 | 8 | 8 |
+| `host` (x86-64/AArch64) | 8 | 8 | 16 | 16 |
+
+Builtin math has a fixed model cost (`sin/cos/tan/atan2`: 32 bytes;
+everything else is inlined: 0). `tyc check --stack-report` prints the
+per-function frame and worst-case chain.
+
+## 8. FFI
+
+```tachyon
+@realtime @stack_max(48) extern "C" fn hal_baro_read_pa() -> f32[Pa];
+extern "C" fn log_blackbox(v: f32);
+```
+
+Units are erased in the C signature. `mut` parameters become pointers.
+Tachyon functions are emitted as `ty_<name>` with external linkage, so C code
+(an ISR, an RTOS task, a HAL callback) can call them; `tyc emit-c --header`
+writes the matching prototypes.
+
+## 9. Code generation (C11)
+
+* All types map to fixed-width C types (`<stdint.h>`, `<stdbool.h>`);
+  containers and Option/Result monomorphise to `typedef struct`s.
+* No `malloc`, no VLAs, no recursion helpers, no GNU extensions; the output
+  builds with `-std=c11 -pedantic -Wall -Wextra -Werror`.
+* `<math.h>` and `<stdio.h>` are included only when used.
+* Units are fully erased: `.to[u]()` lowers to a multiplication by an exact
+  constant; everything else is plain arithmetic.
+* `fn main()` becomes C `int main(void)`.
+
+## 10. Diagnostics
+
+Every diagnostic has a stable code; `tyc explain E2002` prints its
+documentation. See `docs/ERRORS.md` for the catalog.
