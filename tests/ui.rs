@@ -50,7 +50,13 @@ fn ui_suite() {
             let mut msg = format!("== {} ==\n", name);
             for (k, n) in &want {
                 if got.get(k) != Some(n) {
-                    msg.push_str(&format!("  expected {}x {} on line {}, got {}\n", n, k.1, k.0, got.get(k).unwrap_or(&0)));
+                    msg.push_str(&format!(
+                        "  expected {}x {} on line {}, got {}\n",
+                        n,
+                        k.1,
+                        k.0,
+                        got.get(k).unwrap_or(&0)
+                    ));
                 }
             }
             for (k, n) in &got {

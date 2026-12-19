@@ -133,9 +133,7 @@ impl<'d> Parser<'d> {
     fn sync_item(&mut self) {
         loop {
             match self.peek() {
-                Tok::Eof | Tok::Fn | Tok::Struct | Tok::Enum | Tok::Const | Tok::Fsm | Tok::Extern | Tok::At => {
-                    return
-                }
+                Tok::Eof | Tok::Fn | Tok::Struct | Tok::Enum | Tok::Const | Tok::Fsm | Tok::Extern | Tok::At => return,
                 _ => {
                     self.bump();
                 }
@@ -1096,16 +1094,12 @@ mod tests {
 
     #[test]
     fn generics_and_shift() {
-        parse_ok(
-            "fn f() { let a: Array<Option<f32[m]>, 4> = [None; 4]; let b = 1 << 3 >> 1; let c = a[2]; }",
-        );
+        parse_ok("fn f() { let a: Array<Option<f32[m]>, 4> = [None; 4]; let b = 1 << 3 >> 1; let c = a[2]; }");
     }
 
     #[test]
     fn match_and_transition() {
-        parse_ok(
-            "fn f(mut m: Mode) { match m { Idle => m -> Armed, Mode::Armed => { m -> Idle; } _ => {} } }",
-        );
+        parse_ok("fn f(mut m: Mode) { match m { Idle => m -> Armed, Mode::Armed => { m -> Idle; } _ => {} } }");
     }
 
     #[test]

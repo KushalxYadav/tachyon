@@ -89,13 +89,13 @@ enum Compat {
 }
 
 pub(crate) const RESERVED_TYPES: &[&str] = &[
-    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "str", "Array", "RingBuf",
-    "Option", "Result",
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "str", "Array", "RingBuf", "Option",
+    "Result",
 ];
 
 pub(crate) const RESERVED_VALUES: &[&str] = &[
-    "abs", "min", "max", "clamp", "sqrt", "sin", "cos", "tan", "atan2", "print", "println", "trace", "Some",
-    "None", "Ok", "Err",
+    "abs", "min", "max", "clamp", "sqrt", "sin", "cos", "tan", "atan2", "print", "println", "trace", "Some", "None",
+    "Ok", "Err",
 ];
 
 pub struct Checker<'a> {
@@ -168,7 +168,11 @@ impl<'a> Checker<'a> {
                     self.no_attrs(&s.attrs, "struct");
                     if self.declare_type(&s.name) {
                         let idx = self.p.structs.len();
-                        self.p.structs.push(StructDef { name: s.name.name.clone(), fields: Vec::new(), span: s.name.span });
+                        self.p.structs.push(StructDef {
+                            name: s.name.name.clone(),
+                            fields: Vec::new(),
+                            span: s.name.span,
+                        });
                         self.type_names.insert(s.name.name.clone(), TypeName::Struct(idx));
                     }
                 }
@@ -229,11 +233,18 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ast::Item::Extern(f) => {
-                    if f.name.name.starts_with("ty_") || f.name.name.starts_with("tyc_") || f.name.name.starts_with("tyk_") || f.name.name.starts_with("tyrt_") {
+                    if f.name.name.starts_with("ty_")
+                        || f.name.name.starts_with("tyc_")
+                        || f.name.name.starts_with("tyk_")
+                        || f.name.name.starts_with("tyrt_")
+                    {
                         self.err(Diagnostic::error(
                             "E1008",
                             f.name.span,
-                            format!("extern function `{}` uses a prefix reserved for compiler-generated C names", f.name.name),
+                            format!(
+                                "extern function `{}` uses a prefix reserved for compiler-generated C names",
+                                f.name.name
+                            ),
                         ));
                     }
                     if self.declare_value(&f.name) {
@@ -370,7 +381,11 @@ impl<'a> Checker<'a> {
             return false;
         }
         if self.type_names.contains_key(&name.name) {
-            self.err(Diagnostic::error("E1002", name.span, format!("the type `{}` is defined multiple times", name.name)));
+            self.err(Diagnostic::error(
+                "E1002",
+                name.span,
+                format!("the type `{}` is defined multiple times", name.name),
+            ));
             return false;
         }
         true
@@ -394,7 +409,11 @@ impl<'a> Checker<'a> {
             return false;
         }
         if self.fn_names.contains_key(&name.name) || self.const_names.contains_key(&name.name) {
-            self.err(Diagnostic::error("E1002", name.span, format!("the name `{}` is defined multiple times", name.name)));
+            self.err(Diagnostic::error(
+                "E1002",
+                name.span,
+                format!("the name `{}` is defined multiple times", name.name),
+            ));
             return false;
         }
         true
@@ -505,7 +524,10 @@ impl<'a> Checker<'a> {
                     Diagnostic::error(
                         "E4103",
                         spans[i],
-                        format!("state `{}` of fsm `{}` is a sink but is not marked `terminal`", states[i], f.name.name),
+                        format!(
+                            "state `{}` of fsm `{}` is a sink but is not marked `terminal`",
+                            states[i], f.name.name
+                        ),
                     )
                     .label("no outgoing transitions")
                     .help(format!(
@@ -564,8 +586,10 @@ impl<'a> Checker<'a> {
                 self.err(d);
                 // break the cycle so later passes terminate
                 let fields = std::mem::take(&mut self.p.structs[i].fields);
-                self.p.structs[i].fields =
-                    fields.into_iter().map(|(n, t)| (n, if self.mentions_struct(&t, i) { Type::Error } else { t })).collect();
+                self.p.structs[i].fields = fields
+                    .into_iter()
+                    .map(|(n, t)| (n, if self.mentions_struct(&t, i) { Type::Error } else { t }))
+                    .collect();
             }
         }
     }
@@ -648,7 +672,10 @@ impl<'a> Checker<'a> {
                         self.err(Diagnostic::error(
                             "E2014",
                             t.span,
-                            format!("`{}` is not an integer constant; capacities must be compile-time constants", name.name),
+                            format!(
+                                "`{}` is not an integer constant; capacities must be compile-time constants",
+                                name.name
+                            ),
                         ));
                         return None;
                     }
@@ -1241,8 +1268,7 @@ impl<'a> Checker<'a> {
         match (have, want) {
             (Type::Error, _) | (_, Type::Error) | (Type::Never, _) => Compat::Ok,
             (Type::Num(hk, hu), Type::Num(wk, wu)) => {
-                let kind_ok =
-                    hk == wk || *hk == NumKind::IntLit || (*hk == NumKind::FloatLit && wk.is_float());
+                let kind_ok = hk == wk || *hk == NumKind::IntLit || (*hk == NumKind::FloatLit && wk.is_float());
                 if !kind_ok {
                     Compat::Kind
                 } else if hu != wu {
@@ -1273,7 +1299,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(crate) fn unit_mismatch_diag(&self, code: &'static str, span: Span, have: &Type, want: &Type, msg: String) -> Diagnostic {
+    pub(crate) fn unit_mismatch_diag(
+        &self,
+        code: &'static str,
+        span: Span,
+        have: &Type,
+        want: &Type,
+        msg: String,
+    ) -> Diagnostic {
         let mut d = Diagnostic::error(code, span, msg);
         if let (Some(hu), Some(wu)) = (num_unit(have), num_unit(want)) {
             if hu.same_dims(&wu) {
@@ -1300,7 +1333,8 @@ impl<'a> Checker<'a> {
             }
             Compat::Kind => {
                 let msg = format!("mismatched types: expected `{}`, found `{}`", self.ts(want), self.ts(&e.ty));
-                let mut d = Diagnostic::error("E2001", e.span, msg).label(format!("{} has the wrong type", site.what()));
+                let mut d =
+                    Diagnostic::error("E2001", e.span, msg).label(format!("{} has the wrong type", site.what()));
                 if let (Type::Num(hk, _), Type::Num(wk, _)) = (&e.ty, want) {
                     if !hk.is_soft() && hk != wk {
                         d = d.help(format!("Tachyon has no implicit conversions; use `as {}`", wk.name()));
@@ -1311,9 +1345,11 @@ impl<'a> Checker<'a> {
             }
             Compat::Unit => {
                 let msg = format!("unit mismatch: expected `{}`, found `{}`", self.ts(want), self.ts(&e.ty));
-                let d = self
-                    .unit_mismatch_diag("E2003", e.span, &e.ty, want, msg)
-                    .label(format!("{} has unit `{}`", site.what(), num_unit(&e.ty).unwrap_or_default()));
+                let d = self.unit_mismatch_diag("E2003", e.span, &e.ty, want, msg).label(format!(
+                    "{} has unit `{}`",
+                    site.what(),
+                    num_unit(&e.ty).unwrap_or_default()
+                ));
                 self.err(d);
                 false
             }

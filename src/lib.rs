@@ -6,15 +6,15 @@
 
 #![allow(clippy::collapsible_match, clippy::large_enum_variant)]
 
-pub mod diag;
-pub mod errors;
 pub mod ast;
+pub mod check;
+pub mod codegen;
+pub mod diag;
+pub mod driver;
+pub mod errors;
+pub mod fsm;
+pub mod hir;
 pub mod lexer;
 pub mod parser;
-pub mod units;
-pub mod check;
-pub mod hir;
-pub mod driver;
-pub mod fsm;
 pub mod realtime;
-pub mod codegen;
+pub mod units;

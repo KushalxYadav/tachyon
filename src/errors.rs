@@ -148,6 +148,33 @@ catalog! {
          outgoing transitions.",
 }
 
+/// The catalog rendered as Markdown (the source of `docs/ERRORS.md`).
+pub fn markdown() -> String {
+    let mut out = String::from(
+        "# Tachyon error index\n\n\
+         Every diagnostic carries a stable code. Run `tyc explain <CODE>` for the text below.\n\
+         This file is generated from `src/errors.rs` (`TACHYON_BLESS=1 cargo test --test docs`).\n",
+    );
+    let groups = [
+        ("E0", "Lexical and syntax"),
+        ("E1", "Names"),
+        ("E2", "Types and physical units"),
+        ("E3", "Memory safety"),
+        ("E40", "Real-time verifier"),
+        ("E41", "Verified finite state machines"),
+    ];
+    for (prefix, title) in groups {
+        out.push_str(&format!("\n## {}\n", title));
+        for e in CATALOG.iter().filter(|e| e.code.starts_with(prefix)) {
+            if prefix == "E4" {
+                continue;
+            }
+            out.push_str(&format!("\n### {} — {}\n\n{}\n", e.code, e.title, e.explanation.replace('\n', " ")));
+        }
+    }
+    out
+}
+
 pub fn lookup(code: &str) -> Option<&'static ErrorInfo> {
     let code = code.trim().to_ascii_uppercase();
     CATALOG.iter().find(|e| e.code == code)

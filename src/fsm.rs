@@ -250,7 +250,12 @@ impl<'a> Flow<'a> {
                             tname
                         ),
                     )
-                    .note(format!("at this point `{}` may be in state{}: {}", pname, if possible.len() > 1 { "s" } else { "" }, possible.join(", ")));
+                    .note(format!(
+                        "at this point `{}` may be in state{}: {}",
+                        pname,
+                        if possible.len() > 1 { "s" } else { "" },
+                        possible.join(", ")
+                    ));
                     for s in 0..def.states.len() {
                         if illegal & (1 << s) != 0 {
                             let succ: Vec<&str> = def.succ[s].iter().map(|&t| def.states[t].as_str()).collect();
@@ -259,7 +264,10 @@ impl<'a> Flow<'a> {
                         }
                     }
                     if possible.len() > bad.len() || possible.len() > 1 {
-                        d = d.help(format!("narrow the current state first, e.g. `match {} {{ .. }}` or `if {} == {}::X {{ .. }}`", pname, pname, def.name));
+                        d = d.help(format!(
+                            "narrow the current state first, e.g. `match {} {{ .. }}` or `if {} == {}::X {{ .. }}`",
+                            pname, pname, def.name
+                        ));
                     }
                     self.diags.push(d.secondary(def.span, "fsm declared here"));
                 }

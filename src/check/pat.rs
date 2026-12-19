@@ -41,11 +41,14 @@ impl<'a> Checker<'a> {
                 if n.starts_with(|c: char| c.is_ascii_uppercase()) {
                     // capitalised names are never bindings: catch typos like `Hovr`
                     let (cands, what): (Vec<String>, String) = match ty {
-                        Type::Enum(i) => (self.p.enums[*i].variants.clone(), format!("enum `{}`", self.p.enums[*i].name)),
+                        Type::Enum(i) => {
+                            (self.p.enums[*i].variants.clone(), format!("enum `{}`", self.p.enums[*i].name))
+                        }
                         Type::Fsm(i) => (self.p.fsms[*i].states.clone(), format!("fsm `{}`", self.p.fsms[*i].name)),
                         _ => (Vec::new(), format!("type `{}`", self.ts(ty))),
                     };
-                    let mut d = Diagnostic::error("E1001", p.span, format!("{} has no variant or state named `{}`", what, n));
+                    let mut d =
+                        Diagnostic::error("E1001", p.span, format!("{} has no variant or state named `{}`", what, n));
                     if let Some(s) = suggest(n, cands.iter().map(String::as_str)) {
                         d = d.help(format!("did you mean `{}`?", s));
                     }
@@ -68,7 +71,11 @@ impl<'a> Checker<'a> {
                         match self.p.enums[*i].variants.iter().position(|x| x == vn) {
                             Some(v) => Pat::Enum(v),
                             None => {
-                                self.err(Diagnostic::error("E1001", segs[1].span, format!("enum `{}` has no variant `{}`", tn, vn)));
+                                self.err(Diagnostic::error(
+                                    "E1001",
+                                    segs[1].span,
+                                    format!("enum `{}` has no variant `{}`", tn, vn),
+                                ));
                                 Pat::Wild
                             }
                         }
@@ -76,7 +83,8 @@ impl<'a> Checker<'a> {
                     Type::Fsm(i) if self.p.fsms[*i].name == *tn => match self.p.fsms[*i].state_index(vn) {
                         Some(s) => Pat::Fsm(s),
                         None => {
-                            let mut d = Diagnostic::error("E1001", segs[1].span, format!("fsm `{}` has no state `{}`", tn, vn));
+                            let mut d =
+                                Diagnostic::error("E1001", segs[1].span, format!("fsm `{}` has no state `{}`", tn, vn));
                             if let Some(s) = suggest(vn, self.p.fsms[*i].states.iter().map(String::as_str)) {
                                 d = d.help(format!("did you mean `{}`?", s));
                             }
@@ -105,7 +113,11 @@ impl<'a> Checker<'a> {
                     self.pat_mismatch(p.span, &n, ty)
                 }
                 _ => {
-                    self.err(Diagnostic::error("E1001", name.span, format!("unknown pattern constructor `{}`", name.name)));
+                    self.err(Diagnostic::error(
+                        "E1001",
+                        name.span,
+                        format!("unknown pattern constructor `{}`", name.name),
+                    ));
                     Pat::Wild
                 }
             },
@@ -131,15 +143,22 @@ impl<'a> Checker<'a> {
             Type::Bool => {
                 pats.iter().any(|p| matches!(p, Pat::Bool(true))) && pats.iter().any(|p| matches!(p, Pat::Bool(false)))
             }
-            Type::Enum(i) => (0..self.p.enums[*i].variants.len()).all(|v| pats.iter().any(|p| matches!(p, Pat::Enum(x) if *x == v))),
-            Type::Fsm(i) => (0..self.p.fsms[*i].states.len()).all(|v| pats.iter().any(|p| matches!(p, Pat::Fsm(x) if *x == v))),
+            Type::Enum(i) => {
+                (0..self.p.enums[*i].variants.len()).all(|v| pats.iter().any(|p| matches!(p, Pat::Enum(x) if *x == v)))
+            }
+            Type::Fsm(i) => {
+                (0..self.p.fsms[*i].states.len()).all(|v| pats.iter().any(|p| matches!(p, Pat::Fsm(x) if *x == v)))
+            }
             Type::Option(t) => {
-                let subs: Vec<&Pat> = pats.iter().filter_map(|p| if let Pat::Some(s) = p { Some(&**s) } else { None }).collect();
+                let subs: Vec<&Pat> =
+                    pats.iter().filter_map(|p| if let Pat::Some(s) = p { Some(&**s) } else { None }).collect();
                 pats.iter().any(|p| matches!(p, Pat::None)) && self.covers(&subs, t)
             }
             Type::Result(a, b) => {
-                let oks: Vec<&Pat> = pats.iter().filter_map(|p| if let Pat::Ok(s) = p { Some(&**s) } else { None }).collect();
-                let errs: Vec<&Pat> = pats.iter().filter_map(|p| if let Pat::Err(s) = p { Some(&**s) } else { None }).collect();
+                let oks: Vec<&Pat> =
+                    pats.iter().filter_map(|p| if let Pat::Ok(s) = p { Some(&**s) } else { None }).collect();
+                let errs: Vec<&Pat> =
+                    pats.iter().filter_map(|p| if let Pat::Err(s) = p { Some(&**s) } else { None }).collect();
                 self.covers(&oks, a) && self.covers(&errs, b)
             }
             _ => false,
@@ -172,7 +191,8 @@ impl<'a> Checker<'a> {
                 if !pats.iter().any(|p| matches!(p, Pat::None)) {
                     out.push("None".to_string());
                 }
-                let subs: Vec<&Pat> = pats.iter().filter_map(|p| if let Pat::Some(s) = p { Some(&**s) } else { None }).collect();
+                let subs: Vec<&Pat> =
+                    pats.iter().filter_map(|p| if let Pat::Some(s) = p { Some(&**s) } else { None }).collect();
                 if !self.covers(&subs, t) {
                     let inner = self.missing(&subs, t);
                     if inner.is_empty() {
@@ -184,8 +204,10 @@ impl<'a> Checker<'a> {
             }
             Type::Result(a, b) => {
                 let mut out = Vec::new();
-                let oks: Vec<&Pat> = pats.iter().filter_map(|p| if let Pat::Ok(s) = p { Some(&**s) } else { None }).collect();
-                let errs: Vec<&Pat> = pats.iter().filter_map(|p| if let Pat::Err(s) = p { Some(&**s) } else { None }).collect();
+                let oks: Vec<&Pat> =
+                    pats.iter().filter_map(|p| if let Pat::Ok(s) = p { Some(&**s) } else { None }).collect();
+                let errs: Vec<&Pat> =
+                    pats.iter().filter_map(|p| if let Pat::Err(s) = p { Some(&**s) } else { None }).collect();
                 if !self.covers(&oks, a) {
                     let inner = self.missing(&oks, a);
                     if inner.is_empty() {
@@ -217,17 +239,18 @@ impl<'a> Checker<'a> {
             Diagnostic::error(
                 "E4104",
                 sp,
-                format!("non-exhaustive match on fsm `{}`: state{} {} not covered", self.p.fsms[*i].name, if missing.len() > 1 { "s" } else { "" }, list),
+                format!(
+                    "non-exhaustive match on fsm `{}`: state{} {} not covered",
+                    self.p.fsms[*i].name,
+                    if missing.len() > 1 { "s" } else { "" },
+                    list
+                ),
             )
             .secondary(scrut_span, "every state of a verified fsm must be handled")
             .help("add arms for the missing states, or a `_` arm")
         } else {
-            Diagnostic::error(
-                "E2009",
-                sp,
-                format!("non-exhaustive match on `{}`: {} not covered", self.ts(ty), list),
-            )
-            .help("add the missing arms, or a `_` arm")
+            Diagnostic::error("E2009", sp, format!("non-exhaustive match on `{}`: {} not covered", self.ts(ty), list))
+                .help("add the missing arms, or a `_` arm")
         };
         self.err(d);
     }

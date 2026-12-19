@@ -42,7 +42,11 @@ fn build(path: &Path, extra_c: &[PathBuf]) -> Result<PathBuf, String> {
     }
     let out = cmd.arg("-o").arg(&exe).output().unwrap();
     if !out.status.success() {
-        return Err(format!("C compilation failed:\n{}\n--- generated C ---\n{}", String::from_utf8_lossy(&out.stderr), c));
+        return Err(format!(
+            "C compilation failed:\n{}\n--- generated C ---\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            c
+        ));
     }
     Ok(exe)
 }

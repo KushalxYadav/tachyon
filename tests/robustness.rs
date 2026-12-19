@@ -44,8 +44,38 @@ impl Lcg {
 }
 
 const SNIPPETS: &[&str] = &[
-    "(", ")", "{", "}", "[", "]", ";", "->", "=>", "mut ", "[m]", "[m/s^2]", "::", "?", "as f32", "0", "1.5",
-    "let ", "match ", "fsm ", "@realtime", "loop ", "-", "*", "<", ">", "\"", "/*", "x", "Some(", "None", "..",
+    "(",
+    ")",
+    "{",
+    "}",
+    "[",
+    "]",
+    ";",
+    "->",
+    "=>",
+    "mut ",
+    "[m]",
+    "[m/s^2]",
+    "::",
+    "?",
+    "as f32",
+    "0",
+    "1.5",
+    "let ",
+    "match ",
+    "fsm ",
+    "@realtime",
+    "loop ",
+    "-",
+    "*",
+    "<",
+    ">",
+    "\"",
+    "/*",
+    "x",
+    "Some(",
+    "None",
+    "..",
 ];
 
 fn char_boundary(s: &str, mut i: usize) -> usize {
@@ -117,7 +147,7 @@ fn verified_mutants_compile() {
             let pos = char_boundary(&s, (rng.next() as usize) % s.len().max(1));
             let end = char_boundary(&s, pos + 1 + (rng.next() as usize) % 6);
             let snip = SNIPPETS[(rng.next() as usize) % SNIPPETS.len()];
-            if rng.next() % 2 == 0 {
+            if rng.next().is_multiple_of(2) {
                 s.replace_range(pos..end, "");
             } else {
                 s.replace_range(pos..end, snip);

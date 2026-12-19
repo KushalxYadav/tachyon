@@ -1,4 +1,270 @@
 # Tachyon
 
-A compiled, statically typed systems language for robotics, autonomous drones
-and hard real-time embedded systems. See [SPEC.md](SPEC.md).
+**Tachyon** (`.ty`) is a compiled, statically typed systems language for
+robotics, autonomous drones and hard real-time embedded systems. The `tyc`
+compiler proves physical-unit correctness, memory safety, real-time
+schedulability properties and state-machine correctness at compile time, then
+emits portable, dependency-free **C11** that builds warning-free under GCC
+and Clang with `-std=c11 -pedantic -Wall -Wextra -Werror`.
+
+```tachyon
+const GRAVITY: f32[m/s^2] = 9.81[m/s^2];
+const MAX_THRUST: f32[m/s^2] = 24.0[m/s^2];
+
+struct PidController {
+    kp: f32[1/s^2],
+    ki: f32[1/s^3],
+    kd: f32[1/s],
+    integral: f32[m*s],
+    prev_error: f32[m],
+}
+
+fsm FlightMode initial(Idle) {
+    state Idle     -> Armed;
+    state Armed    -> Takeoff | Idle;
+    state Takeoff  -> Hover | Failsafe;
+    state Hover    -> Land | Failsafe;
+    state Land     -> Idle | Failsafe;
+    state Failsafe -> Idle;
+}
+
+@realtime
+@stack_max(256)
+fn compute_vertical_accel(
+    mut pid: PidController,
+    target_alt: f32[m],
+    current_alt: f32[m],
+    dt: f32[s]
+) -> f32[m/s^2] {
+    let err: f32[m] = target_alt - current_alt;
+    pid.integral = clamp(pid.integral + err * dt, -10.0[m*s], 10.0[m*s]);
+    let deriv: f32[m/s] = (err - pid.prev_error) / dt;
+    pid.prev_error = err;
+
+    let command: f32[m/s^2] =
+        (pid.kp * err) +
+        (pid.ki * pid.integral) +
+        (pid.kd * deriv) +
+        GRAVITY;
+
+    return clamp(command, 0.0[m/s^2], MAX_THRUST);
+}
+```
+
+compiles to (units fully erased, zero runtime cost):
+
+```c
+float ty_compute_vertical_accel(ty_PidController *pid, float target_alt, float current_alt, float dt) {
+    float err = (target_alt - current_alt);
+    (*pid).integral = tyrt_clamp_f32(((*pid).integral + (err * dt)), (-10.0f), 10.0f);
+    float deriv = ((err - (*pid).prev_error) / dt);
+    (*pid).prev_error = err;
+    float command = (((((*pid).kp * err) + ((*pid).ki * (*pid).integral)) + ((*pid).kd * deriv)) + tyk_GRAVITY);
+    return tyrt_clamp_f32(command, 0.0f, tyk_MAX_THRUST);
+}
+```
+
+## The four pillars
+
+### 1. Zero-cost compile-time SI dimensional analysis
+
+Units are exponent vectors over `[kg, m, s, A, K, rad]` plus an **exact**
+scale (a reduced rational times a power of π, so `deg = π/180 rad` is exact).
+`f32[N]` *is* `f32[kg*m/s^2]`; `f32[m]` is *not* `f32[cm]`.
+
+```
+error[E2002]: unit mismatch in `+`: `f32[m]` vs `f32[cm]`
+ --> demo.ty:4:13
+  |
+4 |     let x = a + b;
+  |             ^^^^^
+  |             - this has unit `m`
+  |                 - this has unit `cm`
+  |
+  = help: convert explicitly with `.to[m]()`
+
+error[E2003]: unit mismatch: expected `f32[rad]`, found `f32[deg]`
+ --> demo.ty:5:21
+  |
+5 |     let h = heading(yaw);
+  |                     ^^^ argument has unit `deg`
+  |
+  = help: convert explicitly with `.to[rad]()`
+```
+
+`*` and `/` combine exponents, `sqrt` halves them (odd exponents are `E2004`),
+trigonometry demands `rad`, and `.to[u]()` lowers to one multiplication by an
+exact constant. `println("{}", v)` prints `12.5 m/s`.
+
+### 2. Memory safety without GC or lifetimes
+
+Value semantics, no heap, no pointers in the language. Mutation is visible at
+**both ends** (`fn f(mut p: T)` / `f(mut x)`), and the **Law of Exclusivity**
+forbids aliasing a `mut` argument within the same call (disjoint struct fields
+are fine):
+
+```
+error[E3001]: overlapping access to `pid` violates the Law of Exclusivity
+  --> demo2.ty:11:16
+   |
+11 |     update(mut pid, pid.prev);
+   |                ^^^ `pid` is passed as `mut` here
+   |                     -------- while it is also accessed here
+```
+
+Fixed-capacity `Array<T, N>` and `RingBuf<T, N>` live on the stack. `a[i]`
+must be **proven** in bounds by interval analysis (constants, `for` loops with
+constant bounds, arithmetic over them); otherwise use `.get(i) -> Option<T>`.
+`Option`/`Result` with exhaustive `match` and `?`. Nothing can panic.
+
+### 3. Hard real-time static proofs
+
+`@realtime`, `@stack_max(N)` and `@task(rate = 400[Hz])` functions are verified
+on the typed HIR: no recursion (Tarjan SCC, `E4001`), only real-time callees
+(`E4002`), only bounded loops (`E4003`), no allocation/blocking I/O/untrusted
+FFI (`E4004`), and a **worst-case stack budget over the whole call DAG**
+(`E4005`) with a per-function byte breakdown:
+
+```
+error[E4005]: stack budget exceeded: worst case 608 bytes > @stack_max(256)
+  --> demo4.ty:12:4
+   |
+12 | fn vision_task(f: Frame) -> f32 {
+   |    ^^^^^^^^^^^
+  ::: demo4.ty:11:1
+   |
+11 | @stack_max(256)
+   | --------------- budget declared here
+   |
+   = note: worst-case call chain (target `cortex-m`):
+                vision_task                296 B  (params 256, locals 0, temps 0, overhead 40)
+             -> blur                       312 B  (params 256, locals 8, temps 4, overhead 44)
+             total 608 B > budget 256 B (over by 352 B)
+```
+
+The frame model is explicit (SPEC §7.1) and **checked against reality**:
+`tyc stack-check` compiles the generated C with `-fstack-usage` and the test
+suite asserts that GCC's and Clang's real frames never exceed the model.
+
+### 4. Verified finite state machines
+
+`fsm` declarations are checked for reachability (`E4102`) and unintended sink
+states (`E4103`). A flow-sensitive analysis tracks the set of states each
+fsm-typed place may hold (narrowed by `match` and `==`, joined at merges,
+iterated to a fixpoint in loops) and proves every `place -> State` legal:
+
+```
+error[E4101]: illegal transition `m -> Fly`: fsm `Mode` declares no transition Fly -> Fly
+  --> demo3.ty:10:14
+   |
+10 |         _ => m -> Fly,
+   |              ^^^^^^^^
+  ::: demo3.ty:1:5
+   |
+ 1 | fsm Mode initial(Idle) {
+   |     ---- fsm declared here
+   |
+   = note: at this point `m` may be in states: Armed, Fly
+   = note: legal transitions from Fly: Idle
+   = help: narrow the current state first, e.g. `match m { .. }` or `if m == Mode::X { .. }`
+```
+
+States can't be forged (`E4105`): fsm values come from `Fsm::new()` and change
+only through transitions; `match` must be exhaustive (`E4104`).
+
+## Quick start
+
+```bash
+cargo build --release
+```
+
+```bash
+./target/release/tyc check examples/flight_controller.ty --stack-report
+```
+
+```bash
+./target/release/tyc run examples/altitude_hold_sim.ty
+```
+
+```bash
+./target/release/tyc run examples/imu_attitude.ty --link examples/imu_attitude.c
+```
+
+```bash
+./target/release/tyc emit-c examples/flight_controller.ty -o fc.c --header fc.h
+```
+
+| Command | Purpose |
+|---|---|
+| `tyc check f.ty [--target cortex-m\|host] [--stack-report]` | run every static proof |
+| `tyc emit-c f.ty [-o f.c] [--header f.h]` | emit C11 (+ header for C integration) |
+| `tyc build f.ty [-o exe] [--link hal.c] [--cflag F]` | verify and compile with strict flags |
+| `tyc run f.ty [--link hal.c] [--trace]` | build and run on the host |
+| `tyc stack-check f.ty [--cc CC]` | compare the frame model with `CC -fstack-usage` |
+| `tyc explain E4101` | explain an error code ([index](docs/ERRORS.md)) |
+
+## Examples
+
+| File | Shows |
+|---|---|
+| `examples/flight_controller.ty` | the canonical PID + flight-mode FSM |
+| `examples/altitude_hold_sim.ty` | closed-loop simulation: 100 Hz `@task`, verified FSM mission, stack budget |
+| `examples/imu_attitude.ty` (+ `.c` HAL stub) | trusted FFI with declared stack cost, `RingBuf` smoothing, `deg`↔`rad`, `Result` faults |
+
+## Architecture
+
+```
+source ─▶ lexer ─▶ parser ─▶ AST ─▶ checker ─▶ typed HIR ─┬─▶ real-time verifier (E40xx)
+                                    (types, units,         ├─▶ FSM flow verifier  (E41xx)
+                                     memory safety)        └─▶ C11 back end ─▶ cc
+```
+
+| Module | Role |
+|---|---|
+| `src/lexer.rs`, `src/parser.rs` | LL(1) recursive descent; units after literals/types; nesting-bounded |
+| `src/units.rs` | exact dimension/scale algebra and unit display |
+| `src/check/` | name resolution, bidirectional typing with flexible literals, units, `mut`/exclusivity, bounds proofs, exhaustiveness |
+| `src/realtime.rs` | call graph, Tarjan SCC, loop/FFI rules, stack frame model and worst-case chains |
+| `src/fsm.rs` | state-set dataflow analysis for transition legality |
+| `src/codegen.rs` | C11 emission: monomorphised containers, defined-semantics integer helpers, ordered evaluation |
+| `src/diag.rs`, `src/errors.rs` | rustc-style diagnostics and the stable error catalog |
+
+## Testing
+
+```bash
+cargo test
+```
+
+* **UI tests** (`tests/ui/*.ty`): every expected diagnostic is annotated
+  inline with `//~ CODE`; the suite fails on any missing or extra error.
+* **Run tests** (`tests/run/*.ty` + `.out`): verify → C11 → `cc -Werror` →
+  execute → compare stdout; optional `.c` files provide FFI stubs.
+* **Stack model check**: every example and run test is compiled with
+  `-fstack-usage` (GCC, and Clang when present); the model must dominate.
+* **Robustness**: deterministic mutation fuzzing of the whole corpus (no
+  panics, no stack overflows); `cargo test --release -- --ignored` additionally
+  requires every verification-passing mutant to produce warning-free C.
+
+The generated C has also been run under GCC's UBSan + ASan with zero findings
+(integer arithmetic goes through helpers with defined wrapping, total division
+and saturating float→int casts).
+
+## Scope and limitations
+
+Tachyon v0.1 is a complete, working vertical slice, not a production
+toolchain. Known limits, by design or not yet done:
+
+* Single-file programs; no modules, user generics, methods/traits or closures.
+* No mutable globals and no model of ISR/task concurrency: state is passed
+  explicitly (`mut` parameters, task state). Hardware access is via
+  `extern "C"`.
+* Real-time proofs cover recursion, loop bounds, callee trust and stack depth;
+  they do **not** compute WCET (execution time).
+* The stack frame model is an abstract, conservative model (cross-checked
+  against `-fstack-usage` on the host); certify target binaries with the
+  target compiler's own stack analysis as well.
+* FSM analysis is intraprocedural; parameters start in "any state".
+* Bounds proofs use a simple interval domain; anything unproven needs
+  `.get(i)` / `.set(i, v)`.
+
+See [SPEC.md](SPEC.md) for the full language definition.

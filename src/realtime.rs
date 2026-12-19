@@ -365,17 +365,15 @@ pub fn verify(prog: &Program, target: &Target, diags: &mut Diags) -> RtAnalysis 
             None => {
                 // find the extern with unknown usage on some path
                 let unknown = unknown_extern(prog, e.func, &calls);
-                let mut d = Diagnostic::error(
-                    "E4005",
-                    f.name_span,
-                    format!("cannot bound the stack usage of `{}`", f.name),
-                )
-                .secondary(attr_span, "budget declared here");
+                let mut d =
+                    Diagnostic::error("E4005", f.name_span, format!("cannot bound the stack usage of `{}`", f.name))
+                        .secondary(attr_span, "budget declared here");
                 if let Some(u) = unknown {
                     let g = &prog.fns[u];
-                    d = d
-                        .secondary(g.name_span, format!("`{}` has no declared stack usage", g.name))
-                        .help(format!("declare its worst case, e.g. `@realtime @stack_max(64) extern \"C\" fn {}(..)`", g.name));
+                    d = d.secondary(g.name_span, format!("`{}` has no declared stack usage", g.name)).help(format!(
+                        "declare its worst case, e.g. `@realtime @stack_max(64) extern \"C\" fn {}(..)`",
+                        g.name
+                    ));
                 }
                 diags.push(d);
             }
@@ -536,7 +534,8 @@ pub fn report(prog: &Program, rt: &RtAnalysis) -> String {
         let worst = e.worst.map(|w| format!("{} B", w)).unwrap_or_else(|| "unknown".into());
         let budget = f.attrs.stack_max.map(|(b, _)| format!("{} B", b)).unwrap_or_else(|| "-".into());
         let chain: Vec<&str> = e.chain.iter().map(|&g| prog.fns[g].name.as_str()).collect();
-        let _ = writeln!(out, "{:<28} {:>6} B {:>10} {:>8}  {}", f.name, e.frame.total, worst, budget, chain.join(" -> "));
+        let _ =
+            writeln!(out, "{:<28} {:>6} B {:>10} {:>8}  {}", f.name, e.frame.total, worst, budget, chain.join(" -> "));
     }
     out
 }

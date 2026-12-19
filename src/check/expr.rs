@@ -283,7 +283,11 @@ impl<'a> Checker<'a> {
             if let Some(id) = self.lookup(name) {
                 let ty = self.fx.locals[id].ty.clone();
                 if ty == Type::Void {
-                    self.err(Diagnostic::error("E2011", sp, format!("`{}` has type `()` and cannot be used as a value", name)));
+                    self.err(Diagnostic::error(
+                        "E2011",
+                        sp,
+                        format!("`{}` has type `()` and cannot be used as a value", name),
+                    ));
                     return error_expr(sp);
                 }
                 return mk(ExprKind::Local(id), ty, sp);
@@ -443,7 +447,11 @@ impl<'a> Checker<'a> {
                             op.symbol()
                         );
                         self.err(Diagnostic::error(
-                            if std::mem::discriminant(&l.ty) == std::mem::discriminant(&r.ty) { "E2011" } else { "E2001" },
+                            if std::mem::discriminant(&l.ty) == std::mem::discriminant(&r.ty) {
+                                "E2011"
+                            } else {
+                                "E2001"
+                            },
                             sp,
                             msg,
                         ));
@@ -790,7 +798,12 @@ impl<'a> Checker<'a> {
             self.err(Diagnostic::error(
                 "E1004",
                 sp,
-                format!("missing field{} {} in initializer of `{}`", if missing.len() > 1 { "s" } else { "" }, missing.join(", "), name.name),
+                format!(
+                    "missing field{} {} in initializer of `{}`",
+                    if missing.len() > 1 { "s" } else { "" },
+                    missing.join(", "),
+                    name.name
+                ),
             ));
         }
         let vals: Vec<Expr> = vals.into_iter().map(|v| v.unwrap_or_else(|| error_expr(sp))).collect();
@@ -826,7 +839,11 @@ impl<'a> Checker<'a> {
             match self.join_ty(&joined, &e.ty) {
                 Some(t) => joined = t,
                 None => {
-                    let msg = format!("array elements have incompatible types `{}` and `{}`", self.ts(&joined), self.ts(&e.ty));
+                    let msg = format!(
+                        "array elements have incompatible types `{}` and `{}`",
+                        self.ts(&joined),
+                        self.ts(&e.ty)
+                    );
                     self.err(Diagnostic::error("E2001", e.span, msg));
                     return error_expr(sp);
                 }
@@ -937,7 +954,9 @@ impl<'a> Checker<'a> {
             }
         } else if let Some(want) = expected.filter(|w| !matches!(w, Type::Error)) {
             let want = want.clone();
-            if matches!(self.compat(&t.ty, &want), super::Compat::Ok) && matches!(self.compat(&e.ty, &want), super::Compat::Ok) {
+            if matches!(self.compat(&t.ty, &want), super::Compat::Ok)
+                && matches!(self.compat(&e.ty, &want), super::Compat::Ok)
+            {
                 self.coerce_block(&mut t, &want, Site::Branch);
                 self.coerce(&mut e, &want, Site::Branch);
                 if t.ty == Type::Never && e.ty == Type::Never {
@@ -986,7 +1005,13 @@ impl<'a> Checker<'a> {
         let sty = scrut.ty.clone();
         if !matches!(
             sty,
-            Type::Bool | Type::Enum(_) | Type::Fsm(_) | Type::Option(_) | Type::Result(..) | Type::Error | Type::Num(..)
+            Type::Bool
+                | Type::Enum(_)
+                | Type::Fsm(_)
+                | Type::Option(_)
+                | Type::Result(..)
+                | Type::Error
+                | Type::Num(..)
         ) {
             let msg = format!("cannot `match` on a value of type `{}`", self.ts(&sty));
             self.err(Diagnostic::error("E2011", scrut.span, msg));
@@ -1116,8 +1141,14 @@ impl<'a> Checker<'a> {
                     self.err(d);
                 }
                 if !tk.allows_units() && !iu.is_dimensionless() {
-                    let msg = format!("cannot cast `{}` to `{}`: the target type cannot carry units", self.ts(&inner.ty), tk.name());
-                    self.err(Diagnostic::error("E2012", sp, msg).help("strip the unit explicitly with `.value()` first"));
+                    let msg = format!(
+                        "cannot cast `{}` to `{}`: the target type cannot carry units",
+                        self.ts(&inner.ty),
+                        tk.name()
+                    );
+                    self.err(
+                        Diagnostic::error("E2012", sp, msg).help("strip the unit explicitly with `.value()` first"),
+                    );
                 }
                 if ik.is_soft() {
                     if join_kind(ik, tk).is_some() {

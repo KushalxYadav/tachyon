@@ -18,7 +18,12 @@ Design goals, in priority order:
 ## 1. Lexical structure
 
 * Comments: `// line` and nestable `/* block */`.
-* Identifiers: `[A-Za-z_][A-Za-z0-9_]*`.
+* Identifiers: `[A-Za-z_][A-Za-z0-9_]*`. Identifiers containing `__` are
+  reserved for the compiler's C name mangling (`E1008`); a function or
+  constant may not share its name with a type (`E1002`).
+* Nesting (parentheses, blocks, operator and postfix chains, generic types,
+  `else if` chains) is limited to 256 levels (`E0101`), which bounds the
+  recursion of every compiler pass.
 * Keywords: `fn let mut const struct enum fsm extern if else while for in loop
   match return break continue true false as`.
   Contextual words (ordinary identifiers elsewhere): `state`, `terminal`,
@@ -167,6 +172,7 @@ loop { .. }                      // unbounded
 loop(max = N) { .. }             // runs the body at most N times
 return [e]; break; continue;
 e?                               // Option/Result propagation
+()                               // the unit value, e.g. `Ok(())`
 ```
 
 Precedence (high → low): postfix (`()` `.f` `.m()` `[i]` `?`), unary (`-` `!`),
@@ -184,7 +190,7 @@ Patterns: `_`, a binding name, integer/bool literals, `Some(p)`, `None`,
 | `abs(x)`, `min(a,b)`, `max(a,b)`, `clamp(x,lo,hi)` | yes | numeric, unit rules §3.3 |
 | `sqrt(x)` | yes | float only |
 | `sin(x) cos(x) tan(x)`, `atan2(y,x)` | yes | float, radians |
-| `trace("tag", x)` | yes | lock-free fixed ring of 64 records; `tyc run` echoes it |
+| `trace("tag", x)` | yes | lock-free fixed ring of 64 records; `tyc run --trace` echoes it |
 | `print(fmt, ..)`, `println(fmt, ..)` | **no** (`E4004`) | `{}` placeholders; units are printed after the value |
 
 ### 4.2 Built-in methods
@@ -339,7 +345,18 @@ writes the matching prototypes.
   constant; everything else is plain arithmetic.
 * `fn main()` becomes C `int main(void)`.
 
-## 10. Diagnostics
+## 10. Tooling
+
+| Command | Purpose |
+|---|---|
+| `tyc check f.ty [--target T] [--stack-report]` | run every static proof; print the stack report |
+| `tyc emit-c f.ty [-o f.c] [--header f.h]` | emit the C11 translation unit (and a C header for integration) |
+| `tyc build f.ty [-o exe] [--link hal.c] [--cflag F]` | verify, emit C and compile it with the strict flags |
+| `tyc run f.ty [--link hal.c] [--trace]` | build and run on the host; `--trace` echoes `trace()` records |
+| `tyc stack-check f.ty [--cc CC]` | compare the frame model with `CC -O2 -fstack-usage` |
+| `tyc explain E2002` | explain an error code |
+
+## 11. Diagnostics
 
 Every diagnostic has a stable code; `tyc explain E2002` prints its
 documentation. See `docs/ERRORS.md` for the catalog.

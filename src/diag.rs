@@ -150,7 +150,8 @@ impl SourceFile {
         self.text[start..end].trim_end_matches(['\n', '\r'])
     }
 
-    fn snippet(&self, out: &mut String, span: Span, marker: char, label: Option<&str>, gutter: usize) {
+    /// Column range (1-based start, width) of a span clipped to its first line.
+    fn columns(&self, span: Span) -> (usize, usize, usize) {
         let (line, col) = self.line_col(span.lo);
         let (end_line, end_col) = self.line_col(span.hi);
         let text = self.line_text(line);
@@ -159,20 +160,26 @@ impl SourceFile {
         } else {
             (text.chars().count() + 1).saturating_sub(col).max(1)
         };
+        (line, col, width)
+    }
+
+    /// One source line followed by one underline row per (span, marker, label).
+    fn snippet(&self, out: &mut String, marks: &[(Span, char, Option<&str>)], gutter: usize) {
+        let line = self.line_col(marks[0].0.lo).0;
+        let text = self.line_text(line);
         let _ = writeln!(out, "{:>gutter$} |", "");
         let _ = writeln!(out, "{:>gutter$} | {}", line, text);
-        let pad: String = text
-            .chars()
-            .take(col - 1)
-            .map(|c| if c == '\t' { '\t' } else { ' ' })
-            .collect();
-        let marks: String = std::iter::repeat_n(marker, width).collect();
-        match label {
-            Some(l) if !l.is_empty() => {
-                let _ = writeln!(out, "{:>gutter$} | {}{} {}", "", pad, marks, l);
-            }
-            _ => {
-                let _ = writeln!(out, "{:>gutter$} | {}{}", "", pad, marks);
+        for (span, marker, label) in marks {
+            let (_, col, width) = self.columns(*span);
+            let pad: String = text.chars().take(col - 1).map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
+            let m: String = std::iter::repeat_n(*marker, width).collect();
+            match label {
+                Some(l) if !l.is_empty() => {
+                    let _ = writeln!(out, "{:>gutter$} | {}{} {}", "", pad, m, l);
+                }
+                _ => {
+                    let _ = writeln!(out, "{:>gutter$} | {}{}", "", pad, m);
+                }
             }
         }
     }
@@ -192,11 +199,21 @@ impl SourceFile {
         }
         let gutter = max_line.to_string().len();
         let _ = writeln!(out, "{:>gutter$}--> {}:{}:{}", "", self.name, line, col);
-        self.snippet(&mut out, d.span, '^', d.label.as_deref(), gutter);
+        // labels on the primary line share its snippet; others get their own
+        let mut marks: Vec<(Span, char, Option<&str>)> = vec![(d.span, '^', d.label.as_deref())];
+        let mut others = Vec::new();
         for (s, l) in &d.secondary {
+            if self.line_col(s.lo).0 == line && *s != d.span {
+                marks.push((*s, '-', Some(l.as_str())));
+            } else if self.line_col(s.lo).0 != line {
+                others.push((*s, l.as_str()));
+            }
+        }
+        self.snippet(&mut out, &marks, gutter);
+        for (s, l) in others {
             let (sl, sc) = self.line_col(s.lo);
             let _ = writeln!(out, "{:>gutter$}::: {}:{}:{}", "", self.name, sl, sc);
-            self.snippet(&mut out, *s, '-', Some(l), gutter);
+            self.snippet(&mut out, &[(s, '-', Some(l))], gutter);
         }
         if !d.notes.is_empty() || !d.help.is_empty() {
             let _ = writeln!(out, "{:>gutter$} |", "");

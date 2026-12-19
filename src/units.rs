@@ -268,7 +268,10 @@ impl fmt::Display for Unit {
         }
         // 1. exact named unit (excluding base symbols, which the formula handles)
         for &(sym, dims, n, dn, pi, pref) in NAMED {
-            if pref && dims == self.dims && Scale::new(n, dn, pi) == self.scale && dims.iter().filter(|e| **e != 0).count() > 1
+            if pref
+                && dims == self.dims
+                && Scale::new(n, dn, pi) == self.scale
+                && dims.iter().filter(|e| **e != 0).count() > 1
             {
                 return write!(f, "{}", sym);
             }

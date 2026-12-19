@@ -66,7 +66,9 @@ fn parse_args() -> Result<Args, String> {
             }
             "--stack-report" => a.stack_report = true,
             "--trace" => a.trace = true,
-            s if s.starts_with('-') && a.cmd != "explain" => return Err(format!("error: unknown option `{}`\n\n{}", s, USAGE)),
+            s if s.starts_with('-') && a.cmd != "explain" => {
+                return Err(format!("error: unknown option `{}`\n\n{}", s, USAGE))
+            }
             _ => {
                 if a.file.is_some() {
                     return Err(format!("error: unexpected argument `{}`", x));

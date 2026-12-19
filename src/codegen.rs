@@ -27,27 +27,112 @@ impl Default for CodegenOptions {
 }
 
 const RESERVED: &[&str] = &[
-    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern",
-    "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed",
-    "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "bool",
-    "true", "false", "NULL", "errno", "main", "printf", "puts", "fputs", "stdout", "stderr", "sqrt", "sqrtf", "sin",
-    "sinf", "cos", "cosf", "tan", "tanf", "atan2", "atan2f", "fabs", "fabsf", "fmod", "fmodf", "abs", "exp", "log",
-    "pow", "floor", "ceil", "round", "INFINITY", "NAN", "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t",
-    "uint16_t", "uint32_t", "uint64_t", "size_t", "asm", "fortran", "signal", "time", "clock", "exit", "abort",
-    "isnan", "isinf", "isfinite", "isnormal", "signbit", "fpclassify", "isgreater", "isless", "isunordered",
-    "stdin", "assert", "offsetof", "static_assert", "alignas", "alignof", "noreturn", "complex", "imaginary",
+    "auto",
+    "break",
+    "case",
+    "char",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+    "bool",
+    "true",
+    "false",
+    "NULL",
+    "errno",
+    "main",
+    "printf",
+    "puts",
+    "fputs",
+    "stdout",
+    "stderr",
+    "sqrt",
+    "sqrtf",
+    "sin",
+    "sinf",
+    "cos",
+    "cosf",
+    "tan",
+    "tanf",
+    "atan2",
+    "atan2f",
+    "fabs",
+    "fabsf",
+    "fmod",
+    "fmodf",
+    "abs",
+    "exp",
+    "log",
+    "pow",
+    "floor",
+    "ceil",
+    "round",
+    "INFINITY",
+    "NAN",
+    "int8_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "size_t",
+    "asm",
+    "fortran",
+    "signal",
+    "time",
+    "clock",
+    "exit",
+    "abort",
+    "isnan",
+    "isinf",
+    "isfinite",
+    "isnormal",
+    "signbit",
+    "fpclassify",
+    "isgreater",
+    "isless",
+    "isunordered",
+    "stdin",
+    "assert",
+    "offsetof",
+    "static_assert",
+    "alignas",
+    "alignof",
+    "noreturn",
+    "complex",
+    "imaginary",
 ];
 
-const INT_KINDS: [NumKind; 8] = [
-    NumKind::I8,
-    NumKind::I16,
-    NumKind::I32,
-    NumKind::I64,
-    NumKind::U8,
-    NumKind::U16,
-    NumKind::U32,
-    NumKind::U64,
-];
+const INT_KINDS: [NumKind; 8] =
+    [NumKind::I8, NumKind::I16, NumKind::I32, NumKind::I64, NumKind::U8, NumKind::U16, NumKind::U32, NumKind::U64];
 
 /// C spelling of a Tachyon local/field name. Names that would clash with C
 /// keywords, libc/stdint names or macros, or the compiler's own prefixes get a
@@ -305,7 +390,8 @@ impl<'a> Gen<'a> {
                     Type::Fsm(i) => &self.p.fsms[*i].states,
                     _ => unreachable!(),
                 };
-                let items: Vec<String> = vars.iter().enumerate().map(|(i, v)| format!("{}__{} = {}", name, v, i)).collect();
+                let items: Vec<String> =
+                    vars.iter().enumerate().map(|(i, v)| format!("{}__{} = {}", name, v, i)).collect();
                 let _ = writeln!(out, "typedef enum {{ {} }} {};\n", items.join(", "), name);
                 let mut d = String::new();
                 let _ = writeln!(d, "static inline const char *tyrt_name__{}({} v) {{", self.mangle(t), name);
@@ -339,10 +425,8 @@ impl<'a> Gen<'a> {
             Type::RingBuf(e, n) => {
                 let ec = self.cfield(e);
                 let oc = self.cty(&Type::Option(e.clone()));
-                let _ = writeln!(
-                    out,
-                    "typedef struct {name} {{ {ec} data[{n}]; uint32_t head; uint32_t len; }} {name};\n"
-                );
+                let _ =
+                    writeln!(out, "typedef struct {name} {{ {ec} data[{n}]; uint32_t head; uint32_t len; }} {name};\n");
                 helpers.push((
                     format!("{name}__push"),
                     format!(
@@ -397,7 +481,9 @@ impl<'a> Gen<'a> {
                 let _ = writeln!(out, "typedef struct {name} {{ bool is_ok; {ac} ok; {bc} err; }} {name};\n");
                 helpers.push((
                     format!("{name}__unwrap_or"),
-                    format!("static inline {ac} {name}__unwrap_or({name} r, {ac} d) {{ return r.is_ok ? r.ok : d; }}\n"),
+                    format!(
+                        "static inline {ac} {name}__unwrap_or({name} r, {ac} d) {{ return r.is_ok ? r.ok : d; }}\n"
+                    ),
                 ));
             }
             _ => {}
@@ -730,7 +816,9 @@ impl<'a> Gen<'a> {
                         format!("{}.value", t)
                     }
                     _ => {
-                        self.line(&format!("if (!{t}.is_ok) {{ return ({ret}){{ .is_ok = false, .err = {t}.err }}; }}"));
+                        self.line(&format!(
+                            "if (!{t}.is_ok) {{ return ({ret}){{ .is_ok = false, .err = {t}.err }}; }}"
+                        ));
                         format!("{}.ok", t)
                     }
                 }
@@ -919,7 +1007,9 @@ impl<'a> Gen<'a> {
             Method::OptIsNone => format!("(!{}.is_some)", v[0]),
             Method::ResIsOk => format!("{}.is_ok", v[0]),
             Method::ResIsErr => format!("(!{}.is_ok)", v[0]),
-            Method::OptUnwrapOr | Method::ResUnwrapOr => format!("{}({}, {})", self.h(format!("{}__unwrap_or", tn)), v[0], v[1]),
+            Method::OptUnwrapOr | Method::ResUnwrapOr => {
+                format!("{}({}, {})", self.h(format!("{}__unwrap_or", tn)), v[0], v[1])
+            }
             _ => unreachable!(),
         }
     }
@@ -980,7 +1070,8 @@ impl<'a> Gen<'a> {
 
     fn if_expr(&mut self, c: &Expr, t: &Block, els: Option<&Expr>, ty: &Type) -> String {
         let cs = self.expr(c);
-        let result = if matches!(ty, Type::Void | Type::Never | Type::Error) { None } else { Some(self.temp(ty, None)) };
+        let result =
+            if matches!(ty, Type::Void | Type::Never | Type::Error) { None } else { Some(self.temp(ty, None)) };
         self.line(&format!("if ({}) {{", strip_parens(&cs)));
         self.indent += 1;
         self.block_stmts(t, result.as_deref());
@@ -1018,7 +1109,9 @@ impl<'a> Gen<'a> {
             Pat::Bool(true) => Some(s.to_string()),
             Pat::Bool(false) => Some(format!("!{}", s)),
             Pat::Enum(v) => match ty {
-                Type::Enum(i) => Some(format!("{} == ty_{}__{}", s, self.p.enums[*i].name, self.p.enums[*i].variants[*v])),
+                Type::Enum(i) => {
+                    Some(format!("{} == ty_{}__{}", s, self.p.enums[*i].name, self.p.enums[*i].variants[*v]))
+                }
                 _ => None,
             },
             Pat::Fsm(v) => match ty {
@@ -1039,7 +1132,9 @@ impl<'a> Gen<'a> {
             Pat::Ok(sub) | Pat::Err(sub) => {
                 let ok = matches!(p, Pat::Ok(_));
                 let (field, t) = match ty {
-                    Type::Result(a, b) => (if ok { "ok" } else { "err" }, if ok { (**a).clone() } else { (**b).clone() }),
+                    Type::Result(a, b) => {
+                        (if ok { "ok" } else { "err" }, if ok { (**a).clone() } else { (**b).clone() })
+                    }
                     _ => ("ok", Type::Error),
                 };
                 let inner = self.pat_cond(sub, &format!("{}.{}", s, field), &t);
@@ -1083,12 +1178,10 @@ impl<'a> Gen<'a> {
 
     fn match_expr(&mut self, s: &Expr, arms: &[Arm], ty: &Type) -> String {
         let ss = self.expr(s);
-        let scrut = if place_of(s).is_some() || matches!(s.kind, ExprKind::Const(_)) {
-            ss
-        } else {
-            self.temp(&s.ty, Some(ss))
-        };
-        let result = if matches!(ty, Type::Void | Type::Never | Type::Error) { None } else { Some(self.temp(ty, None)) };
+        let scrut =
+            if place_of(s).is_some() || matches!(s.kind, ExprKind::Const(_)) { ss } else { self.temp(&s.ty, Some(ss)) };
+        let result =
+            if matches!(ty, Type::Void | Type::Never | Type::Error) { None } else { Some(self.temp(ty, None)) };
         let n = arms.len();
         for (i, arm) in arms.iter().enumerate() {
             let cond = if i + 1 == n { None } else { self.pat_cond(&arm.pat, &scrut, &s.ty) };
@@ -1259,7 +1352,8 @@ impl<'a> Gen<'a> {
         }
         let mut read = HashSet::new();
         visit_block(body, &mut |e| reads(e, &f.locals, &mut read));
-        self.unread = (0..f.locals.len()).filter(|i| !read.contains(i) && f.locals[*i].kind != LocalKind::ForVar).collect();
+        self.unread =
+            (0..f.locals.len()).filter(|i| !read.contains(i) && f.locals[*i].kind != LocalKind::ForVar).collect();
         let sig = self.signature(f, Some(&self.names.clone()));
         self.line(&format!("{} {{", sig));
         self.indent += 1;
@@ -1311,7 +1405,13 @@ fn strip_parens(s: &str) -> &str {
 fn method_takes_ptr(m: Method) -> bool {
     matches!(
         m,
-        Method::ArrGet | Method::ArrSet | Method::RbGet | Method::RbPush | Method::RbLatest | Method::RbAverage | Method::RbClear
+        Method::ArrGet
+            | Method::ArrSet
+            | Method::RbGet
+            | Method::RbPush
+            | Method::RbLatest
+            | Method::RbAverage
+            | Method::RbClear
     )
 }
 
@@ -1397,12 +1497,30 @@ fn prelude() -> Vec<(String, String)> {
         let bits = k.size() * 8;
         let u = if bits == 64 { "uint64_t" } else { "uint32_t" };
         let m = bits - 1;
-        add(format!("tyrt_add_{n}"), format!("static inline {t} tyrt_add_{n}({t} a, {t} b) {{ return ({t})(({u})a + ({u})b); }}"));
-        add(format!("tyrt_sub_{n}"), format!("static inline {t} tyrt_sub_{n}({t} a, {t} b) {{ return ({t})(({u})a - ({u})b); }}"));
-        add(format!("tyrt_mul_{n}"), format!("static inline {t} tyrt_mul_{n}({t} a, {t} b) {{ return ({t})(({u})a * ({u})b); }}"));
-        add(format!("tyrt_neg_{n}"), format!("static inline {t} tyrt_neg_{n}({t} a) {{ return ({t})(({u})0 - ({u})a); }}"));
-        add(format!("tyrt_shl_{n}"), format!("static inline {t} tyrt_shl_{n}({t} a, uint32_t s) {{ return ({t})(({u})a << (s & {m}u)); }}"));
-        add(format!("tyrt_shr_{n}"), format!("static inline {t} tyrt_shr_{n}({t} a, uint32_t s) {{ return ({t})(a >> (s & {m}u)); }}"));
+        add(
+            format!("tyrt_add_{n}"),
+            format!("static inline {t} tyrt_add_{n}({t} a, {t} b) {{ return ({t})(({u})a + ({u})b); }}"),
+        );
+        add(
+            format!("tyrt_sub_{n}"),
+            format!("static inline {t} tyrt_sub_{n}({t} a, {t} b) {{ return ({t})(({u})a - ({u})b); }}"),
+        );
+        add(
+            format!("tyrt_mul_{n}"),
+            format!("static inline {t} tyrt_mul_{n}({t} a, {t} b) {{ return ({t})(({u})a * ({u})b); }}"),
+        );
+        add(
+            format!("tyrt_neg_{n}"),
+            format!("static inline {t} tyrt_neg_{n}({t} a) {{ return ({t})(({u})0 - ({u})a); }}"),
+        );
+        add(
+            format!("tyrt_shl_{n}"),
+            format!("static inline {t} tyrt_shl_{n}({t} a, uint32_t s) {{ return ({t})(({u})a << (s & {m}u)); }}"),
+        );
+        add(
+            format!("tyrt_shr_{n}"),
+            format!("static inline {t} tyrt_shr_{n}({t} a, uint32_t s) {{ return ({t})(a >> (s & {m}u)); }}"),
+        );
         if k.is_signed() {
             let min = format!("INT{}_MIN", bits);
             let max = format!("INT{}_MAX", bits);
@@ -1410,13 +1528,22 @@ fn prelude() -> Vec<(String, String)> {
             let hi = format!("{:.1}", 2f64.powi(bits as i32 - 1) - if bits == 64 { 0.0 } else { 1.0 });
             add(format!("tyrt_div_{n}"), format!("static inline {t} tyrt_div_{n}({t} a, {t} b) {{ if (b == 0) {{ return 0; }} if (a == {min} && b == -1) {{ return a; }} return ({t})(a / b); }}"));
             add(format!("tyrt_rem_{n}"), format!("static inline {t} tyrt_rem_{n}({t} a, {t} b) {{ if (b == 0 || b == -1) {{ return 0; }} return ({t})(a % b); }}"));
-            add(format!("tyrt_abs_{n}"), format!("static inline {t} tyrt_abs_{n}({t} a) {{ return a < 0 ? tyrt_neg_{n}(a) : a; }}"));
+            add(
+                format!("tyrt_abs_{n}"),
+                format!("static inline {t} tyrt_abs_{n}({t} a) {{ return a < 0 ? tyrt_neg_{n}(a) : a; }}"),
+            );
             add(format!("tyrt_f2i_{n}"), format!("static inline {t} tyrt_f2i_{n}(double x) {{ if (x != x) {{ return 0; }} if (x <= {lo}) {{ return {min}; }} if (x >= {hi}) {{ return {max}; }} return ({t})x; }}"));
         } else {
             let max = format!("UINT{}_MAX", bits);
             let hi = format!("{:.1}", 2f64.powi(bits as i32) - if bits == 64 { 0.0 } else { 1.0 });
-            add(format!("tyrt_div_{n}"), format!("static inline {t} tyrt_div_{n}({t} a, {t} b) {{ return b == 0 ? 0 : ({t})(a / b); }}"));
-            add(format!("tyrt_rem_{n}"), format!("static inline {t} tyrt_rem_{n}({t} a, {t} b) {{ return b == 0 ? 0 : ({t})(a % b); }}"));
+            add(
+                format!("tyrt_div_{n}"),
+                format!("static inline {t} tyrt_div_{n}({t} a, {t} b) {{ return b == 0 ? 0 : ({t})(a / b); }}"),
+            );
+            add(
+                format!("tyrt_rem_{n}"),
+                format!("static inline {t} tyrt_rem_{n}({t} a, {t} b) {{ return b == 0 ? 0 : ({t})(a % b); }}"),
+            );
             add(format!("tyrt_abs_{n}"), format!("static inline {t} tyrt_abs_{n}({t} a) {{ return a; }}"));
             add(format!("tyrt_f2i_{n}"), format!("static inline {t} tyrt_f2i_{n}(double x) {{ if (!(x > 0.0)) {{ return 0; }} if (x >= {hi}) {{ return {max}; }} return ({t})x; }}"));
         }
@@ -1424,9 +1551,20 @@ fn prelude() -> Vec<(String, String)> {
     for k in INT_KINDS.iter().copied().chain([NumKind::F32, NumKind::F64]) {
         let t = kind_c(k);
         let n = kind_name(k);
-        add(format!("tyrt_min_{n}"), format!("static inline {t} tyrt_min_{n}({t} a, {t} b) {{ return a < b ? a : b; }}"));
-        add(format!("tyrt_max_{n}"), format!("static inline {t} tyrt_max_{n}({t} a, {t} b) {{ return a > b ? a : b; }}"));
-        add(format!("tyrt_clamp_{n}"), format!("static inline {t} tyrt_clamp_{n}({t} x, {t} lo, {t} hi) {{ return x < lo ? lo : (x > hi ? hi : x); }}"));
+        add(
+            format!("tyrt_min_{n}"),
+            format!("static inline {t} tyrt_min_{n}({t} a, {t} b) {{ return a < b ? a : b; }}"),
+        );
+        add(
+            format!("tyrt_max_{n}"),
+            format!("static inline {t} tyrt_max_{n}({t} a, {t} b) {{ return a > b ? a : b; }}"),
+        );
+        add(
+            format!("tyrt_clamp_{n}"),
+            format!(
+                "static inline {t} tyrt_clamp_{n}({t} x, {t} lo, {t} hi) {{ return x < lo ? lo : (x > hi ? hi : x); }}"
+            ),
+        );
     }
     hs
 }
@@ -1512,7 +1650,8 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
         out.push_str("/* ---- constants (folded at compile time) ---- */\n");
         for id in used {
             let c = &p.consts[id];
-            let _ = writeln!(out, "static const {} tyk_{} = {};", g.cfield(&c.ty), c.name, const_init(&g, &c.value, &c.ty));
+            let _ =
+                writeln!(out, "static const {} tyk_{} = {};", g.cfield(&c.ty), c.name, const_init(&g, &c.value, &c.ty));
         }
         out.push('\n');
     }
@@ -1575,6 +1714,12 @@ pub fn header(p: &Program, guard: &str) -> String {
     let mut helpers = Vec::new();
     for t in g.type_order.clone() {
         g.emit_type(&t, &mut out, &mut helpers);
+    }
+    for f in p.fns.iter().filter(|f| f.attrs.is_task) {
+        let hz = f.attrs.task_rate_hz.unwrap_or(0.0);
+        let up = f.name.to_uppercase();
+        let _ = writeln!(out, "#define TY_TASK_{}_RATE_HZ {}", up, float_lit(hz, NumKind::F64));
+        let _ = writeln!(out, "#define TY_TASK_{}_PERIOD_US {}u", up, (1e6 / hz).round() as u64);
     }
     for f in &p.fns {
         if !f.is_extern {

@@ -83,7 +83,10 @@ impl<'a> Checker<'a> {
                             format!("overlapping access to `{}` violates the Law of Exclusivity", name),
                         )
                         .label(format!("`{}` is passed as `mut` here", name))
-                        .secondary(spj, if *mj { "and also passed as `mut` here" } else { "while it is also accessed here" })
+                        .secondary(
+                            spj,
+                            if *mj { "and also passed as `mut` here" } else { "while it is also accessed here" },
+                        )
                         .note("a `mut` argument must be the only access to its memory for the duration of the call")
                         .help("copy the value into a separate `let` binding first, or pass disjoint fields");
                         self.err(d);
@@ -94,7 +97,13 @@ impl<'a> Checker<'a> {
         }
     }
 
-    pub(crate) fn call(&mut self, callee: &ast::Expr, args: &[ast::CallArg], sp: Span, expected: Option<&Type>) -> Expr {
+    pub(crate) fn call(
+        &mut self,
+        callee: &ast::Expr,
+        args: &[ast::CallArg],
+        sp: Span,
+        expected: Option<&Type>,
+    ) -> Expr {
         let path = match &callee.kind {
             ast::ExprKind::Path(p) => p,
             _ => {
@@ -114,8 +123,14 @@ impl<'a> Checker<'a> {
                         Some(t @ Type::RingBuf(..)) => mk(ExprKind::RingNew, t.clone(), sp),
                         _ => {
                             self.err(
-                                Diagnostic::error("E2008", sp, "cannot infer the element type and capacity of `RingBuf::new()`")
-                                    .help("annotate the binding, e.g. `let mut buf: RingBuf<f32[m], 16> = RingBuf::new();`"),
+                                Diagnostic::error(
+                                    "E2008",
+                                    sp,
+                                    "cannot infer the element type and capacity of `RingBuf::new()`",
+                                )
+                                .help(
+                                    "annotate the binding, e.g. `let mut buf: RingBuf<f32[m], 16> = RingBuf::new();`",
+                                ),
                             );
                             error_expr(sp)
                         }
@@ -148,12 +163,8 @@ impl<'a> Checker<'a> {
         }
         let Some(&fid) = self.fn_names.get(name) else {
             let mut d = Diagnostic::error("E1001", callee.span, format!("cannot find function `{}`", name));
-            let cands: Vec<String> = self
-                .fn_names
-                .keys()
-                .cloned()
-                .chain(super::RESERVED_VALUES.iter().map(|s| s.to_string()))
-                .collect();
+            let cands: Vec<String> =
+                self.fn_names.keys().cloned().chain(super::RESERVED_VALUES.iter().map(|s| s.to_string())).collect();
             if let Some(s) = suggest(name, cands.iter().map(String::as_str)) {
                 d = d.help(format!("did you mean `{}`?", s));
             }
@@ -199,7 +210,10 @@ impl<'a> Checker<'a> {
                         Diagnostic::error(
                             "E3003",
                             a.span,
-                            format!("parameter `{}` of `{}` is declared `mut`; the call site must say `mut`", p.name, name),
+                            format!(
+                                "parameter `{}` of `{}` is declared `mut`; the call site must say `mut`",
+                                p.name, name
+                            ),
                         )
                         .secondary(p.span, "declared `mut` here")
                         .help("mutation must be visible at both ends: write `mut <place>`"),
@@ -276,8 +290,12 @@ impl<'a> Checker<'a> {
                 let Some(Type::Result(t, er)) = expected else {
                     self.expr(arg, None);
                     self.err(
-                        Diagnostic::error("E2008", sp, format!("cannot infer the full `Result` type of `{}(..)`", name))
-                            .help("use it where the type is known, e.g. as a return value or with an annotated `let`"),
+                        Diagnostic::error(
+                            "E2008",
+                            sp,
+                            format!("cannot infer the full `Result` type of `{}(..)`", name),
+                        )
+                        .help("use it where the type is known, e.g. as a return value or with an annotated `let`"),
                     );
                     return error_expr(sp);
                 };
@@ -366,7 +384,10 @@ impl<'a> Checker<'a> {
             self.finish(&mut e);
             if !matches!(e.ty, Type::Num(..) | Type::Bool | Type::Str | Type::Enum(_) | Type::Fsm(_) | Type::Error) {
                 let msg = format!("values of type `{}` cannot be formatted", self.ts(&e.ty));
-                self.err(Diagnostic::error("E2011", e.span, msg).note("printable: numbers (with units), bool, str, enums, fsm states"));
+                self.err(
+                    Diagnostic::error("E2011", e.span, msg)
+                        .note("printable: numbers (with units), bool, str, enums, fsm states"),
+                );
             }
             hargs.push(e);
         }
@@ -485,8 +506,11 @@ impl<'a> Checker<'a> {
                 Some(u) => Type::Num(k, u),
                 None => {
                     let msg = format!("cannot take the square root of `{}`", self.ts(&xs[0].ty));
-                    let d = Diagnostic::error("E2004", xs[0].span, msg)
-                        .note(format!("`{}` has dimension {}; every exponent must be even", u0, u0.dimension_formula()));
+                    let d = Diagnostic::error("E2004", xs[0].span, msg).note(format!(
+                        "`{}` has dimension {}; every exponent must be even",
+                        u0,
+                        u0.dimension_formula()
+                    ));
                     self.err(d);
                     Type::Num(k, Unit::DIMENSIONLESS)
                 }
@@ -566,7 +590,10 @@ impl<'a> Checker<'a> {
                         target,
                         factor.to_f64()
                     );
-                    self.err(Diagnostic::error("E2005", sp, msg).help("cast to a float type first, e.g. `(x as f32).to[..]()`"));
+                    self.err(
+                        Diagnostic::error("E2005", sp, msg)
+                            .help("cast to a float type first, e.g. `(x as f32).to[..]()`"),
+                    );
                     return error_expr(sp);
                 }
             }
@@ -725,8 +752,9 @@ impl<'a> Checker<'a> {
         let l = &self.fx.locals[p.root];
         if !l.mutable {
             let name = l.name.clone();
-            let mut d = Diagnostic::error("E3002", r.span, format!("cannot call mutating `{}` on immutable `{}`", what, name))
-                .secondary(l.span, format!("`{}` declared here without `mut`", name));
+            let mut d =
+                Diagnostic::error("E3002", r.span, format!("cannot call mutating `{}` on immutable `{}`", what, name))
+                    .secondary(l.span, format!("`{}` declared here without `mut`", name));
             d = match l.kind {
                 LocalKind::Let => d.help(format!("declare it with `let mut {}`", name)),
                 LocalKind::Param => d.help(format!("declare the parameter as `mut {}`", name)),

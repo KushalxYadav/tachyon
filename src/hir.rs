@@ -75,10 +75,7 @@ impl NumKind {
     }
 
     pub fn allows_units(self) -> bool {
-        matches!(
-            self,
-            NumKind::I32 | NumKind::I64 | NumKind::F32 | NumKind::F64 | NumKind::IntLit | NumKind::FloatLit
-        )
+        matches!(self, NumKind::I32 | NumKind::I64 | NumKind::F32 | NumKind::F64 | NumKind::IntLit | NumKind::FloatLit)
     }
 
     /// The concrete kind an unconstrained literal defaults to.
@@ -408,7 +405,11 @@ pub enum ExprKind {
     Transition(Box<Expr>, usize, usize),
     Call(usize, Vec<Arg>),
     Builtin(Builtin, Vec<Expr>),
-    Print { newline: bool, pieces: Vec<String>, args: Vec<Expr> },
+    Print {
+        newline: bool,
+        pieces: Vec<String>,
+        args: Vec<Expr>,
+    },
     Trace(String, Box<Expr>),
     Method(Method, Box<Expr>, Vec<Expr>),
     /// Unit rescale by an exact constant factor.
@@ -688,9 +689,7 @@ pub fn visit_children<'e>(e: &'e Expr, f: &mut dyn FnMut(&'e Expr)) {
         | ExprKind::Err(a)
         | ExprKind::Try(a) => f(a),
         ExprKind::Call(_, args) => args.iter().for_each(|a| f(&a.expr)),
-        ExprKind::Builtin(_, args) | ExprKind::StructLit(_, args) | ExprKind::ArrayLit(args) => {
-            args.iter().for_each(f)
-        }
+        ExprKind::Builtin(_, args) | ExprKind::StructLit(_, args) | ExprKind::ArrayLit(args) => args.iter().for_each(f),
         ExprKind::Print { args, .. } => args.iter().for_each(f),
         ExprKind::Method(_, r, args) => {
             f(r);

@@ -30,3 +30,15 @@ fn scale(v: f64[m/s]) -> f64[m/s] { return 2.0 * v; }
 fn pressure(p: f32[hPa]) -> f32[Pa] { return p.to[Pa](); }
 
 fn freq(t: f32[ms]) -> f32[Hz] { return 1.0 / t.to[s](); }
+
+fn dimensionless_alias(a: f32[1]) -> f32 {
+    let b: f32 = a;
+    let c: f32[1] = b * 2.0;
+    let k: f32[m/m] = c;
+    return k;
+}
+
+fn wide(a: i64[ms], b: f64[deg]) -> f64[rad] {
+    let t: i64[us] = a.to[us]();
+    return b.to[rad]();
+}

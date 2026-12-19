@@ -287,9 +287,10 @@ impl<'a> Lexer<'a> {
         let raw: String = self.text[digits_start..self.pos].chars().filter(|c| *c != '_').collect();
         let span = Span::new(lo, self.pos);
         if bad_suffix {
-            diags.push(Diagnostic::error("E0003", span, "malformed numeric literal").help(
-                "Tachyon literals take units in brackets, e.g. `10.0[m]`, not suffixes",
-            ));
+            diags.push(
+                Diagnostic::error("E0003", span, "malformed numeric literal")
+                    .help("Tachyon literals take units in brackets, e.g. `10.0[m]`, not suffixes"),
+            );
             self.push(Tok::Int(0), lo);
             return;
         }

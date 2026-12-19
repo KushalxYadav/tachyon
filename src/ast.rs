@@ -123,7 +123,11 @@ pub struct TypeExpr {
 pub enum TypeExprKind {
     /// `()`
     Void,
-    Named { name: Ident, args: Vec<GenericArg>, unit: Option<UnitExpr> },
+    Named {
+        name: Ident,
+        args: Vec<GenericArg>,
+        unit: Option<UnitExpr>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -252,7 +256,12 @@ pub enum ExprKind {
     Assign(Option<BinOp>, Box<Expr>, Box<Expr>),
     Transition(Box<Expr>, Vec<Ident>),
     Call(Box<Expr>, Vec<CallArg>),
-    Method { recv: Box<Expr>, name: Ident, unit: Option<UnitExpr>, args: Vec<CallArg> },
+    Method {
+        recv: Box<Expr>,
+        name: Ident,
+        unit: Option<UnitExpr>,
+        args: Vec<CallArg>,
+    },
     Field(Box<Expr>, Ident),
     Index(Box<Expr>, Box<Expr>),
     StructLit(Ident, Vec<(Ident, Expr)>),
