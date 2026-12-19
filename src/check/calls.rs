@@ -132,22 +132,43 @@ impl<'a> Checker<'a> {
             };
         }
         let shown = path.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("::");
-        // `Fsm::new()` / `module::Fsm::new()`
-        if path.len() >= 2 && path[path.len() - 1].name == "new" && self.module_alias(&path[0].name).is_none()
-            || path.len() == 3 && path[2].name == "new"
-        {
+        // `Type::f()` / `module::Type::f()`: fsm constructor, associated
+        // function, or a method called with an explicit receiver argument
+        if path.len() == 2 && self.module_alias(&path[0].name).is_none() || path.len() == 3 {
             let prefix = &path[..path.len() - 1];
-            if let Some((TypeName::Fsm(i), used)) = self.type_prefix(prefix) {
+            let last = &path[path.len() - 1];
+            if let Some((tn, used)) = self.type_prefix(prefix) {
                 if used == prefix.len() {
-                    self.reject_mut_markers(args, "an fsm constructor");
-                    if !self.arity(&shown, args, 0, sp) {
-                        return error_expr(sp);
+                    if let (TypeName::Fsm(i), "new") = (tn, last.name.as_str()) {
+                        self.reject_mut_markers(args, "an fsm constructor");
+                        if !self.arity(&shown, args, 0, sp) {
+                            return error_expr(sp);
+                        }
+                        return mk(ExprKind::FsmNew(i), Type::Fsm(i), sp);
                     }
-                    return mk(ExprKind::FsmNew(i), Type::Fsm(i), sp);
+                    if let Some(fid) = self.method_in(tn, last) {
+                        return self.call_user(fid, &shown, None, args, sp);
+                    }
+                    let tname = prefix.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("::");
+                    let mut d = Diagnostic::error(
+                        "E1001",
+                        last.span,
+                        format!("type `{}` has no associated function `{}`", tname, last.name),
+                    );
+                    if let Some(sg) = suggest(&last.name, self.method_names(tn).iter().map(String::as_str)) {
+                        d = d.help(format!("did you mean `{}::{}`?", tname, sg));
+                    }
+                    self.err(d);
+                    for a in args {
+                        self.expr(&a.expr, None);
+                    }
+                    return error_expr(sp);
                 }
             }
-            self.err(Diagnostic::error("E1001", callee.span, format!("cannot find function `{}`", shown)));
-            return error_expr(sp);
+            if path.len() == 3 || self.type_names.contains_key(&(self.cur, path[0].name.clone())) {
+                self.err(Diagnostic::error("E1001", callee.span, format!("cannot find function `{}`", shown)));
+                return error_expr(sp);
+            }
         }
         // `module::function()`
         let (fn_mod, fn_ident) = match path.as_slice() {
@@ -192,7 +213,22 @@ impl<'a> Checker<'a> {
         if fid == usize::MAX {
             return error_expr(sp);
         }
-        let params = self.p.fns[fid].params.clone();
+        self.call_user(fid, name, None, args, sp)
+    }
+
+    /// Check a call of user function `fid`. For method-call syntax the
+    /// already-checked receiver is passed as `recv` (it fills `self`).
+    pub(crate) fn call_user(
+        &mut self,
+        fid: usize,
+        name: &str,
+        recv: Option<Arg>,
+        args: &[ast::CallArg],
+        sp: Span,
+    ) -> Expr {
+        let all_params = self.p.fns[fid].params.clone();
+        let skip = usize::from(recv.is_some());
+        let params = &all_params[skip..];
         let ret = self.p.fns[fid].ret.clone();
         let fname_span = self.p.fns[fid].name_span;
         if args.len() != params.len() {
@@ -201,7 +237,8 @@ impl<'a> Checker<'a> {
                     "E1007",
                     sp,
                     format!(
-                        "function `{}` takes {} argument{} but {} {} supplied",
+                        "{} `{}` takes {} argument{} but {} {} supplied",
+                        if recv.is_some() { "method" } else { "function" },
                         name,
                         params.len(),
                         if params.len() == 1 { "" } else { "s" },
@@ -216,7 +253,7 @@ impl<'a> Checker<'a> {
             }
             return mk(ExprKind::Error, ret, sp);
         }
-        let mut hargs = Vec::new();
+        let mut hargs: Vec<Arg> = recv.into_iter().collect();
         for (a, p) in args.iter().zip(params.iter()) {
             let mut e = self.expr(&a.expr, Some(&p.ty));
             if p.mutable {
@@ -561,8 +598,41 @@ impl<'a> Checker<'a> {
         args: &[ast::CallArg],
         sp: Span,
     ) -> Expr {
-        self.reject_mut_markers(args, &format!("method `.{}()`", name.name));
         let mut r = self.expr(recv, None);
+        // user-defined methods (`impl` blocks) on structs, enums and fsms
+        let tn = match &r.ty {
+            Type::Struct(i) => Some(TypeName::Struct(*i)),
+            Type::Enum(i) => Some(TypeName::Enum(*i)),
+            Type::Fsm(i) => Some(TypeName::Fsm(*i)),
+            _ => None,
+        };
+        if let Some(tn) = tn {
+            if let Some(fid) = self.method_in(tn, name) {
+                let display = self.p.fns[fid].name.clone();
+                if !self.method_info[&fid].has_self {
+                    self.err(
+                        Diagnostic::error(
+                            "E1006",
+                            name.span,
+                            format!("`{}` is an associated function, not a method", display),
+                        )
+                        .help(format!("call it as `{}(..)`", display)),
+                    );
+                    for a in args {
+                        self.expr(&a.expr, None);
+                    }
+                    return error_expr(sp);
+                }
+                let self_mut = self.p.fns[fid].params[0].mutable;
+                if self_mut {
+                    self.mut_receiver(&r, &format!(".{}()", name.name));
+                }
+                let self_ty = self.p.fns[fid].params[0].ty.clone();
+                self.coerce(&mut r, &self_ty, Site::Arg);
+                return self.call_user(fid, &display, Some(Arg { mutable: self_mut, expr: r }), args, sp);
+            }
+        }
+        self.reject_mut_markers(args, &format!("method `.{}()`", name.name));
         if name.name == "to" {
             let Some(ue) = unit else {
                 self.err(Diagnostic::error("E1006", name.span, "`.to` requires a target unit: `.to[unit]()`"));

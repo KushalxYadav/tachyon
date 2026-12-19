@@ -1,0 +1,1 @@
+fn not_a_method(self) {} //~ E0101

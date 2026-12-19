@@ -25,7 +25,7 @@ Design goals, in priority order:
   `else if` chains) is limited to 256 levels (`E0101`), which bounds the
   recursion of every compiler pass.
 * Keywords: `fn let mut const struct enum fsm extern if else while for in loop
-  match return break continue true false as pub import`.
+  match return break continue true false as pub import impl`.
   Contextual words (ordinary identifiers elsewhere): `state`, `terminal`,
   `initial` (inside `fsm`), `max` (inside `loop(...)`), `rate` (inside `@task`).
 * Integer literals: `42`, `1_000`, `0xFF`, `0b1010`.
@@ -100,6 +100,46 @@ fn step(mut s: v::Vehicle) -> f32[m/s^2] {
   `__`, and a name registry suffixes the rare remaining clash, so every
   emitted symbol is unique. Identical `extern "C"` declarations may appear in
   several modules; conflicting ones are `E1002`.
+
+### 2.3 Methods
+
+```tachyon
+struct Pid { kp: f32[1/s^2], prev: f32[m] }
+
+impl Pid {
+    pub fn new(kp: f32[1/s^2]) -> Pid { return Pid { kp: kp, prev: 0.0[m] }; }   // associated fn
+    @realtime
+    pub fn update(mut self, err: f32[m]) -> f32[m/s^2] {                        // mutating method
+        self.prev = err;
+        return self.kp * err;
+    }
+    pub fn gain(self) -> f32[1/s^2] { return self.kp; }                         // by-value method
+}
+
+let mut p = Pid::new(2.0[1/s^2]);
+let a = p.update(1.0[m]);           // method call
+let b = Pid::update(mut p, 2.0[m]); // the same call, with an explicit receiver
+```
+
+* `impl T { .. }` adds functions to a struct, enum or fsm `T` declared **in
+  the same module** (otherwise `E1003`). A first parameter `self` (by value)
+  or `mut self` (by reference) makes a *method*; without it the function is
+  an *associated function*, called `T::f(..)` or `m::T::f(..)`.
+* `x.f(..)` calls a method; `T::f(x, ..)` calls it with an explicit receiver
+  (which then follows the ordinary `mut` marker rule, `E3003`). Calling an
+  associated function with method syntax is `E1006`.
+* A `mut self` method needs a mutable place as receiver (`E3002`/`E3006`),
+  exactly like the built-in mutating methods (`buf.push(v)`), and the
+  receiver takes part in the Law of Exclusivity (`p.update(p.prev)` is
+  `E3001`).
+* Methods and associated functions are private to their module unless `pub`
+  (`E1010`). Duplicate names are `E1002`; an fsm's built-in `new` cannot be
+  redefined.
+* Methods are ordinary functions to every later pass: attributes
+  (`@realtime`, `@stack_max`, `@task`) apply, a `mut self` fsm receiver starts
+  in "any state" for the transition proof, a call with a `mut self` receiver
+  resets what is known about it, and in C a method is the function
+  `ty_<Type>__<method>` taking `self` first (a pointer for `mut self`).
 
 ## 3. Types and physical units
 

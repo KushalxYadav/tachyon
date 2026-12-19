@@ -13,7 +13,7 @@ mod calls;
 mod expr;
 mod pat;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TypeName {
     Struct(usize),
     Enum(usize),
@@ -122,6 +122,17 @@ pub struct Checker<'a> {
     pub(crate) modules: Vec<ModInfo>,
     /// The module whose items are being checked.
     pub(crate) cur: usize,
+    /// Methods and associated functions from `impl` blocks: (type, name) → fn.
+    pub(crate) methods: HashMap<(TypeName, String), usize>,
+    pub(crate) method_info: HashMap<usize, MethodInfo>,
+}
+
+pub(crate) struct MethodInfo {
+    /// Module containing the `impl` block.
+    pub module: usize,
+    pub public: bool,
+    /// Takes a receiver (`self` / `mut self`).
+    pub has_self: bool,
 }
 
 pub(crate) struct ModInfo {
@@ -159,6 +170,8 @@ pub fn check_modules(mods: &[Module], diags: &mut Diags) -> Program {
         fx: FnCtx::default(),
         modules: Vec::new(),
         cur: 0,
+        methods: HashMap::new(),
+        method_info: HashMap::new(),
     };
     c.run(mods);
     c.p
@@ -299,6 +312,15 @@ impl<'a> Checker<'a> {
                 self.fn_names.insert(key, idx);
             }
         }
+        // 3b. methods and associated functions (`impl` blocks)
+        for (mi, m) in mods.iter().enumerate() {
+            self.cur = mi;
+            for item in &m.ast.items {
+                if let ast::Item::Impl(imp) = item {
+                    self.impl_sigs(imp);
+                }
+            }
+        }
         // 4. constants
         for id in 0..self.const_asts.len() {
             self.ensure_const(id);
@@ -307,6 +329,16 @@ impl<'a> Checker<'a> {
         for (mi, m) in mods.iter().enumerate() {
             self.cur = mi;
             for item in &m.ast.items {
+                if let ast::Item::Impl(imp) = item {
+                    let Some(tn) = self.type_names.get(&(mi, imp.target.name.clone())).copied() else { continue };
+                    for f in &imp.fns {
+                        if let Some(&fid) = self.methods.get(&(tn, f.name.name.clone())) {
+                            if self.p.fns[fid].span == f.span {
+                                self.check_body(fid, &f.body);
+                            }
+                        }
+                    }
+                }
                 if let ast::Item::Fn(f) = item {
                     if let Some(&fid) = self.fn_names.get(&(mi, f.name.name.clone())) {
                         if fid != usize::MAX && self.p.fns[fid].span == f.span {
@@ -337,7 +369,7 @@ impl<'a> Checker<'a> {
     fn collect_item(&mut self, item: &ast::Item) {
         let cur = self.cur;
         match item {
-            ast::Item::Import(_) => {}
+            ast::Item::Import(_) | ast::Item::Impl(_) => {}
             ast::Item::Struct(s) => {
                 self.no_attrs(&s.attrs, "struct");
                 if self.declare_type(&s.name, s.public) {
@@ -420,6 +452,60 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    /// Register the methods of an `impl` block (signatures only).
+    fn impl_sigs(&mut self, imp: &ast::ImplDecl) {
+        let key = (self.cur, imp.target.name.clone());
+        let Some(tn) = self.type_names.get(&key).copied() else {
+            let mut d = Diagnostic::error(
+                "E1003",
+                imp.target.span,
+                format!("cannot find type `{}` in this module", imp.target.name),
+            )
+            .note("an `impl` block must be in the same module as the type it extends");
+            if let Some(sg) = suggest(&imp.target.name, self.local_names(&self.type_names).iter().map(String::as_str)) {
+                d = d.help(format!("did you mean `{}`?", sg));
+            }
+            self.err(d);
+            return;
+        };
+        for f in &imp.fns {
+            self.ident_ok(&f.name.name, f.name.span);
+            let mkey = (tn, f.name.name.clone());
+            let clash = self.methods.contains_key(&mkey) || matches!(tn, TypeName::Fsm(_)) && f.name.name == "new";
+            if clash {
+                let msg = if f.name.name == "new" && matches!(tn, TypeName::Fsm(_)) {
+                    format!(
+                        "`{}::new` is built in (it yields the initial state) and cannot be redefined",
+                        imp.target.name
+                    )
+                } else {
+                    format!("`{}::{}` is defined more than once", imp.target.name, f.name.name)
+                };
+                self.err(Diagnostic::error("E1002", f.name.span, msg));
+                continue;
+            }
+            let full = ast::Ident { name: format!("{}::{}", imp.target.name, f.name.name), span: f.name.span };
+            let def = self.fn_sig(&full, &f.params, f.ret.as_ref(), &f.attrs, false, f.span);
+            let fid = self.p.fns.len();
+            self.p.fns.push(def);
+            self.methods.insert(mkey, fid);
+            self.method_info.insert(fid, MethodInfo { module: self.cur, public: f.public, has_self: f.has_self });
+        }
+    }
+
+    /// Look up a method or associated function of a type, checking visibility.
+    pub(crate) fn method_in(&mut self, tn: TypeName, name: &ast::Ident) -> Option<usize> {
+        let fid = self.methods.get(&(tn, name.name.clone())).copied()?;
+        let info = &self.method_info[&fid];
+        let (m, public) = (info.module, info.public);
+        self.check_visible(m, public, "method", name);
+        Some(fid)
+    }
+
+    pub(crate) fn method_names(&self, tn: TypeName) -> Vec<String> {
+        self.methods.keys().filter(|(t, _)| *t == tn).map(|(_, n)| n.clone()).collect()
     }
 
     fn struct_fields(&mut self, s: &ast::StructDecl) {

@@ -19,27 +19,27 @@ fn control(mut v: vehicle::Vehicle) {
             v.mode -> Takeoff;
         }
         Takeoff => {
-            thrust = pid::compute_vertical_accel(mut v.pid, TARGET, v.alt, DT);
+            thrust = v.pid.compute_vertical_accel(TARGET, v.alt, DT);
             if abs(v.alt - TARGET) < 0.2[m] && abs(v.vel) < 0.2[m/s] {
                 v.mode -> Hover;
             }
         }
         Hover => {
-            thrust = pid::compute_vertical_accel(mut v.pid, TARGET, v.alt, DT);
+            thrust = v.pid.compute_vertical_accel(TARGET, v.alt, DT);
             v.hover_ticks = v.hover_ticks + 1;
             if v.hover_ticks >= 100 { v.mode -> Land; }
         }
         Land => {
-            thrust = pid::compute_vertical_accel(mut v.pid, 0.0[m], v.alt, DT);
+            thrust = v.pid.compute_vertical_accel(0.0[m], v.alt, DT);
             if v.alt < 0.05[m] { v.mode -> Idle; }
         }
         Failsafe => v.mode -> Idle,
     }
-    vehicle::integrate(mut v, thrust, DT);
+    v.integrate(thrust, DT);
 }
 
 fn main() {
-    let mut v = vehicle::new(pid::new(4.0[1/s^2], 0.1[1/s^3], 3.0[1/s]));
+    let mut v = vehicle::Vehicle::new(pid::PidController::new(4.0[1/s^2], 0.1[1/s^3], 3.0[1/s]));
     for tick in 0..2000 {
         let before = v.mode;
         control(mut v);

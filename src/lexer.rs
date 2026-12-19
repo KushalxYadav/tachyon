@@ -32,6 +32,7 @@ pub enum Tok {
     As,
     Pub,
     Import,
+    Impl,
     // delimiters
     LParen,
     RParen,
@@ -114,6 +115,7 @@ impl Tok {
             Tok::As => "as",
             Tok::Pub => "pub",
             Tok::Import => "import",
+            Tok::Impl => "impl",
             Tok::LParen => "(",
             Tok::RParen => ")",
             Tok::LBrace => "{",
@@ -189,6 +191,7 @@ fn keyword(s: &str) -> Option<Tok> {
         "as" => Tok::As,
         "pub" => Tok::Pub,
         "import" => Tok::Import,
+        "impl" => Tok::Impl,
         _ => return None,
     })
 }

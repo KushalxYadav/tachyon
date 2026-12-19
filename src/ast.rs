@@ -16,6 +16,16 @@ pub enum Item {
     Const(ConstDecl),
     Fsm(FsmDecl),
     Import(ImportDecl),
+    Impl(ImplDecl),
+}
+
+/// `impl Type { fn .. }` — methods (first parameter `self` / `mut self`)
+/// and associated functions of a struct, enum or fsm of the same module.
+#[derive(Debug, Clone)]
+pub struct ImplDecl {
+    pub target: Ident,
+    pub fns: Vec<FnDecl>,
+    pub span: Span,
 }
 
 /// `import a::b::c [as x];` — loads `a/b/c.ty` relative to the root file.
@@ -65,6 +75,8 @@ pub struct Param {
 pub struct FnDecl {
     pub attrs: Vec<Attr>,
     pub public: bool,
+    /// The first parameter is the receiver `self` / `mut self`.
+    pub has_self: bool,
     pub name: Ident,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,

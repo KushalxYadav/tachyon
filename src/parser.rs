@@ -19,10 +19,12 @@ pub struct Parser<'d> {
     no_struct: bool,
     depth: u32,
     depth_reported: bool,
+    /// The type of `self` while parsing an `impl` block.
+    self_ty: Option<Ident>,
 }
 
 pub fn parse(toks: Vec<Token>, diags: &mut Diags) -> Program {
-    let mut p = Parser { toks, pos: 0, diags, no_struct: false, depth: 0, depth_reported: false };
+    let mut p = Parser { toks, pos: 0, diags, no_struct: false, depth: 0, depth_reported: false, self_ty: None };
     p.program()
 }
 
@@ -142,7 +144,8 @@ impl<'d> Parser<'d> {
                 | Tok::Extern
                 | Tok::At
                 | Tok::Pub
-                | Tok::Import => return,
+                | Tok::Import
+                | Tok::Impl => return,
                 _ => {
                     self.bump();
                 }
@@ -203,6 +206,9 @@ impl<'d> Parser<'d> {
         if self.at(&Tok::Import) {
             return self.import_decl().map(Item::Import);
         }
+        if self.at(&Tok::Impl) {
+            return self.impl_decl().map(Item::Impl);
+        }
         let attrs = self.attrs()?;
         let lo = if attrs.is_empty() { lo } else { self.span() };
         let public = self.eat(&Tok::Pub);
@@ -225,6 +231,38 @@ impl<'d> Parser<'d> {
         }
     }
 
+    fn impl_decl(&mut self) -> PResult<ImplDecl> {
+        let lo = self.expect(Tok::Impl)?;
+        let target = self.ident()?;
+        self.expect(Tok::LBrace)?;
+        let saved = self.self_ty.replace(target.clone());
+        let mut fns = Vec::new();
+        let mut result = Ok(());
+        while !self.at(&Tok::RBrace) && !self.at(&Tok::Eof) {
+            let flo = self.span();
+            let r = self.attrs().and_then(|attrs| {
+                let flo = if attrs.is_empty() { flo } else { self.span() };
+                let public = self.eat(&Tok::Pub);
+                if !self.at(&Tok::Fn) {
+                    self.err_expected("`fn` inside `impl`");
+                    return Err(());
+                }
+                self.fn_decl(attrs, public, flo)
+            });
+            match r {
+                Ok(f) => fns.push(f),
+                Err(()) => {
+                    result = Err(());
+                    break;
+                }
+            }
+        }
+        self.self_ty = saved;
+        result?;
+        self.expect(Tok::RBrace)?;
+        Ok(ImplDecl { target, fns, span: lo.to(self.prev_span()) })
+    }
+
     fn import_decl(&mut self) -> PResult<ImportDecl> {
         let lo = self.expect(Tok::Import)?;
         let mut path = vec![self.ident()?];
@@ -243,6 +281,30 @@ impl<'d> Parser<'d> {
             let lo = self.span();
             let mutable = self.eat(&Tok::Mut);
             let name = self.ident()?;
+            // receiver: `self` / `mut self` as the first parameter of a method
+            if name.name == "self" && !self.at(&Tok::Colon) {
+                match (&self.self_ty, params.is_empty()) {
+                    (Some(t), true) => {
+                        let ty = TypeExpr {
+                            kind: TypeExprKind::Named { module: None, name: t.clone(), args: Vec::new(), unit: None },
+                            span: name.span,
+                        };
+                        params.push(Param { mutable, name, ty, span: lo.to(self.prev_span()) });
+                    }
+                    _ => {
+                        self.diags.push(Diagnostic::error(
+                            "E0101",
+                            name.span,
+                            "`self` is only allowed as the first parameter of a method in an `impl` block",
+                        ));
+                        return Err(());
+                    }
+                }
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+                continue;
+            }
             self.expect(Tok::Colon)?;
             let ty = self.ty()?;
             params.push(Param { mutable, name, ty, span: lo.to(self.prev_span()) });
@@ -266,9 +328,10 @@ impl<'d> Parser<'d> {
         self.expect(Tok::Fn)?;
         let name = self.ident()?;
         let params = self.params()?;
+        let has_self = params.first().is_some_and(|p| p.name.name == "self" && p.ty.span == p.name.span);
         let ret = self.ret_type()?;
         let body = self.block()?;
-        Ok(FnDecl { attrs, public, name, params, ret, body, span: lo.to(self.prev_span()) })
+        Ok(FnDecl { attrs, public, has_self, name, params, ret, body, span: lo.to(self.prev_span()) })
     }
 
     fn extern_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<ExternDecl> {
@@ -1153,6 +1216,20 @@ mod tests {
         assert!(matches!(&p.items[1], Item::Import(i) if i.local_name().name == "e"));
         assert!(matches!(&p.items[2], Item::Struct(s) if s.public));
         assert!(matches!(&p.items[3], Item::Fn(f) if f.public && f.attrs.len() == 1));
+    }
+
+    #[test]
+    fn impl_blocks_and_receivers() {
+        let p = parse_ok(
+            "impl P { pub fn new() -> P { return P { a: 1 }; } @realtime fn get(self) -> i32 { return self.a; }
+                      fn set(mut self, v: i32) { self.a = v; } }",
+        );
+        let Item::Impl(imp) = &p.items[0] else { panic!("expected impl") };
+        assert_eq!(imp.target.name, "P");
+        assert_eq!(imp.fns.len(), 3);
+        assert!(imp.fns[0].public && !imp.fns[0].has_self);
+        assert!(imp.fns[1].has_self && !imp.fns[1].params[0].mutable && imp.fns[1].attrs.len() == 1);
+        assert!(imp.fns[2].has_self && imp.fns[2].params[0].mutable && imp.fns[2].params.len() == 2);
     }
 
     #[test]
