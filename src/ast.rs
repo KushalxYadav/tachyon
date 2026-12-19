@@ -266,6 +266,8 @@ pub enum ExprKind {
     Return(Option<Box<Expr>>),
     Break,
     Continue,
+    /// `()`
+    Unit,
 }
 
 #[derive(Debug, Clone)]

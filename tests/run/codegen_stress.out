@@ -1,0 +1,16 @@
+  tick 1 -> 1
+  tick 2 -> 2
+pair = 12
+flag false hits 0
+flag2 true hits 2
+kw 3 6 7
+inner 200
+outer 2
+sum_opt 12 -1
+twice ok
+twice Bad
+cfg 0.5 3 table 30
+k 5 odd 25
+y 16 z 6
+ffi 42 6
+some none

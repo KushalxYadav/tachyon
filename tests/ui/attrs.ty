@@ -13,6 +13,11 @@ fn d() {}
 @task(rate = 1[kHz])
 fn e(x: i32) {} //~ E4006
 
+struct St { n: i32 }
+
+@task(rate = 1[kHz])
+fn e2(mut s: St) { s.n = s.n + 1; }
+
 @realtime
 struct S { a: i32 } //~^ E0102
 

@@ -17,3 +17,4 @@ pub mod hir;
 pub mod driver;
 pub mod fsm;
 pub mod realtime;
+pub mod codegen;

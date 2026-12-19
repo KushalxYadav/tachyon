@@ -1,0 +1,39 @@
+fsm FlightMode initial(Idle) {
+    state Idle     -> Armed;
+    state Armed    -> Takeoff | Idle;
+    state Takeoff  -> Hover | Failsafe;
+    state Hover    -> Land | Failsafe;
+    state Land     -> Idle | Failsafe;
+    state Failsafe -> Idle;
+}
+
+struct Drone { mode: FlightMode, alt: f32[m] }
+
+@realtime
+fn step(mut d: Drone, battery_low: bool) {
+    match d.mode {
+        Idle => d.mode -> Armed,
+        Armed => d.mode -> Takeoff,
+        Takeoff => {
+            d.alt = d.alt + 2.5[m];
+            if d.alt >= 5.0[m] { d.mode -> Hover; }
+        }
+        Hover => if battery_low { d.mode -> Failsafe; } else { d.mode -> Land; },
+        Land => {
+            d.alt = max(d.alt - 2.5[m], 0.0[m]);
+            if d.alt == 0.0[m] { d.mode -> Idle; }
+        }
+        Failsafe => d.mode -> Idle,
+    }
+}
+
+fn main() {
+    let mut d = Drone { mode: FlightMode::new(), alt: 0.0[m] };
+    for t in 0..7 {
+        step(mut d, false);
+        println("t={} mode={} alt={}", t, d.mode, d.alt);
+    }
+    if d.mode == FlightMode::Idle {
+        println("landed safely");
+    }
+}

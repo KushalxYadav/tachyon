@@ -1,0 +1,11 @@
+v = 12.5 m/s
+d = 1.5 km = 150000 cm
+yaw = 90 deg = 1.5708 rad
+sin(yaw) = 1
+t_fall(20 m) = 2.01927 s
+thrust = 11.772 N
+p = 101.325 kPa
+int conv = 1234000 um
+ratio = 2
+raw = 12.5
+rpm = 6.28319 rad/s

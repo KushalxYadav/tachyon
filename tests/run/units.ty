@@ -1,0 +1,27 @@
+const G: f32[m/s^2] = 9.81[m/s^2];
+
+fn fall_time(h: f32[m]) -> f32[s] {
+    return sqrt(2.0 * h / G);
+}
+
+fn main() {
+    let d: f32[km] = 1.5[km];
+    let t: f32[min] = 2.0[min];
+    let v: f32[m/s] = d.to[m]() / t.to[s]();
+    println("v = {}", v);
+    println("d = {} = {}", d, d.to[cm]());
+    let yaw: f32[deg] = 90.0[deg];
+    println("yaw = {} = {}", yaw, yaw.to[rad]());
+    println("sin(yaw) = {}", sin(yaw.to[rad]()));
+    println("t_fall(20 m) = {}", fall_time(20.0[m]));
+    let mass: f64[kg] = 1.2[kg];
+    let f: f64[N] = mass * 9.81[m/s^2];
+    println("thrust = {}", f);
+    let p: f32[hPa] = 1013.25[hPa];
+    println("p = {}", p.to[kPa]());
+    let mm: i32[mm] = 1234[mm];
+    println("int conv = {}", mm.to[um]());
+    println("ratio = {}", (3.0[m] / 1.5[m]));
+    println("raw = {}", v.value());
+    println("rpm = {}", 60.0[rpm].to[rad/s]());
+}

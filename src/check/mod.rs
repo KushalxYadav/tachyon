@@ -1025,10 +1025,14 @@ impl<'a> Checker<'a> {
         }
         let ret = ret.map(|t| self.resolve_type(t)).unwrap_or(Type::Void);
         let fattrs = self.fn_attrs(attrs, is_extern);
-        if fattrs.is_task && !ps.is_empty() {
+        if fattrs.is_task && (ps.len() > 1 || ps.iter().any(|p| !p.mutable)) {
             self.err(
-                Diagnostic::error("E4006", name.span, format!("task `{}` must not take parameters", name.name))
-                    .help("tasks are invoked by the scheduler; keep their state in a struct owned by the caller"),
+                Diagnostic::error(
+                    "E4006",
+                    name.span,
+                    format!("task `{}` may take at most one parameter, and it must be `mut` (its state)", name.name),
+                )
+                .help("tasks are invoked by the scheduler with a pointer to their state: `fn t(mut s: State)`"),
             );
         }
         if fattrs.is_task && ret != Type::Void {

@@ -1,0 +1,93 @@
+// Exercises evaluation order, hoisting and C name hygiene.
+struct Cfg { gain: f32, limit: i32 }
+const DEFAULT: Cfg = Cfg { gain: 0.5, limit: 3 };
+const TABLE: Array<i32, 4> = [10, 20, 30, 40];
+enum Err { Bad }
+
+extern "C" fn host_counter() -> i32;
+@realtime @stack_max(16) extern "C" fn host_scale(x: f32) -> f32;
+
+fn tick(mut n: i32, tag: i32) -> i32 {
+    n = n + 1;
+    println("  tick {} -> {}", tag, n);
+    return n;
+}
+
+fn pair(a: i32, b: i32) -> i32 { return a * 10 + b; }
+
+fn maybe(x: i32) -> Option<i32> {
+    if x > 0 { return Some(x); }
+    return None;
+}
+
+fn sum_opt(a: i32, b: i32) -> Option<i32> {
+    // `?` inside call arguments must keep left-to-right order
+    return Some(pair(maybe(a)?, maybe(b)?));
+}
+
+fn check(ok: bool) -> Result<(), Err> {
+    if ok { return Ok(()); }
+    return Err(Err::Bad);
+}
+
+fn twice(ok: bool) -> Result<(), Err> {
+    check(ok)?;
+    check(ok)?;
+    return Ok(());
+}
+
+fn main() {
+    let mut n = 0;
+    // left-to-right evaluation of side-effecting arguments
+    let r = pair(tick(mut n, 1), tick(mut n, 2));
+    println("pair = {}", r);
+    // short-circuit with a right-hand side that needs statements
+    let mut hits = 0;
+    let flag = false && match maybe(1) { Some(v) => { hits = hits + v; true } None => false };
+    println("flag {} hits {}", flag, hits);
+    let flag2 = true && match maybe(2) { Some(v) => { hits = hits + v; true } None => false };
+    println("flag2 {} hits {}", flag2, hits);
+    // C keywords and reserved names as identifiers
+    let int = 3;
+    let double = int * 2;
+    let printf = double + 1;
+    println("kw {} {} {}", int, double, printf);
+    // shadowing
+    let x = 1;
+    let x = x + 1;
+    { let x = x * 100; println("inner {}", x); }
+    println("outer {}", x);
+    // option arithmetic
+    println("sum_opt {} {}", sum_opt(1, 2).unwrap_or(-1), sum_opt(1, -2).unwrap_or(-1));
+    match twice(true) { Ok(_) => println("twice ok"), Err(e) => println("twice {}", e) }
+    match twice(false) { Ok(_) => println("twice ok"), Err(e) => println("twice {}", e) }
+    // consts of aggregate type
+    println("cfg {} {} table {}", DEFAULT.gain, DEFAULT.limit, TABLE[2]);
+    // bounded loop with early exit, while with continue
+    let mut k = 0;
+    loop(max = 100) {
+        k = k + 1;
+        if k == 5 { break; }
+    }
+    let mut odd = 0;
+    let mut i = 0;
+    while i < 10 {
+        i = i + 1;
+        if i % 2 == 0 { continue; }
+        odd = odd + i;
+    }
+    println("k {} odd {}", k, odd);
+    // block and if expressions as values
+    let y = { let t = 4; t * t };
+    let z = if y > 10 { y - 10 } else { y };
+    println("y {} z {}", y, z);
+    // FFI
+    println("ffi {} {}", host_counter(), host_scale(2.0));
+    trace("silent", 1.0);
+    let nested: Option<Option<i32>> = Some(None);
+    match nested {
+        Some(Some(v)) => println("inner {}", v),
+        Some(None) => println("some none"),
+        None => println("none"),
+    }
+}

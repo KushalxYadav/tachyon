@@ -778,6 +778,11 @@ impl<'d> Parser<'d> {
                 }
                 Ok(Expr { kind: ExprKind::Path(path), span: lo.to(self.prev_span()) })
             }
+            Tok::LParen if self.peek_at(1) == &Tok::RParen => {
+                self.bump();
+                self.bump();
+                Ok(Expr { kind: ExprKind::Unit, span: lo.to(self.prev_span()) })
+            }
             Tok::LParen => {
                 self.bump();
                 let saved = self.no_struct;

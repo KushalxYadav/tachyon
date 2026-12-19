@@ -1,0 +1,19 @@
+fn main() {
+    let a: i32 = 7;
+    let b: i32 = 2;
+    println("{} {} {} {} {}", a + b, a - b, a * b, a / b, a % b);
+    println("div0 = {} rem0 = {}", a / 0, a % 0);
+    let big: i32 = 2147483647;
+    println("wrap = {}", big + 1);
+    let m: i8 = -128;
+    println("neg i8 = {}", -m);
+    let u: u8 = 250;
+    println("u8 wrap = {}", u + 10);
+    println("shifts {} {}", 1 << 4, -16 >> 2);
+    println("bits {} {} {}", 12 & 10, 12 | 3, 12 ^ 5);
+    let f: f64 = 2.5;
+    println("float {} {}", f * 4.0, 7.5 % 2.0);
+    println("cast {} {} {}", 3.99 as i32, -1.5e10 as i32, 300.7 as u8);
+    println("bool {} {}", a > b && b > 0, !(a == 7));
+    println("abs {} {} min {} max {} clamp {}", abs(-5), abs(-2.5), min(3, 9), max(3.5, 1.0), clamp(12, 0, 10));
+}

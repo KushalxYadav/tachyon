@@ -124,7 +124,8 @@ catalog! {
          call chain with a per-function byte breakdown.",
     "E4006" => "invalid real-time attribute":
         "@stack_max needs a positive integer byte count; @task needs `rate = X[Hz]` with a\n\
-         frequency unit and a positive rate, and a task takes no parameters.",
+         frequency unit and a positive rate; a task takes no parameters or a single `mut`\n\
+         state parameter, and returns `()`.",
     // ---- verified FSMs ---------------------------------------------------
     "E4101" => "illegal state transition":
         "`place -> State` is only legal if EVERY state the place may hold at that program point\n\

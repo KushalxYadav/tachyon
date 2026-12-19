@@ -50,7 +50,7 @@ Items may appear in any order (whole-file name resolution). Duplicate names are
 |---|---|---|
 | `@realtime` | `fn`, `extern "C" fn` | function is verified (fn) / trusted (extern) real-time code |
 | `@stack_max(N)` | `fn`, `extern "C" fn` | fn: verified worst-case stack ≤ N bytes (implies `@realtime`). extern: *declared* worst-case stack usage |
-| `@task(rate = F[Hz])` | `fn` | periodic task; implies `@realtime`; takes no parameters; rate must be a positive frequency |
+| `@task(rate = F[Hz])` | `fn` | periodic task; implies `@realtime`; takes no parameters or one `mut` state parameter; returns `()`; rate must be a positive frequency. The C output defines `TY_TASK_<NAME>_RATE_HZ` and `TY_TASK_<NAME>_PERIOD_US` |
 
 Unknown or misplaced attributes are `E0102`; malformed real-time attributes are `E4006`.
 
@@ -316,8 +316,17 @@ writes the matching prototypes.
 
 * All types map to fixed-width C types (`<stdint.h>`, `<stdbool.h>`);
   containers and Option/Result monomorphise to `typedef struct`s.
-* No `malloc`, no VLAs, no recursion helpers, no GNU extensions; the output
-  builds with `-std=c11 -pedantic -Wall -Wextra -Werror`.
+* No `malloc`, no VLAs, no GNU extensions; the output builds warning-free with
+  `-std=c11 -pedantic -Wall -Wextra -Werror` under GCC and Clang
+  (`-Wno-type-limits` is passed so that tautological comparisons the *user*
+  writes, such as `u >= 0` on an unsigned value, are not fatal).
+* Integer arithmetic is lowered through tiny `static inline` helpers with
+  defined semantics (wrapping, total division, saturating float→int casts),
+  so arithmetic in the generated C contains no undefined behaviour. Only the
+  helpers a program uses are emitted.
+* Evaluation order is preserved: side-effecting operands that precede an
+  operand requiring statements (or another side effect) are hoisted into
+  temporaries.
 * `<math.h>` and `<stdio.h>` are included only when used.
 * Units are fully erased: `.to[u]()` lowers to a multiplication by an exact
   constant; everything else is plain arithmetic.

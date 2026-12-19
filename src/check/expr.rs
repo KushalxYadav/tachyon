@@ -219,6 +219,10 @@ impl<'a> Checker<'a> {
                 mk(ExprKind::Float(*v), Type::Num(NumKind::FloatLit, u), sp)
             }
             ast::ExprKind::Bool(b) => mk(ExprKind::Bool(*b), Type::Bool, sp),
+            ast::ExprKind::Unit => {
+                let b = Block { stmts: Vec::new(), tail: None, ty: Type::Void, span: sp };
+                mk(ExprKind::Block(Box::new(b)), Type::Void, sp)
+            }
             ast::ExprKind::Str(s) => mk(ExprKind::Str(s.clone()), Type::Str, sp),
             ast::ExprKind::Path(p) => self.path(p, sp, expected, false),
             ast::ExprKind::Unary(op, x) => self.unary(*op, x, sp, expected),
@@ -384,6 +388,14 @@ impl<'a> Checker<'a> {
         };
         let e = self.expr(x, hint);
         let ty = e.ty.clone();
+        // fold negated literals so `-128` is checked as a single literal
+        if op == UnOp::Neg {
+            match e.kind {
+                ExprKind::Int(v) => return mk(ExprKind::Int(-v), ty, sp),
+                ExprKind::Float(v) => return mk(ExprKind::Float(-v), ty, sp),
+                _ => {}
+            }
+        }
         match (op, &ty) {
             (_, Type::Error) => error_expr(sp),
             (UnOp::Neg, Type::Num(k, _)) => {

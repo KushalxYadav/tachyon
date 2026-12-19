@@ -279,29 +279,33 @@ impl fmt::Display for Unit {
             base_terms(&self.dims, &mut num, &mut den);
             return write!(f, "{}", fmt_terms(&num, &den));
         }
-        // 2. one scaled named unit (power ±1) times a unit-scale remainder
+        // 2. one scaled named unit (power ±1..3) times a unit-scale remainder;
+        //    pick the decomposition with the simplest remainder
+        let complexity = |d: &[i8; NDIMS]| d.iter().map(|e| e.unsigned_abs() as u32).sum::<u32>();
+        let mut best: Option<(u32, &str, i32, [i8; NDIMS])> = None;
         for &(sym, dims, n, dn, pi, pref) in NAMED {
-            if !pref {
-                continue;
-            }
             let u = Unit { dims, scale: Scale::new(n, dn, pi) };
-            if u.scale.is_one() {
+            if !pref || u.scale.is_one() {
                 continue;
             }
             for e in [1i32, -1, 2, -2, 3, -3] {
-                let p = u.pow(e);
-                let rest = self.div(&p);
+                let rest = self.div(&u.pow(e));
                 if rest.scale.is_one() {
-                    let rdims = rest.dims;
-                    if e > 0 {
-                        num.push((sym.to_string(), e as i8));
-                    } else {
-                        den.push((sym.to_string(), (-e) as i8));
+                    let score = complexity(&rest.dims) + e.unsigned_abs();
+                    if best.is_none_or(|b| score < b.0) {
+                        best = Some((score, sym, e, rest.dims));
                     }
-                    base_terms(&rdims, &mut num, &mut den);
-                    return write!(f, "{}", fmt_terms(&num, &den));
                 }
             }
+        }
+        if let Some((_, sym, e, rdims)) = best {
+            if e > 0 {
+                num.push((sym.to_string(), e as i8));
+            } else {
+                den.push((sym.to_string(), (-e) as i8));
+            }
+            base_terms(&rdims, &mut num, &mut den);
+            return write!(f, "{}", fmt_terms(&num, &den));
         }
         // 3. fallback: explicit factor
         base_terms(&self.dims, &mut num, &mut den);
@@ -332,6 +336,10 @@ mod tests {
         assert_eq!(u("cm").div(&u("s")).to_string(), "cm/s");
         assert_eq!(u("deg").div(&u("s")).to_string(), "deg/s");
         assert_eq!(u("m").mul(&u("s")).to_string(), "m*s");
+        assert_eq!(u("km").to_string(), "km");
+        assert_eq!(u("um").to_string(), "um");
+        assert_eq!(u("g").to_string(), "g");
+        assert_eq!(u("hPa").to_string(), "hPa");
         assert_eq!(Unit::DIMENSIONLESS.div(&u("s").pow(2)).to_string(), "1/s^2");
     }
 

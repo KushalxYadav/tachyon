@@ -1,0 +1,8 @@
+t=0 mode=Armed alt=0 m
+t=1 mode=Takeoff alt=0 m
+t=2 mode=Takeoff alt=2.5 m
+t=3 mode=Hover alt=5 m
+t=4 mode=Land alt=5 m
+t=5 mode=Land alt=2.5 m
+t=6 mode=Idle alt=0 m
+landed safely
