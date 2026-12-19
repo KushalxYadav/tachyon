@@ -471,13 +471,19 @@ pub struct Target {
     pub ptr_size: u64,
     pub frame_overhead: u64,
     pub stack_align: u64,
+    /// Worst-case padding a compiler may add to realign the stack for wide
+    /// vector stores (e.g. AVX-512 realigns frames to 64 bytes).
+    pub realign_slack: u64,
 }
 
 impl Target {
     /// AAPCS: worst-case prologue `push {r4-r11, lr}` (36 B) rounded to 8.
-    pub const CORTEX_M: Target = Target { name: "cortex-m", ptr_size: 4, frame_overhead: 40, stack_align: 8 };
-    /// SysV x86-64 / AAPCS64: return address + all callee-saved GPRs, rounded to 16.
-    pub const HOST: Target = Target { name: "host", ptr_size: 8, frame_overhead: 64, stack_align: 16 };
+    pub const CORTEX_M: Target =
+        Target { name: "cortex-m", ptr_size: 4, frame_overhead: 40, stack_align: 8, realign_slack: 0 };
+    /// SysV x86-64 / AAPCS64: return address + all callee-saved GPRs; frames may
+    /// be realigned to 64 bytes for AVX-512 stores (x86-64-v4).
+    pub const HOST: Target =
+        Target { name: "host", ptr_size: 8, frame_overhead: 64, stack_align: 64, realign_slack: 64 };
 
     pub fn from_name(s: &str) -> Option<Target> {
         match s {

@@ -517,7 +517,7 @@ fn frame_of(prog: &Program, f: &FnDef, temps: &[Type], builtin_cost: u64, target
         let (s, a) = prog.layout(t, target);
         tmp += slot(&mut off, s, a);
     }
-    let total = align_up(off, target.stack_align);
+    let total = align_up(off + target.realign_slack, target.stack_align);
     Frame { params, locals, temps: tmp, overhead: target.frame_overhead + (total - off), total, builtin_cost }
 }
 

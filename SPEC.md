@@ -298,16 +298,18 @@ slots    = every parameter (mut params = one pointer), every `let`,
 worst(f) = frame(f) + max(worst(callee) for callee in calls(f))
 ```
 
-| Target | pointer | f64/i64 align | overhead (return addr + frame ptr) | stack align |
+| Target | pointer | f64/i64 align | overhead (prologue) | frame rounding (incl. realignment) |
 |---|---|---|---|---|
 | `cortex-m` | 4 | 8 | 40 (`push {r4-r11, lr}` + pad) | 8 |
-| `host` (x86-64/AArch64) | 8 | 8 | 64 (return address + callee-saved GPRs) | 16 |
+| `host` (x86-64/AArch64) | 8 | 8 | 64 (return address + callee-saved GPRs) | +64 B realignment slack, rounded to 64 (AVX-512 frames) |
 
 The model is deliberately conservative and is *checked against reality*:
 `tyc stack-check file.ty` compiles the generated C with `-O2 -fstack-usage`
 and verifies, per function and along every worst-case chain, that the C
-compiler's actual frames never exceed the model (the test suite does this for
-every example and run test).
+compiler's actual frames never exceed the model. The test suite does this for
+every example and run test with GCC (and Clang when present), both for the
+compiler's default target and for `-march=x86-64-v3` / `-march=x86-64-v4`,
+whose AVX stores make compilers realign frames to 32/64 bytes.
 
 Builtin math has a fixed model cost (`sin/cos/tan/atan2`: 32 bytes;
 everything else is inlined: 0). `tyc check --stack-report` prints the

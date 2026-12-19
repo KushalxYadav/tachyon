@@ -128,13 +128,24 @@ fn stack_model_is_conservative() {
             if path.extension().and_then(|e| e.to_str()) != Some("ty") {
                 continue;
             }
-            for cc in &compilers {
-                let out = Command::new(tyc).args(["stack-check", "--cc", cc]).arg(&path).output().unwrap();
+            for (cc, march) in
+                compilers.iter().flat_map(|c| [(c, None), (c, Some("-march=x86-64-v3")), (c, Some("-march=x86-64-v4"))])
+            {
+                if march.is_some() && !cfg!(target_arch = "x86_64") {
+                    continue;
+                }
+                let mut cmd = Command::new(tyc);
+                cmd.args(["stack-check", "--cc", cc]);
+                if let Some(m) = march {
+                    cmd.args(["--cflag", m]);
+                }
+                let out = cmd.arg(&path).output().unwrap();
                 if !out.status.success() {
                     failures.push(format!(
-                        "{} ({}):\n{}{}",
+                        "{} ({} {}):\n{}{}",
                         path.display(),
                         cc,
+                        march.unwrap_or(""),
                         String::from_utf8_lossy(&out.stdout),
                         String::from_utf8_lossy(&out.stderr)
                     ));
