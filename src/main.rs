@@ -19,8 +19,27 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("parse") if args.len() > 1 => {
+            let text = match std::fs::read_to_string(&args[1]) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("error: cannot read `{}`: {}", args[1], e);
+                    return ExitCode::from(2);
+                }
+            };
+            let file = tachyon::diag::SourceFile::new(args[1].clone(), text);
+            let mut diags = tachyon::diag::Diags::new();
+            let toks = tachyon::lexer::lex(&file.text, &mut diags);
+            let prog = tachyon::parser::parse(toks, &mut diags);
+            if diags.has_errors() {
+                eprint!("{}", file.render_all(&diags));
+                return ExitCode::from(1);
+            }
+            println!("{:#?}", prog);
+            ExitCode::SUCCESS
+        }
         _ => {
-            eprintln!("usage: tyc <explain CODE | --version>");
+            eprintln!("usage: tyc <parse FILE | explain CODE | --version>");
             ExitCode::from(2)
         }
     }

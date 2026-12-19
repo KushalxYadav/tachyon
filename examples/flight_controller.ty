@@ -1,0 +1,43 @@
+// Canonical Tachyon example: altitude-hold PID for a multirotor.
+
+const GRAVITY: f32[m/s^2] = 9.81[m/s^2];
+const MAX_THRUST: f32[m/s^2] = 24.0[m/s^2];
+
+struct PidController {
+    kp: f32[1/s^2],
+    ki: f32[1/s^3],
+    kd: f32[1/s],
+    integral: f32[m*s],
+    prev_error: f32[m],
+}
+
+fsm FlightMode initial(Idle) {
+    state Idle     -> Armed;
+    state Armed    -> Takeoff | Idle;
+    state Takeoff  -> Hover | Failsafe;
+    state Hover    -> Land | Failsafe;
+    state Land     -> Idle | Failsafe;
+    state Failsafe -> Idle;
+}
+
+@realtime
+@stack_max(256)
+fn compute_vertical_accel(
+    mut pid: PidController,
+    target_alt: f32[m],
+    current_alt: f32[m],
+    dt: f32[s]
+) -> f32[m/s^2] {
+    let err: f32[m] = target_alt - current_alt;
+    pid.integral = clamp(pid.integral + err * dt, -10.0[m*s], 10.0[m*s]);
+    let deriv: f32[m/s] = (err - pid.prev_error) / dt;
+    pid.prev_error = err;
+
+    let command: f32[m/s^2] =
+        (pid.kp * err) +
+        (pid.ki * pid.integral) +
+        (pid.kd * deriv) +
+        GRAVITY;
+
+    return clamp(command, 0.0[m/s^2], MAX_THRUST);
+}
