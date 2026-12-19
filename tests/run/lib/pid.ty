@@ -1,0 +1,18 @@
+// A reusable, unit-checked PID controller module.
+pub struct Pid {
+    kp: f32[1/s^2],
+    kd: f32[1/s],
+    prev: f32[m],
+}
+
+pub fn new(kp: f32[1/s^2], kd: f32[1/s]) -> Pid {
+    return Pid { kp: kp, kd: kd, prev: 0.0[m] };
+}
+
+@realtime
+@stack_max(256)
+pub fn step(mut c: Pid, err: f32[m], dt: f32[s]) -> f32[m/s^2] {
+    let d: f32[m/s] = (err - c.prev) / dt;
+    c.prev = err;
+    return c.kp * err + c.kd * d;
+}

@@ -1,0 +1,31 @@
+// A multi-module program: modules from lib/, cross-module units, fsm and
+// real-time proofs, and C-name hygiene across modules.
+import lib::pid;
+import lib::ctl::mode as mode;
+import lib::ctl as ctl;
+
+enum Pidx { step, hold }
+
+const TARGET: f32[m] = 2.0[m];
+
+fn main() {
+    let mut c = pid::new(4.0[1/s^2], 1.0[1/s]);
+    let mut m = mode::Mode::new();
+    let mut alt: f32[m] = 0.0[m];
+    let mut vel: f32[m/s] = 0.0[m/s];
+    for t in 0..300 {
+        let e = if alt > TARGET - 0.05[m] { mode::Event::Reached } else { mode::Event::Tick };
+        mode::advance(mut m, e);
+        let a = match m {
+            mode::Mode::Climb => mode::control(mut c, TARGET - alt),
+            _ => {
+                vel = 0.0[m/s];
+                0.0[m/s^2]
+            }
+        };
+        vel = vel + a * 0.01[s];
+        alt = alt + vel * 0.01[s];
+        if t % 100 == 99 { println("t={} mode={} alt={}", t + 1, m, alt); }
+    }
+    println("{} {} {}", Pidx::step, Pidx::hold, ctl::mode::advance);
+}

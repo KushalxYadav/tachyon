@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use tachyon::codegen::{self, CodegenOptions};
-use tachyon::driver::{analyze, Analysis, Options};
+use tachyon::driver::{analyze_path, Analysis, Options};
 use tachyon::hir::Target;
 
 const USAGE: &str = "\
@@ -85,14 +85,13 @@ fn load(a: &Args) -> Result<Analysis, ExitCode> {
         eprintln!("{}", USAGE);
         return Err(ExitCode::from(2));
     };
-    let text = match std::fs::read_to_string(file) {
-        Ok(t) => t,
+    let an = match analyze_path(Path::new(file), &Options { target: a.target }) {
+        Ok(an) => an,
         Err(e) => {
-            eprintln!("error: cannot read `{}`: {}", file, e);
+            eprintln!("error: {}", e);
             return Err(ExitCode::from(2));
         }
     };
-    let an = analyze(file, &text, &Options { target: a.target });
     eprint!("{}", an.file.render_all(&an.diags));
     if !an.ok() {
         return Err(ExitCode::from(1));
@@ -302,6 +301,7 @@ fn stack_check(mut a: Args) -> Result<(), ExitCode> {
         p: &tachyon::hir::Program,
         rt: &tachyon::realtime::RtAnalysis,
         cc: &std::collections::HashMap<String, (u64, String)>,
+        cn: &codegen::CNames,
         f: usize,
         seen: &mut Vec<usize>,
     ) -> Option<u64> {
@@ -313,29 +313,31 @@ fn stack_check(mut a: Args) -> Result<(), ExitCode> {
             return None;
         }
         seen.push(f);
-        let own = cc.get(&format!("ty_{}", fd.name)).map(|x| x.0)?;
+        let own = cc.get(&cn.fns[f]).map(|x| x.0)?;
         let mut deepest = 0;
         for c in &rt.calls[f] {
-            deepest = deepest.max(cc_worst(p, rt, cc, c.callee, seen)?);
+            deepest = deepest.max(cc_worst(p, rt, cc, cn, c.callee, seen)?);
         }
         seen.pop();
         Some(own + deepest)
     }
+    let cn = codegen::CNames::new(p);
     println!("stack check: frame model (target `host`) vs `{} -O2 -fstack-usage`", a.cc);
-    println!("{:<28} {:>9} {:>9} {:>10} {:>10}  status", "function", "model", "cc", "model-max", "cc-max");
+    let w = rt.stack.iter().map(|e| p.fns[e.func].name.len()).max().unwrap_or(0).max(28);
+    println!("{:<w$} {:>9} {:>9} {:>10} {:>10}  status", "function", "model", "cc", "model-max", "cc-max");
     let mut bad = false;
     for e in &rt.stack {
         let f = &p.fns[e.func];
         if !f.attrs.realtime {
             continue;
         }
-        let (ccf, qual) = cc_frame.get(&format!("ty_{}", f.name)).cloned().unwrap_or((0, "inlined".into()));
-        let ccw = cc_worst(p, rt, &cc_frame, e.func, &mut Vec::new());
+        let (ccf, qual) = cc_frame.get(&cn.fns[e.func]).cloned().unwrap_or((0, "inlined".into()));
+        let ccw = cc_worst(p, rt, &cc_frame, &cn, e.func, &mut Vec::new());
         let mw = e.worst.unwrap_or(0);
         let ok = ccw.is_some_and(|w| w <= mw) && qual.trim() == "static";
         bad |= !ok;
         println!(
-            "{:<28} {:>7} B {:>7} B {:>8} B {:>8}  {}",
+            "{:<w$} {:>7} B {:>7} B {:>8} B {:>8}  {}",
             f.name,
             e.frame.total,
             ccf,

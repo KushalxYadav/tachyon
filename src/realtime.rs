@@ -525,7 +525,8 @@ fn frame_of(prog: &Program, f: &FnDef, temps: &[Type], builtin_cost: u64, target
 pub fn report(prog: &Program, rt: &RtAnalysis) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "stack report (target `{}`, frame model SPEC.md §7.1)", rt.target.name);
-    let _ = writeln!(out, "{:<28} {:>8} {:>10} {:>8}  worst-case chain", "function", "frame", "worst", "budget");
+    let w = rt.stack.iter().map(|e| prog.fns[e.func].name.len()).max().unwrap_or(0).max(28);
+    let _ = writeln!(out, "{:<w$} {:>8} {:>10} {:>8}  worst-case chain", "function", "frame", "worst", "budget");
     for e in &rt.stack {
         let f = &prog.fns[e.func];
         if !f.attrs.realtime {
@@ -535,7 +536,7 @@ pub fn report(prog: &Program, rt: &RtAnalysis) -> String {
         let budget = f.attrs.stack_max.map(|(b, _)| format!("{} B", b)).unwrap_or_else(|| "-".into());
         let chain: Vec<&str> = e.chain.iter().map(|&g| prog.fns[g].name.as_str()).collect();
         let _ =
-            writeln!(out, "{:<28} {:>6} B {:>10} {:>8}  {}", f.name, e.frame.total, worst, budget, chain.join(" -> "));
+            writeln!(out, "{:<w$} {:>6} B {:>10} {:>8}  {}", f.name, e.frame.total, worst, budget, chain.join(" -> "));
     }
     out
 }

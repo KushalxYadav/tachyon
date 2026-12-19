@@ -1,6 +1,10 @@
 //! Compiler pipeline orchestration.
 
-use crate::diag::{Diags, SourceFile};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::ast;
+use crate::diag::{Diagnostic, Diags, SourceMap};
 use crate::hir::{self, Target};
 use crate::{check, fsm, lexer, parser, realtime};
 
@@ -17,7 +21,8 @@ impl Default for Options {
 
 /// Result of running the front end and all static verifiers.
 pub struct Analysis {
-    pub file: SourceFile,
+    /// Every loaded source file (the root first).
+    pub file: SourceMap,
     pub diags: Diags,
     pub program: Option<hir::Program>,
     pub rt: Option<realtime::RtAnalysis>,
@@ -45,23 +50,112 @@ pub fn with_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
-/// Lex, parse, type-check and verify `text`.
-pub fn analyze(name: &str, text: &str, opts: &Options) -> Analysis {
-    let (name, text, opts) = (name.to_string(), text.to_string(), opts.clone());
-    with_stack(move || analyze_here(&name, &text, &opts))
+/// Where `import a::b;` finds `a/b.ty`.
+#[derive(Clone, Debug)]
+pub enum Loader {
+    /// No file system: any import is an error (single-file programs).
+    None,
+    /// Relative to this directory (the root file's directory).
+    Dir(PathBuf),
+    /// In-memory files keyed by relative path (`a/b.ty`), for tests and tools.
+    Map(HashMap<String, String>),
 }
 
-/// Like [`analyze`], but on the current thread.
-pub fn analyze_here(name: &str, text: &str, opts: &Options) -> Analysis {
-    let file = SourceFile::new(name, text);
+impl Loader {
+    fn load(&self, rel: &str) -> Result<(String, String), String> {
+        match self {
+            Loader::None => Err("imports are not available for an in-memory source".into()),
+            Loader::Dir(dir) => {
+                let p = dir.join(rel);
+                std::fs::read_to_string(&p).map(|t| (p.display().to_string(), t)).map_err(|e| e.to_string())
+            }
+            Loader::Map(m) => m.get(rel).map(|t| (rel.to_string(), t.clone())).ok_or_else(|| "not found".to_string()),
+        }
+    }
+}
+
+/// Lex, parse, type-check and verify a single in-memory source `text`.
+pub fn analyze(name: &str, text: &str, opts: &Options) -> Analysis {
+    analyze_with(name, text, Loader::None, opts)
+}
+
+/// Analyze the program rooted at `path`; imports resolve relative to its directory.
+pub fn analyze_path(path: &Path, opts: &Options) -> Result<Analysis, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read `{}`: {}", path.display(), e))?;
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    Ok(analyze_with(&path.display().to_string(), &text, Loader::Dir(dir), opts))
+}
+
+/// Analyze `text` as the root module, loading imports through `loader`.
+pub fn analyze_with(name: &str, text: &str, loader: Loader, opts: &Options) -> Analysis {
+    let (name, text, opts) = (name.to_string(), text.to_string(), opts.clone());
+    with_stack(move || analyze_here(&name, &text, &loader, &opts))
+}
+
+fn parse_file(map: &mut SourceMap, name: &str, text: &str, diags: &mut Diags) -> ast::Program {
+    let idx = map.add(name, text);
+    let base = map.files[idx].base;
+    let toks = lexer::lex_at(&map.files[idx].text, base, diags);
+    parser::parse(toks, diags)
+}
+
+/// Load the root module and, transitively, every module it imports. Each
+/// module is loaded once, so import cycles are fine.
+pub fn load_modules(name: &str, text: &str, loader: &Loader, diags: &mut Diags) -> (SourceMap, Vec<check::Module>) {
+    let mut map = SourceMap::new(name);
+    let root = parse_file(&mut map, name, text, diags);
+    let mut mods = vec![check::Module { name: String::new(), ast: root, imports: Vec::new() }];
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut i = 0;
+    while i < mods.len() {
+        let imports: Vec<ast::ImportDecl> = mods[i]
+            .ast
+            .items
+            .iter()
+            .filter_map(|it| if let ast::Item::Import(d) = it { Some(d.clone()) } else { None })
+            .collect();
+        for imp in imports {
+            let key = imp.path.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
+            let target = match index.get(&key) {
+                Some(&t) => Some(t),
+                None => {
+                    let rel = format!("{}.ty", imp.path.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("/"));
+                    match loader.load(&rel) {
+                        Ok((display, src)) => {
+                            let ast = parse_file(&mut map, &display, &src, diags);
+                            let t = mods.len();
+                            mods.push(check::Module { name: key.clone(), ast, imports: Vec::new() });
+                            index.insert(key.clone(), t);
+                            Some(t)
+                        }
+                        Err(why) => {
+                            diags.push(
+                                Diagnostic::error("E1009", imp.span, format!("cannot find module `{}`", key))
+                                    .note(format!("looked for `{}` relative to the root file ({})", rel, why)),
+                            );
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(t) = target {
+                mods[i].imports.push((imp.local_name().clone(), t));
+            }
+        }
+        i += 1;
+    }
+    (map, mods)
+}
+
+/// Like [`analyze_with`], but on the current thread.
+pub fn analyze_here(name: &str, text: &str, loader: &Loader, opts: &Options) -> Analysis {
     let mut diags = Diags::new();
-    let toks = lexer::lex(&file.text, &mut diags);
-    let ast = parser::parse(toks, &mut diags);
+    let (file, mods) = load_modules(name, text, loader, &mut diags);
     if diags.has_errors() {
         diags.sort();
         return Analysis { file, diags, program: None, rt: None };
     }
-    let program = check::check(&ast, &mut diags);
+    let program = check::check_modules(&mods, &mut diags);
     let mut rt = None;
     if !diags.has_errors() {
         rt = Some(realtime::verify(&program, &opts.target, &mut diags));

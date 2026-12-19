@@ -1,0 +1,36 @@
+// Vehicle state and the verified flight-mode machine.
+import control::pid;
+
+pub fsm FlightMode initial(Idle) {
+    state Idle     -> Armed;
+    state Armed    -> Takeoff | Idle;
+    state Takeoff  -> Hover | Failsafe;
+    state Hover    -> Land | Failsafe;
+    state Land     -> Idle | Failsafe;
+    state Failsafe -> Idle;
+}
+
+pub struct Vehicle {
+    mode: FlightMode,
+    pid: pid::PidController,
+    alt: f32[m],
+    vel: f32[m/s],
+    hover_ticks: i32,
+}
+
+pub fn new(gains: pid::PidController) -> Vehicle {
+    return Vehicle { mode: FlightMode::new(), pid: gains, alt: 0.0[m], vel: 0.0[m/s], hover_ticks: 0 };
+}
+
+/// Rigid-body vertical dynamics (semi-implicit Euler), clamped at the ground.
+@realtime
+pub fn integrate(mut v: Vehicle, thrust: f32[m/s^2], dt: f32[s]) {
+    let accel: f32[m/s^2] = thrust - pid::GRAVITY;
+    if v.alt <= 0.0[m] && accel < 0.0[m/s^2] {
+        v.vel = 0.0[m/s];
+        v.alt = 0.0[m];
+    } else {
+        v.vel = v.vel + accel * dt;
+        v.alt = max(v.alt + v.vel * dt, 0.0[m]);
+    }
+}

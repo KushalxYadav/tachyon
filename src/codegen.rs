@@ -218,7 +218,80 @@ fn int_lit(v: i128, k: NumKind) -> String {
     }
 }
 
+/// Unique C names for every global symbol derived from a Tachyon item.
+///
+/// Module items are spelled `module__item` (`::` becomes `__`, which user
+/// identifiers can never contain). A registry resolves the remaining
+/// pathological clashes (e.g. a root enum `imu` with variant `read` versus a
+/// function `imu::read`) by suffixing, so every emitted symbol is distinct.
+pub struct CNames {
+    pub fns: Vec<String>,
+    pub structs: Vec<String>,
+    pub enums: Vec<String>,
+    pub fsms: Vec<String>,
+    pub variants: Vec<Vec<String>>,
+    pub states: Vec<Vec<String>>,
+    pub consts: Vec<String>,
+}
+
+fn user_mangle(name: &str) -> String {
+    if name.contains("::") {
+        let f = flat(name);
+        format!("{}{}", f.len(), f)
+    } else {
+        name.to_string()
+    }
+}
+
+fn flat(name: &str) -> String {
+    name.replace("::", "__")
+}
+
+impl CNames {
+    pub fn new(p: &Program) -> CNames {
+        let mut taken: HashSet<String> = p.fns.iter().filter(|f| f.is_extern).map(|f| f.name.clone()).collect();
+        let mut claim = |base: String| -> String {
+            let mut n = base.clone();
+            let mut k = 2;
+            while taken.contains(&n) {
+                n = format!("{}_{}", base, k);
+                k += 1;
+            }
+            taken.insert(n.clone());
+            n
+        };
+        let structs: Vec<String> = p.structs.iter().map(|s| claim(format!("ty_{}", flat(&s.name)))).collect();
+        let mut enums = Vec::new();
+        let mut variants = Vec::new();
+        for e in &p.enums {
+            let n = claim(format!("ty_{}", flat(&e.name)));
+            variants.push(e.variants.iter().map(|v| claim(format!("{}__{}", n, v))).collect());
+            enums.push(n);
+        }
+        let mut fsms = Vec::new();
+        let mut states = Vec::new();
+        for f in &p.fsms {
+            let n = claim(format!("ty_{}", flat(&f.name)));
+            states.push(f.states.iter().map(|v| claim(format!("{}__{}", n, v))).collect());
+            fsms.push(n);
+        }
+        let fns = p
+            .fns
+            .iter()
+            .map(|f| if f.is_extern { f.name.clone() } else { claim(format!("ty_{}", flat(&f.name))) })
+            .collect();
+        let consts = p.consts.iter().map(|c| claim(format!("tyk_{}", flat(&c.name)))).collect();
+        CNames { fns, structs, enums, fsms, variants, states, consts }
+    }
+
+    /// Suffix used in `TY_TASK_<NAME>_*` macros for a task function.
+    pub fn task_macro(&self, fid: usize) -> String {
+        self.fns[fid].trim_start_matches("ty_").to_uppercase()
+    }
+}
+
 struct Gen<'a> {
+    cn: CNames,
     p: &'a Program,
     // types
     type_order: Vec<Type>,
@@ -279,9 +352,11 @@ impl<'a> Gen<'a> {
             Type::Bool => "bool".into(),
             Type::Str => "str".into(),
             Type::Void | Type::Never | Type::Error => "unit".into(),
-            Type::Struct(i) => self.p.structs[*i].name.clone(),
-            Type::Enum(i) => self.p.enums[*i].name.clone(),
-            Type::Fsm(i) => self.p.fsms[*i].name.clone(),
+            // qualified names are length-prefixed so that `__` inside them
+            // can't be confused with the component separator
+            Type::Struct(i) => user_mangle(&self.p.structs[*i].name),
+            Type::Enum(i) => user_mangle(&self.p.enums[*i].name),
+            Type::Fsm(i) => user_mangle(&self.p.fsms[*i].name),
             Type::Array(e, n) => format!("Array__{}__{}", self.mangle(e), n),
             Type::RingBuf(e, n) => format!("RingBuf__{}__{}", self.mangle(e), n),
             Type::Option(e) => format!("Option__{}", self.mangle(e)),
@@ -296,7 +371,9 @@ impl<'a> Gen<'a> {
             Type::Str => "const char *".into(),
             Type::Void | Type::Never => "void".into(),
             Type::Error => "int".into(),
-            Type::Struct(_) | Type::Enum(_) | Type::Fsm(_) => format!("ty_{}", self.mangle(t)),
+            Type::Struct(i) => self.cn.structs[*i].clone(),
+            Type::Enum(i) => self.cn.enums[*i].clone(),
+            Type::Fsm(i) => self.cn.fsms[*i].clone(),
             _ => format!("tyc_{}", self.mangle(t)),
         }
     }
@@ -642,7 +719,7 @@ impl<'a> Gen<'a> {
             ExprKind::Local(id) => self.local(*id),
             ExprKind::Const(id) => {
                 self.used_consts.insert(*id);
-                format!("tyk_{}", self.p.consts[*id].name)
+                self.cn.consts[*id].clone()
             }
             ExprKind::Field(b, i) => {
                 let bs = self.expr(b);
@@ -684,11 +761,13 @@ impl<'a> Gen<'a> {
             ExprKind::Transition(place, fsm, s) => {
                 let p = self.expr(place);
                 let f = &self.p.fsms[*fsm];
-                format!("{} = ty_{}__{}", p, f.name, f.states[*s])
+                let _ = f;
+                format!("{} = {}", p, self.cn.states[*fsm][*s])
             }
             ExprKind::Call(fid, args) => {
                 let f = &self.p.fns[*fid];
-                let name = if f.is_extern { f.name.clone() } else { format!("ty_{}", f.name) };
+                let _ = f;
+                let name = self.cn.fns[*fid].clone();
                 let ops: Vec<&Expr> = args.iter().map(|a| &a.expr).collect();
                 // mutable arguments are places: take their address after evaluation
                 let mut vals = self.operands(&ops);
@@ -765,11 +844,11 @@ impl<'a> Gen<'a> {
                 self.line(&format!("for (uint32_t {i} = 0; {i} < {n}u; {i}++) {{ {arr}.data[{i}] = {vt}; }}"));
                 arr
             }
-            ExprKind::EnumVariant(i, v) => format!("ty_{}__{}", self.p.enums[*i].name, self.p.enums[*i].variants[*v]),
-            ExprKind::FsmState(i, s) => format!("ty_{}__{}", self.p.fsms[*i].name, self.p.fsms[*i].states[*s]),
+            ExprKind::EnumVariant(i, v) => self.cn.variants[*i][*v].clone(),
+            ExprKind::FsmState(i, s) => self.cn.states[*i][*s].clone(),
             ExprKind::FsmNew(i) => {
                 let f = &self.p.fsms[*i];
-                format!("ty_{}__{}", f.name, f.states[f.initial])
+                self.cn.states[*i][f.initial].clone()
             }
             ExprKind::Some(x) => {
                 let v = self.payload(x);
@@ -1109,13 +1188,11 @@ impl<'a> Gen<'a> {
             Pat::Bool(true) => Some(s.to_string()),
             Pat::Bool(false) => Some(format!("!{}", s)),
             Pat::Enum(v) => match ty {
-                Type::Enum(i) => {
-                    Some(format!("{} == ty_{}__{}", s, self.p.enums[*i].name, self.p.enums[*i].variants[*v]))
-                }
+                Type::Enum(i) => Some(format!("{} == {}", s, self.cn.variants[*i][*v])),
                 _ => None,
             },
             Pat::Fsm(v) => match ty {
-                Type::Fsm(i) => Some(format!("{} == ty_{}__{}", s, self.p.fsms[*i].name, self.p.fsms[*i].states[*v])),
+                Type::Fsm(i) => Some(format!("{} == {}", s, self.cn.states[*i][*v])),
                 _ => None,
             },
             Pat::None => Some(format!("!{}.is_some", s)),
@@ -1304,8 +1381,9 @@ impl<'a> Gen<'a> {
     }
 
     // ================================================================ functions
-    fn signature(&self, f: &FnDef, names: Option<&[String]>) -> String {
-        let name = if f.is_extern { f.name.clone() } else { format!("ty_{}", f.name) };
+    fn signature(&self, fid: usize, names: Option<&[String]>) -> String {
+        let f = &self.p.fns[fid];
+        let name = self.cn.fns[fid].clone();
         let ret = self.cty(&f.ret);
         let params: Vec<String> = f
             .params
@@ -1354,7 +1432,7 @@ impl<'a> Gen<'a> {
         visit_block(body, &mut |e| reads(e, &f.locals, &mut read));
         self.unread =
             (0..f.locals.len()).filter(|i| !read.contains(i) && f.locals[*i].kind != LocalKind::ForVar).collect();
-        let sig = self.signature(f, Some(&self.names.clone()));
+        let sig = self.signature(fid, Some(&self.names.clone()));
         self.line(&format!("{} {{", sig));
         self.indent += 1;
         for i in 0..f.params.len() {
@@ -1465,8 +1543,8 @@ fn const_init(g: &Gen, v: &ConstVal, t: &Type) -> String {
         (ConstVal::Int(i), _) => i.to_string(),
         (ConstVal::Float(f), _) => float_lit(*f, NumKind::F64),
         (ConstVal::Bool(b), _) => (if *b { "true" } else { "false" }).into(),
-        (ConstVal::Enum(i), Type::Enum(e)) => format!("ty_{}__{}", g.p.enums[*e].name, g.p.enums[*e].variants[*i]),
-        (ConstVal::Enum(i), Type::Fsm(f)) => format!("ty_{}__{}", g.p.fsms[*f].name, g.p.fsms[*f].states[*i]),
+        (ConstVal::Enum(i), Type::Enum(e)) => g.cn.variants[*e][*i].clone(),
+        (ConstVal::Enum(i), Type::Fsm(f)) => g.cn.states[*f][*i].clone(),
         (ConstVal::Struct(vs), Type::Struct(s)) => {
             let fields: Vec<String> = g.p.structs[*s]
                 .fields
@@ -1577,6 +1655,7 @@ pub fn generate(p: &Program, opts: &CodegenOptions) -> String {
 
 fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
     let mut g = Gen {
+        cn: CNames::new(p),
         p,
         type_order: Vec::new(),
         type_seen: HashSet::new(),
@@ -1650,17 +1729,22 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
         out.push_str("/* ---- constants (folded at compile time) ---- */\n");
         for id in used {
             let c = &p.consts[id];
-            let _ =
-                writeln!(out, "static const {} tyk_{} = {};", g.cfield(&c.ty), c.name, const_init(&g, &c.value, &c.ty));
+            let _ = writeln!(
+                out,
+                "static const {} {} = {};",
+                g.cfield(&c.ty),
+                g.cn.consts[id],
+                const_init(&g, &c.value, &c.ty)
+            );
         }
         out.push('\n');
     }
-    let tasks: Vec<&FnDef> = p.fns.iter().filter(|f| f.attrs.is_task).collect();
+    let tasks: Vec<usize> = (0..p.fns.len()).filter(|&i| p.fns[i].attrs.is_task).collect();
     if !tasks.is_empty() {
         out.push_str("/* ---- periodic tasks (wire these into your RTOS / timer ISR) ---- */\n");
-        for f in tasks {
-            let hz = f.attrs.task_rate_hz.unwrap_or(0.0);
-            let up = f.name.to_uppercase();
+        for fid in tasks {
+            let hz = p.fns[fid].attrs.task_rate_hz.unwrap_or(0.0);
+            let up = g.cn.task_macro(fid);
             let _ = writeln!(out, "#define TY_TASK_{}_RATE_HZ {}", up, float_lit(hz, NumKind::F64));
             let _ = writeln!(out, "#define TY_TASK_{}_PERIOD_US {}u", up, (1e6 / hz).round() as u64);
         }
@@ -1668,20 +1752,20 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
     }
     out.push_str("/* ---- prototypes ---- */\n");
     let mut seen_ext: HashMap<String, ()> = HashMap::new();
-    for f in &p.fns {
+    for (fid, f) in p.fns.iter().enumerate() {
         if f.is_extern && seen_ext.insert(f.name.clone(), ()).is_some() {
             continue;
         }
-        let _ = writeln!(out, "{};", g.signature(f, None));
+        let _ = writeln!(out, "{};", g.signature(fid, None));
     }
     out.push_str("\n/* ---- functions ---- */\n");
     out.push_str(&bodies);
     if opts.emit_main {
         if let Some(m) = p.main {
             if p.fns[m].ret == Type::Void {
-                out.push_str("int main(void) {\n    ty_main();\n    return 0;\n}\n");
+                let _ = write!(out, "int main(void) {{\n    {}();\n    return 0;\n}}\n", g.cn.fns[m]);
             } else {
-                out.push_str("int main(void) {\n    return (int)ty_main();\n}\n");
+                let _ = write!(out, "int main(void) {{\n    return (int){}();\n}}\n", g.cn.fns[m]);
             }
         }
     }
@@ -1691,6 +1775,7 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
 /// A C header declaring the program's types and exported functions.
 pub fn header(p: &Program, guard: &str) -> String {
     let mut g = Gen {
+        cn: CNames::new(p),
         p,
         type_order: Vec::new(),
         type_seen: HashSet::new(),
@@ -1715,15 +1800,15 @@ pub fn header(p: &Program, guard: &str) -> String {
     for t in g.type_order.clone() {
         g.emit_type(&t, &mut out, &mut helpers);
     }
-    for f in p.fns.iter().filter(|f| f.attrs.is_task) {
-        let hz = f.attrs.task_rate_hz.unwrap_or(0.0);
-        let up = f.name.to_uppercase();
+    for fid in (0..p.fns.len()).filter(|&i| p.fns[i].attrs.is_task) {
+        let hz = p.fns[fid].attrs.task_rate_hz.unwrap_or(0.0);
+        let up = g.cn.task_macro(fid);
         let _ = writeln!(out, "#define TY_TASK_{}_RATE_HZ {}", up, float_lit(hz, NumKind::F64));
         let _ = writeln!(out, "#define TY_TASK_{}_PERIOD_US {}u", up, (1e6 / hz).round() as u64);
     }
-    for f in &p.fns {
+    for (fid, f) in p.fns.iter().enumerate() {
         if !f.is_extern {
-            let _ = writeln!(out, "{};", g.signature(f, None));
+            let _ = writeln!(out, "{};", g.signature(fid, None));
         }
     }
     let _ = writeln!(out, "\n#endif /* {} */", guard);

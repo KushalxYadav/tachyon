@@ -1,0 +1,2 @@
+import mods::cycle_a;
+pub fn pong(n: i32) -> i32 { return cycle_a::ping(n); }

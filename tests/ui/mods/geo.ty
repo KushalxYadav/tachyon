@@ -1,0 +1,23 @@
+// Geometry helpers shared by several modules.
+pub const EARTH_RADIUS: f64[km] = 6371.0[km];
+
+pub struct Vec2 { x: f32[m], y: f32[m] }
+
+pub enum Dir { North, East, South, West }
+
+pub fsm Nav initial(Idle) {
+    state Idle   -> Cruise;
+    state Cruise -> Idle | Hold;
+    state Hold   -> Cruise;
+}
+
+pub fn len(v: Vec2) -> f32[m] { return sqrt(v.x * v.x + v.y * v.y); }
+
+pub fn scale(mut v: Vec2, k: f32) { v.x = v.x * k; v.y = v.y * k; }
+
+@realtime
+pub fn rt_len(v: Vec2) -> f32[m] { return sqrt(v.x * v.x + v.y * v.y); }
+
+fn private_helper() -> i32 { return 1; }
+
+struct Hidden { a: i32 }

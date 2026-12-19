@@ -1,0 +1,20 @@
+import mods::geo;
+import mods::bad;
+import mods::geo; //~ E1002
+
+struct geo { a: i32 } //~ E1002
+
+fn f(d: f32[cm]) {
+    let x = geo::private_helper(); //~ E1010
+    let h: geo::Hidden = geo::Hidden { a: 1 }; //~ E1010 //~ E1010
+    let y = geo::missing(); //~ E1001
+    let z = nope::thing(); //~ E1009
+    let w: nope::T = 1; //~ E1009
+    let l: f32[m] = geo::len(geo::Vec2 { x: d, y: 1.0[m] }); //~ E2003
+    let k = geo::EARTH_RADIUS + 1.0[m]; //~ E2002
+    let mut v = geo::Vec2 { x: 1.0[m], y: 1.0[m] };
+    geo::scale(mut v, v.x.value()); //~ E3001
+    let s = geo::Nav::Hold; //~ E4105
+}
+
+fn bad__name() {} //~ E1008

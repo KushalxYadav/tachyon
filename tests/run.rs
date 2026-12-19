@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use tachyon::codegen::{generate, CodegenOptions};
-use tachyon::driver::{analyze, Options};
+use tachyon::driver::{analyze_with, Loader, Options};
 
 const CFLAGS: &[&str] = &["-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-Wno-type-limits", "-O2"];
 
@@ -20,7 +20,8 @@ fn scratch(name: &str) -> PathBuf {
 fn build(path: &Path, extra_c: &[PathBuf]) -> Result<PathBuf, String> {
     let src = std::fs::read_to_string(path).unwrap();
     let name = path.file_stem().unwrap().to_string_lossy().to_string();
-    let a = analyze(&name, &src, &Options::default());
+    let dir = path.parent().unwrap().to_path_buf();
+    let a = analyze_with(&name, &src, Loader::Dir(dir), &Options::default());
     if !a.ok() {
         return Err(a.file.render_all(&a.diags));
     }
@@ -92,15 +93,27 @@ fn run_suite() {
     }
 }
 
-#[test]
-fn examples_compile() {
+/// Root files of every example program: `examples/*.ty` and multi-module
+/// programs `examples/*/main.ty`.
+fn example_roots() -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-    let mut failures = Vec::new();
+    let mut out = Vec::new();
     for e in std::fs::read_dir(&dir).unwrap() {
         let path = e.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("ty") {
-            continue;
+        if path.is_dir() && path.join("main.ty").exists() {
+            out.push(path.join("main.ty"));
+        } else if path.extension().and_then(|e| e.to_str()) == Some("ty") {
+            out.push(path);
         }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn examples_compile() {
+    let mut failures = Vec::new();
+    for path in example_roots() {
         let stub = path.with_extension("c");
         let extra: Vec<PathBuf> = if stub.exists() { vec![stub] } else { vec![] };
         if let Err(msg) = build(&path, &extra) {
@@ -122,12 +135,13 @@ fn stack_model_is_conservative() {
         compilers.push("clang".into());
     }
     let mut failures = Vec::new();
-    for dir in ["examples", "tests/run"] {
-        for e in std::fs::read_dir(root.join(dir)).unwrap() {
-            let path = e.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("ty") {
-                continue;
-            }
+    let run_tests = std::fs::read_dir(root.join("tests/run"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ty"));
+    let all: Vec<PathBuf> = example_roots().into_iter().chain(run_tests).collect();
+    {
+        for path in all {
             for (cc, march) in
                 compilers.iter().flat_map(|c| [(c, None), (c, Some("-march=x86-64-v3")), (c, Some("-march=x86-64-v4"))])
             {

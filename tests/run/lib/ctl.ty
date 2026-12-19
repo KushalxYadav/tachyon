@@ -1,0 +1,3 @@
+// Deliberately clashes in C with `lib::ctl::mode::advance`: the variant
+// constant of `mode::advance` would also be spelled ty_lib__ctl__mode__advance.
+pub enum mode { advance, other }

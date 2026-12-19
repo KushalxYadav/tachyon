@@ -2,7 +2,7 @@
 //! memory-safety rules (mutability, exclusivity, bounds proofs). Produces the
 //! typed HIR.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast;
 use crate::diag::{Diagnostic, Diags, Span};
@@ -18,6 +18,16 @@ pub(crate) enum TypeName {
     Struct(usize),
     Enum(usize),
     Fsm(usize),
+}
+
+impl TypeName {
+    pub(crate) fn to_type(self) -> Type {
+        match self {
+            TypeName::Struct(i) => Type::Struct(i),
+            TypeName::Enum(i) => Type::Enum(i),
+            TypeName::Fsm(i) => Type::Fsm(i),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,27 +111,56 @@ pub(crate) const RESERVED_VALUES: &[&str] = &[
 pub struct Checker<'a> {
     pub(crate) d: &'a mut Diags,
     pub(crate) p: Program,
-    pub(crate) type_names: HashMap<String, TypeName>,
-    pub(crate) fn_names: HashMap<String, usize>,
-    pub(crate) const_names: HashMap<String, usize>,
-    const_asts: Vec<ast::ConstDecl>,
+    pub(crate) type_names: HashMap<(usize, String), TypeName>,
+    pub(crate) fn_names: HashMap<(usize, String), usize>,
+    pub(crate) const_names: HashMap<(usize, String), usize>,
+    pub(crate) pub_types: HashSet<(usize, String)>,
+    pub(crate) pub_values: HashSet<(usize, String)>,
+    const_asts: Vec<(usize, ast::ConstDecl)>,
     const_state: Vec<ConstState>,
     pub(crate) fx: FnCtx,
+    pub(crate) modules: Vec<ModInfo>,
+    /// The module whose items are being checked.
+    pub(crate) cur: usize,
 }
 
-/// Type-check a parsed program, producing typed HIR. Errors go to `diags`.
+pub(crate) struct ModInfo {
+    /// `""` for the root module, else its path, e.g. `sensors::imu`.
+    pub name: String,
+    pub aliases: HashMap<String, usize>,
+}
+
+/// One parsed module of a program. Module 0 is the root.
+pub struct Module {
+    /// `""` for the root, else the import path (`sensors::imu`).
+    pub name: String,
+    pub ast: ast::Program,
+    /// (local name, module index) for every `import` in this module.
+    pub imports: Vec<(ast::Ident, usize)>,
+}
+
+/// Type-check a single-file program, producing typed HIR.
 pub fn check(prog: &ast::Program, diags: &mut Diags) -> Program {
+    check_modules(&[Module { name: String::new(), ast: prog.clone(), imports: Vec::new() }], diags)
+}
+
+/// Type-check a whole program made of modules (module 0 is the root).
+pub fn check_modules(mods: &[Module], diags: &mut Diags) -> Program {
     let mut c = Checker {
         d: diags,
         p: Program::default(),
         type_names: HashMap::new(),
         fn_names: HashMap::new(),
         const_names: HashMap::new(),
+        pub_types: HashSet::new(),
+        pub_values: HashSet::new(),
         const_asts: Vec::new(),
         const_state: Vec::new(),
         fx: FnCtx::default(),
+        modules: Vec::new(),
+        cur: 0,
     };
-    c.run(prog);
+    c.run(mods);
     c.p
 }
 
@@ -160,154 +199,104 @@ impl<'a> Checker<'a> {
     }
 
     // ================================================================ driver
-    fn run(&mut self, prog: &ast::Program) {
-        // 1. type and const names
-        for item in &prog.items {
-            match item {
-                ast::Item::Struct(s) => {
-                    self.no_attrs(&s.attrs, "struct");
-                    if self.declare_type(&s.name) {
-                        let idx = self.p.structs.len();
-                        self.p.structs.push(StructDef {
-                            name: s.name.name.clone(),
-                            fields: Vec::new(),
-                            span: s.name.span,
-                        });
-                        self.type_names.insert(s.name.name.clone(), TypeName::Struct(idx));
-                    }
-                }
-                ast::Item::Enum(e) => {
-                    self.no_attrs(&e.attrs, "enum");
-                    if self.declare_type(&e.name) {
-                        let mut variants: Vec<String> = Vec::new();
-                        for v in &e.variants {
-                            self.ident_ok(&v.name, v.span);
-                            if variants.contains(&v.name) {
-                                self.err(Diagnostic::error(
-                                    "E1002",
-                                    v.span,
-                                    format!("variant `{}` is defined more than once", v.name),
-                                ));
-                            } else {
-                                variants.push(v.name.clone());
-                            }
-                        }
-                        if variants.is_empty() {
-                            self.err(Diagnostic::error("E1002", e.name.span, "an enum must have at least one variant"));
-                            variants.push("__Empty".into());
-                        }
-                        let idx = self.p.enums.len();
-                        self.p.enums.push(EnumDef { name: e.name.name.clone(), variants, span: e.name.span });
-                        self.type_names.insert(e.name.name.clone(), TypeName::Enum(idx));
-                    }
-                }
-                ast::Item::Fsm(f) => {
-                    self.no_attrs(&f.attrs, "fsm");
-                    if self.declare_type(&f.name) {
-                        let def = self.build_fsm(f);
-                        let idx = self.p.fsms.len();
-                        self.p.fsms.push(def);
-                        self.type_names.insert(f.name.name.clone(), TypeName::Fsm(idx));
-                    }
-                }
-                ast::Item::Const(c) => {
-                    self.no_attrs(&c.attrs, "const");
-                    self.ident_ok(&c.name.name, c.name.span);
-                    if self.declare_value(&c.name) {
-                        let idx = self.p.consts.len();
-                        self.const_names.insert(c.name.name.clone(), idx);
-                        self.const_asts.push(c.clone());
-                        self.const_state.push(ConstState::Pending);
-                        self.p.consts.push(ConstDef {
-                            name: c.name.name.clone(),
-                            ty: Type::Error,
-                            value: ConstVal::Int(0),
-                            span: c.name.span,
-                        });
-                    }
-                }
-                ast::Item::Fn(f) => {
-                    self.ident_ok(&f.name.name, f.name.span);
-                    if self.declare_value(&f.name) {
-                        self.fn_names.insert(f.name.name.clone(), usize::MAX);
-                    }
-                }
-                ast::Item::Extern(f) => {
-                    if f.name.name.starts_with("ty_")
-                        || f.name.name.starts_with("tyc_")
-                        || f.name.name.starts_with("tyk_")
-                        || f.name.name.starts_with("tyrt_")
-                    {
-                        self.err(Diagnostic::error(
-                            "E1008",
-                            f.name.span,
-                            format!(
-                                "extern function `{}` uses a prefix reserved for compiler-generated C names",
-                                f.name.name
-                            ),
-                        ));
-                    }
-                    if self.declare_value(&f.name) {
-                        self.fn_names.insert(f.name.name.clone(), usize::MAX);
+    /// Display name of an item declared in module `m` (`imu::read` or `read`).
+    pub(crate) fn qual_in(&self, m: usize, name: &str) -> String {
+        let mn = &self.modules[m].name;
+        if mn.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}::{}", mn, name)
+        }
+    }
+
+    pub(crate) fn qual(&self, name: &str) -> String {
+        self.qual_in(self.cur, name)
+    }
+
+    fn run(&mut self, mods: &[Module]) {
+        // 0. module table and import aliases
+        for m in mods {
+            self.modules.push(ModInfo { name: m.name.clone(), aliases: HashMap::new() });
+        }
+        for (mi, m) in mods.iter().enumerate() {
+            self.cur = mi;
+            for item in &m.ast.items {
+                if let ast::Item::Import(d) = item {
+                    for seg in d.path.iter().chain(d.alias.iter()) {
+                        self.ident_ok(&seg.name, seg.span);
                     }
                 }
             }
+            for (alias, target) in &m.imports {
+                if self.modules[mi].aliases.contains_key(&alias.name) {
+                    self.err(Diagnostic::error(
+                        "E1002",
+                        alias.span,
+                        format!("the module name `{}` is imported more than once", alias.name),
+                    ));
+                    continue;
+                }
+                self.modules[mi].aliases.insert(alias.name.clone(), *target);
+            }
+        }
+        // 1. type and const names
+        for (mi, m) in mods.iter().enumerate() {
+            self.cur = mi;
+            for item in &m.ast.items {
+                self.collect_item(item);
+            }
         }
         // 2. struct fields
-        for item in &prog.items {
-            if let ast::Item::Struct(s) = item {
-                let Some(TypeName::Struct(idx)) = self.type_names.get(&s.name.name).copied() else { continue };
-                if self.p.structs[idx].span != s.name.span {
-                    continue; // duplicate declaration
+        for (mi, m) in mods.iter().enumerate() {
+            self.cur = mi;
+            for item in &m.ast.items {
+                if let ast::Item::Struct(s) = item {
+                    self.struct_fields(s);
                 }
-                let mut fields: Vec<(String, Type)> = Vec::new();
-                for f in &s.fields {
-                    self.ident_ok(&f.name.name, f.name.span);
-                    let ty = self.resolve_type(&f.ty);
-                    if fields.iter().any(|(n, _)| *n == f.name.name) {
-                        self.err(Diagnostic::error(
-                            "E1002",
-                            f.name.span,
-                            format!("field `{}` is declared more than once", f.name.name),
-                        ));
-                        continue;
-                    }
-                    if matches!(ty, Type::Void | Type::Str) {
-                        self.err(Diagnostic::error(
-                            "E2001",
-                            f.ty.span,
-                            format!("struct fields cannot have type `{}`", self.ts(&ty)),
-                        ));
-                    }
-                    fields.push((f.name.name.clone(), ty));
-                }
-                if fields.is_empty() {
-                    self.err(Diagnostic::error("E1004", s.name.span, "a struct must have at least one field"));
-                }
-                self.p.structs[idx].fields = fields;
             }
         }
         self.check_recursive_structs();
         // 3. function signatures
-        for item in &prog.items {
-            match item {
-                ast::Item::Fn(f) => {
-                    if self.fn_names.get(&f.name.name) == Some(&usize::MAX) {
-                        let def = self.fn_sig(&f.name, &f.params, f.ret.as_ref(), &f.attrs, false, f.span);
-                        let idx = self.p.fns.len();
-                        self.p.fns.push(def);
-                        self.fn_names.insert(f.name.name.clone(), idx);
+        let mut externs: HashMap<String, usize> = HashMap::new();
+        for (mi, m) in mods.iter().enumerate() {
+            self.cur = mi;
+            for item in &m.ast.items {
+                let (name, params, ret, attrs, is_extern, span) = match item {
+                    ast::Item::Fn(f) => (&f.name, &f.params, f.ret.as_ref(), &f.attrs, false, f.span),
+                    ast::Item::Extern(f) => (&f.name, &f.params, f.ret.as_ref(), &f.attrs, true, f.span),
+                    _ => continue,
+                };
+                let key = (mi, name.name.clone());
+                if self.fn_names.get(&key) != Some(&usize::MAX) {
+                    continue;
+                }
+                let def = self.fn_sig(name, params, ret, attrs, is_extern, span);
+                if is_extern {
+                    // the same C symbol may be declared by several modules, identically
+                    if let Some(&prev) = externs.get(&name.name) {
+                        let p = &self.p.fns[prev];
+                        let same = p.ret == def.ret
+                            && p.params.len() == def.params.len()
+                            && p.params.iter().zip(&def.params).all(|(a, b)| a.ty == b.ty && a.mutable == b.mutable);
+                        if !same {
+                            let first = p.name_span;
+                            self.err(
+                                Diagnostic::error(
+                                    "E1002",
+                                    name.span,
+                                    format!("conflicting declarations of extern function `{}`", name.name),
+                                )
+                                .secondary(first, "first declared here with a different signature"),
+                            );
+                        }
                     }
                 }
-                ast::Item::Extern(f) => {
-                    if self.fn_names.get(&f.name.name) == Some(&usize::MAX) {
-                        let def = self.fn_sig(&f.name, &f.params, f.ret.as_ref(), &f.attrs, true, f.span);
-                        let idx = self.p.fns.len();
-                        self.p.fns.push(def);
-                        self.fn_names.insert(f.name.name.clone(), idx);
-                    }
+                let idx = self.p.fns.len();
+                if is_extern {
+                    externs.entry(name.name.clone()).or_insert(idx);
                 }
-                _ => {}
+                self.p.fns.push(def);
+                self.fn_names.insert(key, idx);
             }
         }
         // 4. constants
@@ -315,17 +304,20 @@ impl<'a> Checker<'a> {
             self.ensure_const(id);
         }
         // 5. bodies
-        for item in &prog.items {
-            if let ast::Item::Fn(f) = item {
-                if let Some(&fid) = self.fn_names.get(&f.name.name) {
-                    if fid != usize::MAX && self.p.fns[fid].span == f.span {
-                        self.check_body(fid, &f.body);
+        for (mi, m) in mods.iter().enumerate() {
+            self.cur = mi;
+            for item in &m.ast.items {
+                if let ast::Item::Fn(f) = item {
+                    if let Some(&fid) = self.fn_names.get(&(mi, f.name.name.clone())) {
+                        if fid != usize::MAX && self.p.fns[fid].span == f.span {
+                            self.check_body(fid, &f.body);
+                        }
                     }
                 }
             }
         }
-        // 6. entry point
-        if let Some(&fid) = self.fn_names.get("main") {
+        // 6. entry point (root module only)
+        if let Some(&fid) = self.fn_names.get(&(0, "main".to_string())) {
             if fid != usize::MAX && !self.p.fns[fid].is_extern {
                 let f = &self.p.fns[fid];
                 let ok_ret = matches!(f.ret, Type::Void) || f.ret == Type::num(NumKind::I32);
@@ -340,6 +332,206 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    fn collect_item(&mut self, item: &ast::Item) {
+        let cur = self.cur;
+        match item {
+            ast::Item::Import(_) => {}
+            ast::Item::Struct(s) => {
+                self.no_attrs(&s.attrs, "struct");
+                if self.declare_type(&s.name, s.public) {
+                    let idx = self.p.structs.len();
+                    let name = self.qual(&s.name.name);
+                    self.p.structs.push(StructDef { name, fields: Vec::new(), span: s.name.span });
+                    self.type_names.insert((cur, s.name.name.clone()), TypeName::Struct(idx));
+                }
+            }
+            ast::Item::Enum(e) => {
+                self.no_attrs(&e.attrs, "enum");
+                if self.declare_type(&e.name, e.public) {
+                    let mut variants: Vec<String> = Vec::new();
+                    for v in &e.variants {
+                        self.ident_ok(&v.name, v.span);
+                        if variants.contains(&v.name) {
+                            self.err(Diagnostic::error(
+                                "E1002",
+                                v.span,
+                                format!("variant `{}` is defined more than once", v.name),
+                            ));
+                        } else {
+                            variants.push(v.name.clone());
+                        }
+                    }
+                    if variants.is_empty() {
+                        self.err(Diagnostic::error("E1002", e.name.span, "an enum must have at least one variant"));
+                        variants.push("Empty".into());
+                    }
+                    let idx = self.p.enums.len();
+                    let name = self.qual(&e.name.name);
+                    self.p.enums.push(EnumDef { name, variants, span: e.name.span });
+                    self.type_names.insert((cur, e.name.name.clone()), TypeName::Enum(idx));
+                }
+            }
+            ast::Item::Fsm(f) => {
+                self.no_attrs(&f.attrs, "fsm");
+                if self.declare_type(&f.name, f.public) {
+                    let def = self.build_fsm(f);
+                    let idx = self.p.fsms.len();
+                    self.p.fsms.push(def);
+                    self.type_names.insert((cur, f.name.name.clone()), TypeName::Fsm(idx));
+                }
+            }
+            ast::Item::Const(c) => {
+                self.no_attrs(&c.attrs, "const");
+                self.ident_ok(&c.name.name, c.name.span);
+                if self.declare_value(&c.name, c.public) {
+                    let idx = self.p.consts.len();
+                    self.const_names.insert((cur, c.name.name.clone()), idx);
+                    self.const_asts.push((cur, c.clone()));
+                    self.const_state.push(ConstState::Pending);
+                    let name = self.qual(&c.name.name);
+                    self.p.consts.push(ConstDef { name, ty: Type::Error, value: ConstVal::Int(0), span: c.name.span });
+                }
+            }
+            ast::Item::Fn(f) => {
+                self.ident_ok(&f.name.name, f.name.span);
+                if self.declare_value(&f.name, f.public) {
+                    self.fn_names.insert((cur, f.name.name.clone()), usize::MAX);
+                }
+            }
+            ast::Item::Extern(f) => {
+                if f.name.name.starts_with("ty_")
+                    || f.name.name.starts_with("tyc_")
+                    || f.name.name.starts_with("tyk_")
+                    || f.name.name.starts_with("tyrt_")
+                {
+                    self.err(Diagnostic::error(
+                        "E1008",
+                        f.name.span,
+                        format!(
+                            "extern function `{}` uses a prefix reserved for compiler-generated C names",
+                            f.name.name
+                        ),
+                    ));
+                }
+                if self.declare_value(&f.name, f.public) {
+                    self.fn_names.insert((cur, f.name.name.clone()), usize::MAX);
+                }
+            }
+        }
+    }
+
+    fn struct_fields(&mut self, s: &ast::StructDecl) {
+        let Some(TypeName::Struct(idx)) = self.type_names.get(&(self.cur, s.name.name.clone())).copied() else {
+            return;
+        };
+        if self.p.structs[idx].span != s.name.span {
+            return; // duplicate declaration
+        }
+        let mut fields: Vec<(String, Type)> = Vec::new();
+        for f in &s.fields {
+            self.ident_ok(&f.name.name, f.name.span);
+            let ty = self.resolve_type(&f.ty);
+            if fields.iter().any(|(n, _)| *n == f.name.name) {
+                self.err(Diagnostic::error(
+                    "E1002",
+                    f.name.span,
+                    format!("field `{}` is declared more than once", f.name.name),
+                ));
+                continue;
+            }
+            if matches!(ty, Type::Void | Type::Str) {
+                self.err(Diagnostic::error(
+                    "E2001",
+                    f.ty.span,
+                    format!("struct fields cannot have type `{}`", self.ts(&ty)),
+                ));
+            }
+            fields.push((f.name.name.clone(), ty));
+        }
+        if fields.is_empty() {
+            self.err(Diagnostic::error("E1004", s.name.span, "a struct must have at least one field"));
+        }
+        self.p.structs[idx].fields = fields;
+    }
+
+    // ================================================================ module-aware resolution
+    /// Resolve a module name used as a path qualifier, reporting E1009.
+    pub(crate) fn resolve_alias(&mut self, alias: &ast::Ident) -> Option<usize> {
+        if let Some(m) = self.module_alias(&alias.name) {
+            return Some(m);
+        }
+        let mut d = Diagnostic::error("E1009", alias.span, format!("`{}` is not an imported module", alias.name));
+        let cands: Vec<String> = self.modules[self.cur].aliases.keys().cloned().collect();
+        d = match suggest(&alias.name, cands.iter().map(String::as_str)) {
+            Some(sg) => d.help(format!("did you mean `{}`?", sg)),
+            None => d.help(format!("add `import {};` at the top of this file", alias.name)),
+        };
+        self.err(d);
+        None
+    }
+
+    /// The module an alias names in the current module, if any.
+    pub(crate) fn module_alias(&self, name: &str) -> Option<usize> {
+        self.modules[self.cur].aliases.get(name).copied()
+    }
+
+    /// Report use of a private item from another module (E1010).
+    fn check_visible(&mut self, m: usize, public: bool, what: &str, name: &ast::Ident) {
+        if m != self.cur && !public {
+            let d = Diagnostic::error(
+                "E1010",
+                name.span,
+                format!("{} `{}` is private to module `{}`", what, name.name, self.modules[m].name),
+            )
+            .help(format!("mark it `pub` in module `{}`", self.modules[m].name));
+            self.err(d);
+        }
+    }
+
+    /// Look up a type named `name` in module `m`, checking visibility.
+    pub(crate) fn type_in(&mut self, m: usize, name: &ast::Ident) -> Option<TypeName> {
+        let key = (m, name.name.clone());
+        let t = self.type_names.get(&key).copied()?;
+        let public = self.pub_types.contains(&key);
+        self.check_visible(m, public, "type", name);
+        Some(t)
+    }
+
+    /// Look up a function named `name` in module `m`, checking visibility.
+    pub(crate) fn fn_in(&mut self, m: usize, name: &ast::Ident) -> Option<usize> {
+        let key = (m, name.name.clone());
+        let f = self.fn_names.get(&key).copied()?;
+        let public = self.pub_values.contains(&key);
+        self.check_visible(m, public, "function", name);
+        Some(f)
+    }
+
+    /// Look up a constant named `name` in module `m`, checking visibility.
+    pub(crate) fn const_in(&mut self, m: usize, name: &ast::Ident) -> Option<usize> {
+        let key = (m, name.name.clone());
+        let c = self.const_names.get(&key).copied()?;
+        let public = self.pub_values.contains(&key);
+        self.check_visible(m, public, "constant", name);
+        Some(c)
+    }
+
+    /// Resolve the leading type of a path (`T` or `module::T`); returns the
+    /// type and the number of segments it used.
+    pub(crate) fn type_prefix(&mut self, segs: &[ast::Ident]) -> Option<(TypeName, usize)> {
+        if segs.len() >= 2 {
+            if let Some(m) = self.module_alias(&segs[0].name) {
+                return self.type_in(m, &segs[1]).map(|t| (t, 2));
+            }
+        }
+        let cur = self.cur;
+        self.type_in(cur, segs.first()?).map(|t| (t, 1))
+    }
+
+    /// Names declared in the current module (for "did you mean" hints).
+    pub(crate) fn local_names<T>(&self, map: &HashMap<(usize, String), T>) -> Vec<String> {
+        map.keys().filter(|(m, _)| *m == self.cur).map(|(_, n)| n.clone()).collect()
     }
 
     /// Reject identifiers reserved for the C back end (E1008).
@@ -362,9 +554,10 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn declare_type(&mut self, name: &ast::Ident) -> bool {
+    fn declare_type(&mut self, name: &ast::Ident, public: bool) -> bool {
         self.ident_ok(&name.name, name.span);
-        if self.fn_names.contains_key(&name.name) || self.const_names.contains_key(&name.name) {
+        let key = (self.cur, name.name.clone());
+        if self.fn_names.contains_key(&key) || self.const_names.contains_key(&key) {
             self.err(Diagnostic::error(
                 "E1002",
                 name.span,
@@ -380,7 +573,15 @@ impl<'a> Checker<'a> {
             ));
             return false;
         }
-        if self.type_names.contains_key(&name.name) {
+        if self.module_alias(&name.name).is_some() {
+            self.err(Diagnostic::error(
+                "E1002",
+                name.span,
+                format!("the name `{}` is already used by an imported module", name.name),
+            ));
+            return false;
+        }
+        if self.type_names.contains_key(&key) {
             self.err(Diagnostic::error(
                 "E1002",
                 name.span,
@@ -388,11 +589,15 @@ impl<'a> Checker<'a> {
             ));
             return false;
         }
+        if public {
+            self.pub_types.insert(key);
+        }
         true
     }
 
-    fn declare_value(&mut self, name: &ast::Ident) -> bool {
-        if self.type_names.contains_key(&name.name) {
+    fn declare_value(&mut self, name: &ast::Ident, public: bool) -> bool {
+        let key = (self.cur, name.name.clone());
+        if self.type_names.contains_key(&key) {
             self.err(Diagnostic::error(
                 "E1002",
                 name.span,
@@ -408,13 +613,24 @@ impl<'a> Checker<'a> {
             ));
             return false;
         }
-        if self.fn_names.contains_key(&name.name) || self.const_names.contains_key(&name.name) {
+        if self.module_alias(&name.name).is_some() {
+            self.err(Diagnostic::error(
+                "E1002",
+                name.span,
+                format!("the name `{}` is already used by an imported module", name.name),
+            ));
+            return false;
+        }
+        if self.fn_names.contains_key(&key) || self.const_names.contains_key(&key) {
             self.err(Diagnostic::error(
                 "E1002",
                 name.span,
                 format!("the name `{}` is defined multiple times", name.name),
             ));
             return false;
+        }
+        if public {
+            self.pub_values.insert(key);
         }
         true
     }
@@ -537,7 +753,7 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        FsmDef { name: f.name.name.clone(), states, state_spans: spans, initial, terminal, succ, span: f.name.span }
+        FsmDef { name: self.qual(&f.name.name), states, state_spans: spans, initial, terminal, succ, span: f.name.span }
     }
 
     // ================================================================ structs
@@ -646,14 +862,20 @@ impl<'a> Checker<'a> {
         let (v, span) = match arg {
             ast::GenericArg::Int(v, sp) => (*v as i128, *sp),
             ast::GenericArg::Type(t) => {
-                let name = match &t.kind {
-                    ast::TypeExprKind::Named { name, args, unit } if args.is_empty() && unit.is_none() => name,
+                let (module, name) = match &t.kind {
+                    ast::TypeExprKind::Named { module, name, args, unit } if args.is_empty() && unit.is_none() => {
+                        (module, name)
+                    }
                     _ => {
                         self.err(Diagnostic::error("E2014", t.span, "array capacity must be an integer constant"));
                         return None;
                     }
                 };
-                match self.const_names.get(&name.name).copied() {
+                let m = match module {
+                    Some(alias) => self.resolve_alias(alias)?,
+                    None => self.cur,
+                };
+                match self.const_in(m, name) {
                     Some(id) => {
                         self.ensure_const(id);
                         match self.p.consts[id].value {
@@ -690,10 +912,44 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn resolve_type(&mut self, t: &ast::TypeExpr) -> Type {
-        let (name, args, unit) = match &t.kind {
+        let (module, name, args, unit) = match &t.kind {
             ast::TypeExprKind::Void => return Type::Void,
-            ast::TypeExprKind::Named { name, args, unit } => (name, args, unit),
+            ast::TypeExprKind::Named { module, name, args, unit } => (module, name, args, unit),
         };
+        if let Some(alias) = module {
+            if let Some(ue) = unit {
+                self.err(
+                    Diagnostic::error("E2006", ue.span, format!("units cannot be attached to `{}`", name.name))
+                        .help("units are allowed on f32, f64, i32 and i64"),
+                );
+            }
+            let Some(m) = self.resolve_alias(alias) else { return Type::Error };
+            return match self.type_in(m, name) {
+                Some(tn) if args.is_empty() => tn.to_type(),
+                Some(_) => {
+                    self.err(Diagnostic::error(
+                        "E1003",
+                        t.span,
+                        format!("type `{}` takes no generic arguments", name.name),
+                    ));
+                    Type::Error
+                }
+                None => {
+                    let mut d = Diagnostic::error(
+                        "E1003",
+                        name.span,
+                        format!("module `{}` has no type `{}`", self.modules[m].name, name.name),
+                    );
+                    let cands: Vec<String> =
+                        self.type_names.keys().filter(|(mm, _)| *mm == m).map(|(_, n)| n.clone()).collect();
+                    if let Some(sg) = suggest(&name.name, cands.iter().map(String::as_str)) {
+                        d = d.help(format!("did you mean `{}::{}`?", alias.name, sg));
+                    }
+                    self.err(d);
+                    Type::Error
+                }
+            };
+        }
         let nargs_err = |c: &mut Self, n: usize| {
             c.err(Diagnostic::error(
                 "E1003",
@@ -776,21 +1032,20 @@ impl<'a> Checker<'a> {
                 let b = ty_arg(self, &args[1]);
                 Type::Result(Box::new(a), Box::new(b))
             }
-            other => match self.type_names.get(other).copied() {
+            other => match self.type_names.get(&(self.cur, other.to_string())).copied() {
                 Some(tn) => {
                     if !args.is_empty() {
                         return nargs_err(self, 0);
                     }
-                    match tn {
-                        TypeName::Struct(i) => Type::Struct(i),
-                        TypeName::Enum(i) => Type::Enum(i),
-                        TypeName::Fsm(i) => Type::Fsm(i),
-                    }
+                    tn.to_type()
                 }
                 None => {
                     let mut d = Diagnostic::error("E1003", name.span, format!("cannot find type `{}`", other));
-                    let names: Vec<String> =
-                        self.type_names.keys().cloned().chain(RESERVED_TYPES.iter().map(|s| s.to_string())).collect();
+                    let names: Vec<String> = self
+                        .local_names(&self.type_names)
+                        .into_iter()
+                        .chain(RESERVED_TYPES.iter().map(|s| s.to_string()))
+                        .collect();
                     if let Some(s) = suggest(other, names.iter().map(String::as_str)) {
                         d = d.help(format!("did you mean `{}`?", s));
                     }
@@ -806,15 +1061,16 @@ impl<'a> Checker<'a> {
         match self.const_state[id] {
             ConstState::Done => return,
             ConstState::InProgress => {
-                let sp = self.const_asts[id].name.span;
-                let n = self.const_asts[id].name.name.clone();
+                let sp = self.const_asts[id].1.name.span;
+                let n = self.const_asts[id].1.name.name.clone();
                 self.err(Diagnostic::error("E2014", sp, format!("constant `{}` depends on itself", n)));
                 return;
             }
             ConstState::Pending => {}
         }
         self.const_state[id] = ConstState::InProgress;
-        let decl = self.const_asts[id].clone();
+        let (cm, decl) = self.const_asts[id].clone();
+        let saved_mod = std::mem::replace(&mut self.cur, cm);
         let ty = self.resolve_type(&decl.ty);
         let saved = std::mem::take(&mut self.fx);
         self.fx.in_const = true;
@@ -838,6 +1094,7 @@ impl<'a> Checker<'a> {
         self.p.consts[id].ty = ty;
         self.p.consts[id].value = value;
         self.const_state[id] = ConstState::Done;
+        self.cur = saved_mod;
     }
 
     pub(crate) fn const_value(&mut self, id: usize) -> ConstVal {
@@ -1106,7 +1363,7 @@ impl<'a> Checker<'a> {
             self.err(Diagnostic::error("E4006", name.span, format!("task `{}` must return `()`", name.name)));
         }
         FnDef {
-            name: name.name.clone(),
+            name: if is_extern { name.name.clone() } else { self.qual(&name.name) },
             name_span: name.span,
             params: ps,
             ret,

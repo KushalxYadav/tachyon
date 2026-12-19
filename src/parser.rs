@@ -133,7 +133,16 @@ impl<'d> Parser<'d> {
     fn sync_item(&mut self) {
         loop {
             match self.peek() {
-                Tok::Eof | Tok::Fn | Tok::Struct | Tok::Enum | Tok::Const | Tok::Fsm | Tok::Extern | Tok::At => return,
+                Tok::Eof
+                | Tok::Fn
+                | Tok::Struct
+                | Tok::Enum
+                | Tok::Const
+                | Tok::Fsm
+                | Tok::Extern
+                | Tok::At
+                | Tok::Pub
+                | Tok::Import => return,
                 _ => {
                     self.bump();
                 }
@@ -190,20 +199,41 @@ impl<'d> Parser<'d> {
     }
 
     fn item(&mut self) -> PResult<Item> {
-        let attrs = self.attrs()?;
         let lo = self.span();
+        if self.at(&Tok::Import) {
+            return self.import_decl().map(Item::Import);
+        }
+        let attrs = self.attrs()?;
+        let lo = if attrs.is_empty() { lo } else { self.span() };
+        let public = self.eat(&Tok::Pub);
         match self.peek() {
-            Tok::Fn => self.fn_decl(attrs, lo).map(Item::Fn),
-            Tok::Extern => self.extern_decl(attrs, lo).map(Item::Extern),
-            Tok::Struct => self.struct_decl(attrs, lo).map(Item::Struct),
-            Tok::Enum => self.enum_decl(attrs, lo).map(Item::Enum),
-            Tok::Const => self.const_decl(attrs, lo).map(Item::Const),
-            Tok::Fsm => self.fsm_decl(attrs, lo).map(Item::Fsm),
+            Tok::Fn => self.fn_decl(attrs, public, lo).map(Item::Fn),
+            Tok::Extern => self.extern_decl(attrs, public, lo).map(Item::Extern),
+            Tok::Struct => self.struct_decl(attrs, public, lo).map(Item::Struct),
+            Tok::Enum => self.enum_decl(attrs, public, lo).map(Item::Enum),
+            Tok::Const => self.const_decl(attrs, public, lo).map(Item::Const),
+            Tok::Fsm => self.fsm_decl(attrs, public, lo).map(Item::Fsm),
+            Tok::Import => {
+                let sp = self.span();
+                self.diags.push(Diagnostic::error("E0101", sp, "`import` cannot take attributes or `pub`"));
+                Err(())
+            }
             _ => {
-                self.err_expected("an item (`fn`, `struct`, `enum`, `const`, `fsm` or `extern`)");
+                self.err_expected("an item (`fn`, `struct`, `enum`, `const`, `fsm`, `extern` or `import`)");
                 Err(())
             }
         }
+    }
+
+    fn import_decl(&mut self) -> PResult<ImportDecl> {
+        let lo = self.expect(Tok::Import)?;
+        let mut path = vec![self.ident()?];
+        while self.eat(&Tok::ColonColon) {
+            path.push(self.ident()?);
+        }
+        let alias = if self.eat(&Tok::As) { Some(self.ident()?) } else { None };
+        self.expect(Tok::Semi)?;
+        Ok(ImportDecl { path, alias, span: lo.to(self.prev_span()) })
     }
 
     fn params(&mut self) -> PResult<Vec<Param>> {
@@ -232,16 +262,16 @@ impl<'d> Parser<'d> {
         }
     }
 
-    fn fn_decl(&mut self, attrs: Vec<Attr>, lo: Span) -> PResult<FnDecl> {
+    fn fn_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<FnDecl> {
         self.expect(Tok::Fn)?;
         let name = self.ident()?;
         let params = self.params()?;
         let ret = self.ret_type()?;
         let body = self.block()?;
-        Ok(FnDecl { attrs, name, params, ret, body, span: lo.to(self.prev_span()) })
+        Ok(FnDecl { attrs, public, name, params, ret, body, span: lo.to(self.prev_span()) })
     }
 
-    fn extern_decl(&mut self, attrs: Vec<Attr>, lo: Span) -> PResult<ExternDecl> {
+    fn extern_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<ExternDecl> {
         self.expect(Tok::Extern)?;
         let abi = match self.peek().clone() {
             Tok::Str(s) => {
@@ -264,10 +294,10 @@ impl<'d> Parser<'d> {
         let params = self.params()?;
         let ret = self.ret_type()?;
         self.expect(Tok::Semi)?;
-        Ok(ExternDecl { attrs, abi, name, params, ret, span: lo.to(self.prev_span()) })
+        Ok(ExternDecl { attrs, public, abi, name, params, ret, span: lo.to(self.prev_span()) })
     }
 
-    fn struct_decl(&mut self, attrs: Vec<Attr>, lo: Span) -> PResult<StructDecl> {
+    fn struct_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<StructDecl> {
         self.expect(Tok::Struct)?;
         let name = self.ident()?;
         self.expect(Tok::LBrace)?;
@@ -282,10 +312,10 @@ impl<'d> Parser<'d> {
             }
         }
         self.expect(Tok::RBrace)?;
-        Ok(StructDecl { attrs, name, fields, span: lo.to(self.prev_span()) })
+        Ok(StructDecl { attrs, public, name, fields, span: lo.to(self.prev_span()) })
     }
 
-    fn enum_decl(&mut self, attrs: Vec<Attr>, lo: Span) -> PResult<EnumDecl> {
+    fn enum_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<EnumDecl> {
         self.expect(Tok::Enum)?;
         let name = self.ident()?;
         self.expect(Tok::LBrace)?;
@@ -297,10 +327,10 @@ impl<'d> Parser<'d> {
             }
         }
         self.expect(Tok::RBrace)?;
-        Ok(EnumDecl { attrs, name, variants, span: lo.to(self.prev_span()) })
+        Ok(EnumDecl { attrs, public, name, variants, span: lo.to(self.prev_span()) })
     }
 
-    fn const_decl(&mut self, attrs: Vec<Attr>, lo: Span) -> PResult<ConstDecl> {
+    fn const_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<ConstDecl> {
         self.expect(Tok::Const)?;
         let name = self.ident()?;
         self.expect(Tok::Colon)?;
@@ -308,10 +338,10 @@ impl<'d> Parser<'d> {
         self.expect(Tok::Eq)?;
         let value = self.expr()?;
         self.expect(Tok::Semi)?;
-        Ok(ConstDecl { attrs, name, ty, value, span: lo.to(self.prev_span()) })
+        Ok(ConstDecl { attrs, public, name, ty, value, span: lo.to(self.prev_span()) })
     }
 
-    fn fsm_decl(&mut self, attrs: Vec<Attr>, lo: Span) -> PResult<FsmDecl> {
+    fn fsm_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<FsmDecl> {
         self.expect(Tok::Fsm)?;
         let name = self.ident()?;
         if !self.at_contextual("initial") {
@@ -349,7 +379,7 @@ impl<'d> Parser<'d> {
             states.push(FsmStateDecl { name: sname, terminal, targets, span: slo.to(self.prev_span()) });
         }
         self.expect(Tok::RBrace)?;
-        Ok(FsmDecl { attrs, name, initial, states, span: lo.to(self.prev_span()) })
+        Ok(FsmDecl { attrs, public, name, initial, states, span: lo.to(self.prev_span()) })
     }
 
     // ---------------------------------------------------------------- types
@@ -367,7 +397,12 @@ impl<'d> Parser<'d> {
             self.expect(Tok::RParen)?;
             return Ok(TypeExpr { kind: TypeExprKind::Void, span: lo.to(self.prev_span()) });
         }
-        let name = self.ident()?;
+        let mut name = self.ident()?;
+        let mut module = None;
+        if self.eat(&Tok::ColonColon) {
+            module = Some(name);
+            name = self.ident()?;
+        }
         let mut args = Vec::new();
         if self.eat(&Tok::Lt) {
             loop {
@@ -384,7 +419,7 @@ impl<'d> Parser<'d> {
             self.expect(Tok::Gt)?;
         }
         let unit = if self.at(&Tok::LBracket) { Some(self.unit_brackets()?) } else { None };
-        Ok(TypeExpr { kind: TypeExprKind::Named { name, args, unit }, span: lo.to(self.prev_span()) })
+        Ok(TypeExpr { kind: TypeExprKind::Named { module, name, args, unit }, span: lo.to(self.prev_span()) })
     }
 
     fn unit_brackets(&mut self) -> PResult<UnitExpr> {
@@ -847,13 +882,13 @@ impl<'d> Parser<'d> {
                     self.bump();
                     path.push(self.ident()?);
                 }
-                let is_struct_lit = path.len() == 1
+                let is_struct_lit = path.len() <= 2
                     && !self.no_struct
                     && self.at(&Tok::LBrace)
                     && (self.peek_at(1) == &Tok::RBrace
                         || (matches!(self.peek_at(1), Tok::Ident(_)) && self.peek_at(2) == &Tok::Colon));
                 if is_struct_lit {
-                    let name = path.pop().unwrap();
+                    let name = path;
                     self.bump();
                     let mut fields = Vec::new();
                     while !self.at(&Tok::RBrace) {
@@ -1105,6 +1140,19 @@ mod tests {
     #[test]
     fn struct_literal_not_in_condition() {
         parse_ok("fn f(x: i32) { if x == y { } let p = P { a: 1 }; }");
+    }
+
+    #[test]
+    fn imports_pub_and_qualified_names() {
+        let p = parse_ok(
+            "import a::b::c as d; import e;
+             pub struct S { v: d::T }
+             @realtime pub fn f(x: e::Vec<i32>) -> d::T { let s = d::S { v: 1 }; return d::M::new(); }",
+        );
+        assert!(matches!(&p.items[0], Item::Import(i) if i.path.len() == 3 && i.local_name().name == "d"));
+        assert!(matches!(&p.items[1], Item::Import(i) if i.local_name().name == "e"));
+        assert!(matches!(&p.items[2], Item::Struct(s) if s.public));
+        assert!(matches!(&p.items[3], Item::Fn(f) if f.public && f.attrs.len() == 1));
     }
 
     #[test]

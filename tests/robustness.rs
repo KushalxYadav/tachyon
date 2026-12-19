@@ -196,3 +196,48 @@ fn deep_nesting_is_bounded() {
         }
     }
 }
+
+/// Mutate each module of a multi-module program in turn (the others intact);
+/// loading, cross-module checking and C generation must never panic.
+#[test]
+fn module_mutations_never_panic() {
+    use std::collections::HashMap;
+    use tachyon::driver::{analyze_with, Loader};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/drone");
+    let mut files: HashMap<String, String> = HashMap::new();
+    for rel in ["control/pid.ty", "flight/vehicle.ty"] {
+        files.insert(rel.to_string(), std::fs::read_to_string(root.join(rel)).unwrap());
+    }
+    let main = std::fs::read_to_string(root.join("main.ty")).unwrap();
+    let mut rng = Lcg(0x0dd_c0de);
+    let targets: Vec<Option<String>> = vec![None, Some("control/pid.ty".into()), Some("flight/vehicle.ty".into())];
+    for target in targets {
+        for _ in 0..60 {
+            let original = match &target {
+                None => main.clone(),
+                Some(rel) => files[rel].clone(),
+            };
+            let mut s = original;
+            let pos = char_boundary(&s, (rng.next() as usize) % s.len());
+            let end = char_boundary(&s, pos + 1 + (rng.next() as usize) % 6);
+            let snip = SNIPPETS[(rng.next() as usize) % SNIPPETS.len()];
+            s.replace_range(pos..end, snip);
+            let (root_src, map) = match &target {
+                None => (s.clone(), files.clone()),
+                Some(rel) => {
+                    let mut m = files.clone();
+                    m.insert(rel.clone(), s.clone());
+                    (main.clone(), m)
+                }
+            };
+            let r = std::panic::catch_unwind(|| {
+                let a = analyze_with("main.ty", &root_src, Loader::Map(map), &Options::default());
+                if let Some(p) = &a.program {
+                    let _ = generate(p, &CodegenOptions::default());
+                }
+                let _ = a.file.render_all(&a.diags);
+            });
+            assert!(r.is_ok(), "panic on mutated module {:?}:\n{}", target, s);
+        }
+    }
+}

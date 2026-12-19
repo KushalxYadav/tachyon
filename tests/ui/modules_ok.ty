@@ -1,0 +1,30 @@
+// Cross-module types, constants, enums, fsms, units and calls.
+import mods::geo;
+import mods::sensors::baro as baro;
+import mods::cycle_a;
+
+fn route(mut n: geo::Nav, d: geo::Dir) -> f64[km] {
+    match n {
+        geo::Nav::Idle => n -> geo::Nav::Cruise,
+        Cruise => if d == geo::Dir::North { n -> Hold; } else { n -> Idle; },
+        geo::Nav::Hold => n -> Cruise,
+    }
+    return geo::EARTH_RADIUS * 2.0;
+}
+
+@realtime
+@stack_max(512)
+fn guidance(v: geo::Vec2) -> f32[m] {
+    return geo::rt_len(v);
+}
+
+fn main() {
+    let mut v = geo::Vec2 { x: 3.0[m], y: 4.0[m] };
+    geo::scale(mut v, 2.0);
+    let l: f32[m] = geo::len(v);
+    let a: f32[m] = baro::altitude(1000.0[hPa]);
+    let mut n = geo::Nav::new();
+    let r = route(mut n, geo::Dir::North);
+    let p = cycle_a::ping(3);
+    println("{} {} {} {} {}", l, a, r, p, guidance(v));
+}
