@@ -342,7 +342,8 @@ Use-site proofs:
 * `E4101`: a flow-sensitive analysis tracks, for every fsm-typed place, the set
   of states it may hold. `place -> S` is legal only if **every** possible
   current state declares `S` as a successor. `match place { .. }` arms and
-  `if place == F::S` / `!=` narrow the set; joins take the union; loops are
+  `if place == F::S` / `!=` narrow the set (conditions are analysed in
+  execution order, so a later change in the same condition discards it); joins take the union; loops are
   iterated to a fixpoint; places of unknown provenance (parameters, call
   results) may hold any state; passing a place `mut` resets its knowledge.
 * `E4104`: a `match` over an fsm must cover all states (or have `_`).
@@ -430,6 +431,8 @@ fn filter() {
   unprotected access is rejected if a context that can preempt it also
   accesses the same static and either access writes (read/read is fine).
   The highest-priority accessor therefore needs no critical section.
+* A function that no context reaches is still callable from C (every function
+  has external linkage), so it is analysed as a background context of its own.
 * A task called directly from `main` runs in both contexts and is checked in
   both; on a host, simulate the scheduler and interrupts from C instead.
 * In C, statics are internal-linkage globals `tys_<name>`, and `critical`
@@ -500,15 +503,20 @@ writes the matching prototypes.
   containers and Option/Result monomorphise to `typedef struct`s.
 * No `malloc`, no VLAs, no GNU extensions; the output builds warning-free with
   `-std=c11 -pedantic -Wall -Wextra -Werror` under GCC and Clang
-  (`-Wno-type-limits` is passed so that tautological comparisons the *user*
-  writes, such as `u >= 0` on an unsigned value, are not fatal).
+  (`-Wno-type-limits -Wno-tautological-compare` are passed so that comparisons
+  the *user* writes, such as `u >= 0` on an unsigned value or the NaN check
+  `x != x`, are not fatal).
 * Integer arithmetic is lowered through tiny `static inline` helpers with
   defined semantics (wrapping, total division, saturating float→int casts),
   so arithmetic in the generated C contains no undefined behaviour. Only the
   helpers a program uses are emitted.
-* Evaluation order is preserved: side-effecting operands that precede an
-  operand requiring statements (or another side effect) are hoisted into
-  temporaries.
+* Evaluation order is preserved: whenever one operand has side effects and
+  another reads mutable state (a `mut` variable, by-reference parameter or
+  static), the earlier one is evaluated into a temporary first. Loop conditions
+  re-evaluate such temporaries on every iteration, and the right-hand side of
+  `&&` / `||` runs only when it is needed.
+* Constants are folded at run-time precision: every `f32` intermediate is
+  rounded to single precision.
 * `<math.h>` and `<stdio.h>` are included only when used.
 * Units are fully erased: `.to[u]()` lowers to a multiplication by an exact
   constant; everything else is plain arithmetic.

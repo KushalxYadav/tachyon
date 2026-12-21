@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 
 use crate::ast::{BinOp, UnOp};
 use crate::hir::*;
+use crate::order::{self, Operand};
 
 pub struct CodegenOptions {
     /// Emit `int main(void)` calling `fn main` if present.
@@ -194,7 +195,12 @@ fn float_lit(v: f64, k: NumKind) -> String {
     if v.is_infinite() {
         return format!("({}1.0{}/0.0{})", if v < 0.0 { "-" } else { "" }, suffix, suffix);
     }
-    let mut s = format!("{:?}", v);
+    // f32: shortest decimal that round-trips the single-precision value
+    let mut s = if k.defaulted() == NumKind::F32 && v.abs() <= f32::MAX as f64 {
+        format!("{:?}", v as f32)
+    } else {
+        format!("{:?}", v)
+    };
     if !s.contains('.') && !s.contains('e') && !s.contains("inf") {
         s.push_str(".0");
     }
@@ -659,7 +665,9 @@ impl<'a> Gen<'a> {
             ExprKind::Method(m, r, _) => method_takes_ptr(*m) && place_of(r).is_none(),
             _ => false,
         };
-        if own {
+        // hoisted operands need statements too: a condition containing them
+        // can't be emitted as a plain C expression
+        if own || order::hoisted(&order::operands(e), &self.p.fns[self.fid].locals).contains(&true) {
             return true;
         }
         let mut any = false;
@@ -668,25 +676,14 @@ impl<'a> Gen<'a> {
     }
 
     // ================================================================ expressions
-    /// Evaluate operands left to right; hoist side-effecting operands that
-    /// precede a later operand with side effects or statements.
-    fn operands(&mut self, ops: &[&Expr]) -> Vec<String> {
-        let n = ops.len();
-        let mut later_effect = vec![false; n];
-        let mut acc = false;
-        for i in (0..n).rev() {
-            later_effect[i] = acc;
-            acc |= has_effects(ops[i]) || self.needs_stmts(ops[i]);
-        }
+    /// Evaluate operands strictly left to right, using temporaries wherever C
+    /// could observe a different order (see `order::hoisted`).
+    fn operands(&mut self, ops: &[Operand]) -> Vec<String> {
+        let hoist = order::hoisted(ops, &self.p.fns[self.fid].locals);
         let mut out = Vec::new();
-        for (i, op) in ops.iter().enumerate() {
-            let s = self.expr(op);
-            if later_effect[i] && (has_effects(op) || self.needs_stmts(op)) && !s.is_empty() {
-                let t = self.temp(&op.ty, Some(s));
-                out.push(t);
-            } else {
-                out.push(s);
-            }
+        for (op, h) in ops.iter().zip(hoist) {
+            let s = self.expr(op.expr);
+            out.push(if h && !s.is_empty() { self.temp(&op.expr.ty, Some(s)) } else { s });
         }
         out
     }
@@ -740,8 +737,8 @@ impl<'a> Gen<'a> {
                 };
                 format!("{}.{}", bs, fname)
             }
-            ExprKind::Index(b, i) => {
-                let v = self.operands(&[b, i]);
+            ExprKind::Index(..) => {
+                let v = self.operands(&order::operands(e));
                 format!("{}.data[{}]", v[0], v[1])
             }
             ExprKind::Unary(op, x) => {
@@ -779,9 +776,9 @@ impl<'a> Gen<'a> {
                 let f = &self.p.fns[*fid];
                 let _ = f;
                 let name = self.cn.fns[*fid].clone();
-                let ops: Vec<&Expr> = args.iter().map(|a| &a.expr).collect();
+
                 // mutable arguments are places: take their address after evaluation
-                let mut vals = self.operands(&ops);
+                let mut vals = self.operands(&order::operands(e));
                 for (i, a) in args.iter().enumerate() {
                     if a.mutable {
                         vals[i] = format!("&{}", vals[i]);
@@ -831,17 +828,15 @@ impl<'a> Gen<'a> {
                     _ => xs,
                 }
             }
-            ExprKind::StructLit(si, fields) => {
-                let ops: Vec<&Expr> = fields.iter().collect();
-                let vals = self.operands(&ops);
+            ExprKind::StructLit(si, _) => {
+                let vals = self.operands(&order::operands(e));
                 let s = &self.p.structs[*si];
                 let inits: Vec<String> =
                     s.fields.iter().zip(vals).map(|((n, _), v)| format!(".{} = {}", cident(n), v)).collect();
                 format!("({}){{ {} }}", self.cty(&e.ty), inits.join(", "))
             }
-            ExprKind::ArrayLit(xs) => {
-                let ops: Vec<&Expr> = xs.iter().collect();
-                let vals = self.operands(&ops);
+            ExprKind::ArrayLit(_) => {
+                let vals = self.operands(&order::operands(e));
                 format!("({}){{ .data = {{ {} }} }}", self.cty(&e.ty), vals.join(", "))
             }
             ExprKind::ArrayRepeat(x, n) => {
@@ -967,7 +962,12 @@ impl<'a> Gen<'a> {
             self.line("}");
             return t;
         }
-        let v = self.operands(&[l, r]);
+        // C sequences `&&` / `||` itself, so their operands are never hoisted
+        let v = if matches!(op, BinOp::And | BinOp::Or) {
+            vec![self.expr(l), self.expr(r)]
+        } else {
+            self.operands(&[Operand::value(l), Operand::value(r)])
+        };
         let (a, b) = (&v[0], &v[1]);
         let k = match &l.ty {
             Type::Num(k, _) => Some(*k),
@@ -1016,7 +1016,7 @@ impl<'a> Gen<'a> {
     }
 
     fn builtin(&mut self, b: Builtin, args: &[Expr], ty: &Type) -> String {
-        let ops: Vec<&Expr> = args.iter().collect();
+        let ops: Vec<Operand> = args.iter().map(Operand::value).collect();
         let v = self.operands(&ops);
         let k = match &args[0].ty {
             Type::Num(k, _) => k.defaulted(),
@@ -1059,9 +1059,16 @@ impl<'a> Gen<'a> {
     fn method(&mut self, m: Method, r: &Expr, args: &[Expr], _ty: &Type) -> String {
         let tn = self.cty(&r.ty);
         if method_takes_ptr(m) {
-            let rp = self.addr(r);
-            let ops: Vec<&Expr> = args.iter().collect();
-            let v = self.operands(&ops);
+            let mut ops = vec![Operand { expr: r, by_addr: m.mutates() }];
+            ops.extend(args.iter().map(Operand::value));
+            // a read-only receiver changed by a later argument is copied first
+            let rp = if order::hoisted(&ops, &self.p.fns[self.fid].locals)[0] {
+                let s = self.expr(r);
+                format!("&{}", self.temp(&r.ty, Some(s)))
+            } else {
+                self.addr(r)
+            };
+            let v = self.operands(&ops[1..]);
             let mut call = |name: &str, extra: &[String]| {
                 let mut all = vec![rp.clone()];
                 all.extend(extra.iter().cloned());
@@ -1078,8 +1085,8 @@ impl<'a> Gen<'a> {
                 _ => unreachable!(),
             };
         }
-        let mut ops: Vec<&Expr> = vec![r];
-        ops.extend(args.iter());
+        let mut ops = vec![Operand::value(r)];
+        ops.extend(args.iter().map(Operand::value));
         let v = self.operands(&ops);
         match m {
             Method::Value => v[0].clone(),
@@ -1106,7 +1113,7 @@ impl<'a> Gen<'a> {
 
     fn print(&mut self, newline: bool, pieces: &[String], args: &[Expr]) -> String {
         self.uses_stdio = true;
-        let ops: Vec<&Expr> = args.iter().collect();
+        let ops: Vec<Operand> = args.iter().map(Operand::value).collect();
         let vals = self.operands(&ops);
         let mut fmt = String::new();
         let mut cargs = Vec::new();
@@ -1517,28 +1524,6 @@ fn method_takes_ptr(m: Method) -> bool {
             | Method::RbAverage
             | Method::RbClear
     )
-}
-
-fn has_effects(e: &Expr) -> bool {
-    let own = match &e.kind {
-        ExprKind::Call(..)
-        | ExprKind::Print { .. }
-        | ExprKind::Trace(..)
-        | ExprKind::Assign(..)
-        | ExprKind::Transition(..)
-        | ExprKind::Return(..)
-        | ExprKind::Break
-        | ExprKind::Continue
-        | ExprKind::Try(..) => true,
-        ExprKind::Method(m, ..) => m.mutates(),
-        _ => false,
-    };
-    if own {
-        return true;
-    }
-    let mut any = false;
-    visit_children(e, &mut |c| any |= has_effects(c));
-    any
 }
 
 fn is_zero(e: &Expr, p: &Program) -> bool {

@@ -158,7 +158,16 @@ fn verified_mutants_compile() {
             let path = dir.join("m.c");
             std::fs::write(&path, &c).unwrap();
             let out = std::process::Command::new("cc")
-                .args(["-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-Wno-type-limits", "-fsyntax-only"])
+                .args([
+                    "-std=c11",
+                    "-pedantic",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wno-type-limits",
+                    "-Wno-tautological-compare",
+                    "-fsyntax-only",
+                ])
                 .arg(&path)
                 .output()
                 .unwrap();
