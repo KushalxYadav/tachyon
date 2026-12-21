@@ -7,7 +7,7 @@ static mut SAMPLES: RingBuf<f32[V], 8> = RingBuf::new();
 static mut OVERRUNS: i32 = 0;
 static mut TICKS: i32 = 0;
 
-@realtime @stack_max(16) extern "C" fn adc_read() -> f32[V];
+@realtime @stack_max(16) @wcet_max(30) extern "C" fn adc_read() -> f32[V];
 extern "C" fn sim_irq(times: i32);
 extern "C" fn sim_task();
 

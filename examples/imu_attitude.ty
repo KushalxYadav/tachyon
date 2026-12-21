@@ -7,9 +7,9 @@ const DT: f32[s] = 2.5[ms].to[s]();          // 400 Hz
 const MAX_ACCEL: f32[m/s^2] = 4.0 * 9.81[m/s^2];
 
 // Trusted HAL entry points (implemented in C: see imu_attitude.c).
-@realtime @stack_max(32) extern "C" fn hal_accel_x() -> f32[m/s^2];
-@realtime @stack_max(32) extern "C" fn hal_accel_z() -> f32[m/s^2];
-@realtime @stack_max(32) extern "C" fn hal_gyro_y() -> f32[deg/s];
+@realtime @stack_max(32) @wcet_max(40) extern "C" fn hal_accel_x() -> f32[m/s^2];
+@realtime @stack_max(32) @wcet_max(40) extern "C" fn hal_accel_z() -> f32[m/s^2];
+@realtime @stack_max(32) @wcet_max(40) extern "C" fn hal_gyro_y() -> f32[deg/s];
 
 enum ImuFault { Saturated }
 

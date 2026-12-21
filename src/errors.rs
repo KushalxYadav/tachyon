@@ -135,7 +135,8 @@ catalog! {
          exceeds N bytes under the target's frame model. The diagnostic lists the offending\n\
          call chain with a per-function byte breakdown.",
     "E4006" => "invalid real-time attribute":
-        "@stack_max needs a positive integer byte count; @isr needs `priority = N` (1..=255),\n\
+        "@stack_max and @wcet_max need a positive integer (bytes / cycles); @isr needs\n\
+         `priority = N` (1..=255),\n\
          takes no parameters and returns `()`; @task needs `rate = X[Hz]` with a\n\
          frequency unit and a positive rate; a task takes no parameters or a single `mut`\n\
          state parameter, and returns `()`.",
@@ -170,6 +171,15 @@ catalog! {
     "E4204" => "interrupt handler called directly":
         "`@isr` functions are invoked by hardware only; calling one from code would hide its real\n\
          execution context from the race proof. Share the logic through a `@realtime` function.",
+    "E4301" => "execution time budget exceeded":
+        "The worst-case execution time of a `@wcet_max(N)` function, under the target's abstract\n\
+         cycle cost model (SPEC.md section 7.3), exceeds N cycles, or cannot be bounded at all\n\
+         (`while`/unbounded `loop`, recursion, `print`, or an extern without `@wcet_max`).\n\
+         The diagnostic breaks the worst case down into own code and callees.",
+    "E4302" => "task set not schedulable":
+        "With `--cpu-mhz`, every `@task`'s worst case is divided by its period. A total above\n\
+         100% cannot be scheduled; a task whose worst case cannot be bounded is rejected too.\n\
+         The report also shows the rate-monotonic Liu-Layland bound.",
 }
 
 /// The catalog rendered as Markdown (the source of `docs/ERRORS.md`).
@@ -187,6 +197,7 @@ pub fn markdown() -> String {
         ("E40", "Real-time verifier"),
         ("E41", "Verified finite state machines"),
         ("E42", "Interrupts and shared state"),
+        ("E43", "Execution time"),
     ];
     for (prefix, title) in groups {
         out.push_str(&format!("\n## {}\n", title));

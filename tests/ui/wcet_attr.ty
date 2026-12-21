@@ -1,0 +1,5 @@
+@wcet_max(0) //~ E4006
+fn zero() {}
+
+@wcet_max(cycles) //~ E4006
+fn named() {}

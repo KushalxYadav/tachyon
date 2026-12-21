@@ -6,16 +6,18 @@ use std::path::{Path, PathBuf};
 use crate::ast;
 use crate::diag::{Diagnostic, Diags, SourceMap};
 use crate::hir::{self, Target};
-use crate::{check, concurrency, fsm, lexer, parser, realtime};
+use crate::{check, concurrency, fsm, lexer, parser, realtime, wcet};
 
 #[derive(Clone, Debug)]
 pub struct Options {
     pub target: Target,
+    /// CPU clock in MHz; enables the task schedulability check (E4302).
+    pub cpu_mhz: Option<f64>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { target: Target::CORTEX_M }
+        Options { target: Target::CORTEX_M, cpu_mhz: None }
     }
 }
 
@@ -26,6 +28,7 @@ pub struct Analysis {
     pub diags: Diags,
     pub program: Option<hir::Program>,
     pub rt: Option<realtime::RtAnalysis>,
+    pub wcet: Option<wcet::WcetAnalysis>,
 }
 
 impl Analysis {
@@ -153,16 +156,18 @@ pub fn analyze_here(name: &str, text: &str, loader: &Loader, opts: &Options) -> 
     let (file, mods) = load_modules(name, text, loader, &mut diags);
     if diags.has_errors() {
         diags.sort();
-        return Analysis { file, diags, program: None, rt: None };
+        return Analysis { file, diags, program: None, rt: None, wcet: None };
     }
     let program = check::check_modules(&mods, &mut diags);
     let mut rt = None;
+    let mut wcet = None;
     if !diags.has_errors() {
         rt = Some(realtime::verify(&program, &opts.target, &mut diags));
+        wcet = Some(wcet::analyze(&program, &opts.target, opts.cpu_mhz, &mut diags));
         fsm::verify(&program, &mut diags);
         concurrency::verify(&program, &mut diags);
     }
     diags.sort();
     let program = if diags.has_errors() { None } else { Some(program) };
-    Analysis { file, diags, program, rt }
+    Analysis { file, diags, program, rt, wcet }
 }

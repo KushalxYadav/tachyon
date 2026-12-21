@@ -183,7 +183,7 @@ The worst-case stack depth of the call DAG rooted at a @stack_max(N) function ex
 
 ### E4006 — invalid real-time attribute
 
-@stack_max needs a positive integer byte count; @isr needs `priority = N` (1..=255), takes no parameters and returns `()`; @task needs `rate = X[Hz]` with a frequency unit and a positive rate; a task takes no parameters or a single `mut` state parameter, and returns `()`.
+@stack_max and @wcet_max need a positive integer (bytes / cycles); @isr needs `priority = N` (1..=255), takes no parameters and returns `()`; @task needs `rate = X[Hz]` with a frequency unit and a positive rate; a task takes no parameters or a single `mut` state parameter, and returns `()`.
 
 ## Verified finite state machines
 
@@ -228,3 +228,13 @@ A `static mut` cannot hold a verified fsm: an interrupt could change the state b
 ### E4204 — interrupt handler called directly
 
 `@isr` functions are invoked by hardware only; calling one from code would hide its real execution context from the race proof. Share the logic through a `@realtime` function.
+
+## Execution time
+
+### E4301 — execution time budget exceeded
+
+The worst-case execution time of a `@wcet_max(N)` function, under the target's abstract cycle cost model (SPEC.md section 7.3), exceeds N cycles, or cannot be bounded at all (`while`/unbounded `loop`, recursion, `print`, or an extern without `@wcet_max`). The diagnostic breaks the worst case down into own code and callees.
+
+### E4302 — task set not schedulable
+
+With `--cpu-mhz`, every `@task`'s worst case is divided by its period. A total above 100% cannot be scheduled; a task whose worst case cannot be bounded is rejected too. The report also shows the rate-monotonic Liu-Layland bound.

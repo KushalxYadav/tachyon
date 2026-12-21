@@ -10,6 +10,7 @@ const TARGET: f32[m] = 10.0[m];
 // The 100 Hz control task; its stack budget is proven across modules.
 @task(rate = 100[Hz])
 @stack_max(512)
+@wcet_max(1000)
 fn control(mut v: vehicle::Vehicle) {
     let mut thrust: f32[m/s^2] = 0.0[m/s^2];
     match v.mode {

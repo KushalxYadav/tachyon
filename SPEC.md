@@ -443,6 +443,45 @@ fn filter() {
   passed to it `mut`; the C output never uses `restrict`, so this stays
   well-defined).
 
+### 7.3 Execution time
+
+`tyc` estimates the worst-case execution time (WCET) of every function whose
+control flow is bounded, in abstract cycles from a per-target cost table:
+
+* sequences add; `if` and `match` take their most expensive branch, plus the
+  comparisons and branch penalties that reach it; calls add the callee's
+  worst case plus call overhead;
+* `for` loops with constant bounds and `loop(max = N)` multiply their body
+  cost (plus per-iteration overhead) by the trip count;
+* `while`, unbounded `loop`, recursion, `print`/`println` and externs
+  without a declared `@wcet_max` make the estimate unbounded.
+
+`@wcet_max(N)` on a function is a verified budget (implies `@realtime`);
+exceeding it, or being unbounded, is `E4301`, with a breakdown into own code
+and each callee (call count bound × callee worst case). On an
+`extern "C"` function, `@wcet_max(N)` *declares* its worst case.
+
+With `tyc check --cpu-mhz F`, each task's load is its worst case divided by
+its period; a task set above 100% (or a task whose worst case is unbounded)
+is `E4302`. `--wcet-report` prints cycles, time and load per function and
+compares total task utilization with the rate-monotonic Liu–Layland bound
+`n(2^(1/n) − 1)`. Interrupt handlers are listed but not counted in task
+utilization.
+
+| Operation (cycles) | `cortex-m` (M4F-like) | `host` |
+|---|---|---|
+| integer add/sub/logic/compare · multiply | 1 · 1 | 1 · 3 |
+| integer divide/remainder (total division adds a branch) | 12 + 3 | 25 + 15 |
+| `f32` add/mul · divide · compare | 1 · 14 · 3 | 4 · 12 · 3 |
+| `f64` add/mul · divide · compare | 60 · 140 · 40 (software) | 4 · 15 · 3 |
+| load · store · taken branch · call | 2 · 1 · 3 · 6 | 4 · 1 · 15 · 5 |
+| `sqrt` f32 · f64; `sin`/`cos`/`tan` f32 · f64 | 14 · 120; 120 · 300 | 15 · 20; 100 · 120 |
+| float→int cast (saturating helper, plus call) · loop iteration · `critical` entry+exit | 6 · 3 · 6 | 4 · 2 · 30 |
+
+The model ignores caches, wait states, bus contention and interrupts that
+preempt the measured code: it is a design-time budget, not a certified WCET.
+Validate tight budgets on target (cycle counter or trace).
+
 ## 8. FFI
 
 ```tachyon
@@ -479,7 +518,7 @@ writes the matching prototypes.
 
 | Command | Purpose |
 |---|---|
-| `tyc check f.ty [--target T] [--stack-report]` | run every static proof; print the stack report |
+| `tyc check f.ty [--target T] [--stack-report] [--wcet-report] [--cpu-mhz F]` | run every static proof; print the stack and execution-time reports; with a clock, check task schedulability |
 | `tyc emit-c f.ty [-o f.c] [--header f.h]` | emit the C11 translation unit (and a C header for integration) |
 | `tyc build f.ty [-o exe] [--link hal.c] [--cflag F]` | verify, emit C and compile it with the strict flags |
 | `tyc run f.ty [--link hal.c] [--trace]` | build and run on the host; `--trace` echoes `trace()` records |

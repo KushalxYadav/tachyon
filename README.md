@@ -172,6 +172,35 @@ error[E4101]: illegal transition `m -> Fly`: fsm `Mode` declares no transition F
 States can't be forged (`E4105`): fsm values come from `Fsm::new()` and change
 only through transitions; `match` must be exhaustive (`E4104`).
 
+## Execution-time budgets
+
+Every function with bounded control flow gets a worst-case cycle estimate
+from a documented cost model (Cortex-M4F-like by default). `@wcet_max(N)`
+turns it into a checked budget, and `--cpu-mhz` checks that the tasks fit:
+
+```
+error[E4301]: execution time budget exceeded: worst case 3611 cycles > @wcet_max(3000)
+ --> w.ty:8:4
+  |
+8 | fn fusion() {
+  |    ^^^^^^
+ ::: w.ty:7:1
+  |
+7 | @wcet_max(3000)
+  | --------------- budget declared here
+  |
+  = note: worst-case breakdown (cost model `cortex-m`):
+            own code                      163 cycles
+            read_imu                     3200 cycles  (up to 8 calls x 400)
+            filter                        248 cycles  (up to 8 calls x 31)
+            total 3611 > budget 3000 (over by 611)
+  = help: reduce loop trip counts, avoid f64 and division on FPU-less paths, or raise the budget
+```
+
+```bash
+./target/release/tyc check examples/drone/main.ty --wcet-report --cpu-mhz 168
+```
+
 ## Interrupts and shared state
 
 `static mut` globals can be shared between `main`, `@task`s and `@isr`
@@ -259,7 +288,7 @@ cargo build --release
 
 | Command | Purpose |
 |---|---|
-| `tyc check f.ty [--target cortex-m\|host] [--stack-report]` | run every static proof |
+| `tyc check f.ty [--target cortex-m\|host] [--stack-report] [--wcet-report] [--cpu-mhz F]` | run every static proof; stack and execution-time reports; task schedulability |
 | `tyc emit-c f.ty [-o f.c] [--header f.h]` | emit C11 (+ header for C integration) |
 | `tyc build f.ty [-o exe] [--link hal.c] [--cflag F]` | verify and compile with strict flags |
 | `tyc run f.ty [--link hal.c] [--trace]` | build and run on the host |
@@ -324,8 +353,9 @@ toolchain. Known limits, by design or not yet done:
   plain `impl` blocks without dynamic dispatch (SPEC §2.3).
 * Shared state is `static mut` with interrupt masking as the only lock, on a
   single core (SPEC §7.2). Hardware access is via `extern "C"`.
-* Real-time proofs cover recursion, loop bounds, callee trust and stack depth;
-  they do **not** compute WCET (execution time).
+* Execution time is estimated with an abstract per-target cycle model (no
+  caches, wait states or preemption): budgets are design-time checks, not a
+  certified WCET (SPEC §7.3).
 * The stack frame model is an abstract, conservative model (cross-checked
   against `-fstack-usage` on the host); certify target binaries with the
   target compiler's own stack analysis as well.

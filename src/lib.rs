@@ -19,3 +19,4 @@ pub mod lexer;
 pub mod parser;
 pub mod realtime;
 pub mod units;
+pub mod wcet;

@@ -261,6 +261,9 @@ pub struct FnAttrs {
     pub is_task: bool,
     /// `@isr(priority = N)`: an interrupt handler at priority `N` (higher preempts lower).
     pub isr_priority: Option<u32>,
+    /// `@wcet_max(N)`: fn — verified worst-case execution time budget in
+    /// cycles; extern — its declared worst case.
+    pub wcet_max: Option<(u64, Span)>,
 }
 
 /// `static mut` global state.
