@@ -342,6 +342,14 @@ cargo test
   indices are executed for every loop value; constants must equal their
   run-time value; `mut` arguments must behave like copy-in/copy-out; unit
   checking must agree with an independent model. `SOUND_CASES=N` scales them.
+* **Data races, real-time rules** (`tests/soundness.rs`): the race proof must
+  agree with fully expanded execution traces, and forbidden loops and calls
+  must be reported at every nesting depth.
+* **Stack and time bounds on target** (`tests/target.rs`): random programs run
+  on an emulated Cortex-M4F; the deepest stack write and the instructions
+  executed must stay within the proven bounds. Stack depth is also measured on
+  the host. Needs `gcc-arm-none-eabi`, `libnewlib-arm-none-eabi` and
+  `qemu-system-arm`, and is skipped without them.
 * **Stack model check**: every example and run test is compiled with
   `-fstack-usage` (GCC, and Clang when present); the model must dominate.
 * **Robustness**: deterministic mutation fuzzing of the whole corpus (no

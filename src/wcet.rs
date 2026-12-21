@@ -27,12 +27,18 @@ pub struct CostModel {
     pub int_op: u64,
     pub int_mul: u64,
     pub int_div: u64,
+    /// 64-bit integers: add/logic/compare, multiply, shift; divide.
+    pub i64_op: u64,
+    pub i64_div: u64,
     pub f32_op: u64,
     pub f32_div: u64,
     pub f32_cmp: u64,
-    pub f64_op: u64,
+    pub f32_rem: u64,
+    pub f64_add: u64,
+    pub f64_mul: u64,
     pub f64_div: u64,
     pub f64_cmp: u64,
+    pub f64_rem: u64,
     pub load: u64,
     pub store: u64,
     pub branch: u64,
@@ -41,7 +47,15 @@ pub struct CostModel {
     pub sqrt64: u64,
     pub trig32: u64,
     pub trig64: u64,
+    pub atan32: u64,
+    pub atan64: u64,
+    /// float to 32-bit / 64-bit integer (saturating helper).
     pub f2i: u64,
+    pub f2i64: u64,
+    /// Conversions with a 64-bit integer or `f64` on either side.
+    pub conv64: u64,
+    /// Bytes moved per load/store pair when copying aggregates.
+    pub word: u64,
     pub loop_overhead: u64,
     pub critical: u64,
 }
@@ -49,26 +63,39 @@ pub struct CostModel {
 impl CostModel {
     /// Cortex-M4F-like: single-precision FPU, `f64` in software, iterative
     /// integer divide, 3-cycle pipeline refill on taken branches.
+    ///
+    /// Library costs are 1.5 times the worst instruction count measured on
+    /// newlib and libgcc over ordinary, huge, tiny and subnormal operands.
     pub const CORTEX_M: CostModel = CostModel {
         name: "cortex-m",
         int_op: 1,
         int_mul: 1,
         int_div: 12,
+        i64_op: 12,
+        i64_div: 160,
         f32_op: 1,
         f32_div: 14,
         f32_cmp: 3,
-        f64_op: 60,
-        f64_div: 140,
-        f64_cmp: 40,
+        f32_rem: 2800,
+        f64_add: 160,
+        f64_mul: 1000,
+        f64_div: 1450,
+        f64_cmp: 90,
+        f64_rem: 35_000,
         load: 2,
         store: 1,
         branch: 3,
         call: 6,
-        sqrt32: 14,
-        sqrt64: 120,
-        trig32: 120,
-        trig64: 300,
-        f2i: 6,
+        sqrt32: 50,
+        sqrt64: 1900,
+        trig32: 3000,
+        trig64: 20_000,
+        atan32: 200,
+        atan64: 4800,
+        f2i: 400,
+        f2i64: 1100,
+        conv64: 80,
+        word: 4,
         loop_overhead: 3,
         critical: 6,
     };
@@ -79,21 +106,31 @@ impl CostModel {
         int_op: 1,
         int_mul: 3,
         int_div: 25,
+        i64_op: 3,
+        i64_div: 40,
         f32_op: 4,
         f32_div: 12,
         f32_cmp: 3,
-        f64_op: 4,
+        f32_rem: 1500,
+        f64_add: 4,
+        f64_mul: 4,
         f64_div: 15,
         f64_cmp: 3,
+        f64_rem: 12_000,
         load: 4,
         store: 1,
         branch: 15,
         call: 5,
         sqrt32: 15,
         sqrt64: 20,
-        trig32: 100,
-        trig64: 120,
-        f2i: 4,
+        trig32: 200,
+        trig64: 600,
+        atan32: 200,
+        atan64: 600,
+        f2i: 12,
+        f2i64: 12,
+        conv64: 5,
+        word: 8,
         loop_overhead: 2,
         critical: 30,
     };
@@ -111,14 +148,21 @@ impl CostModel {
         let cmp = op.is_comparison();
         match k {
             NumKind::F32 => match op {
-                BinOp::Div | BinOp::Rem => self.f32_div,
+                BinOp::Div => self.f32_div,
+                BinOp::Rem => self.f32_rem,
                 _ if cmp => self.f32_cmp,
                 _ => self.f32_op,
             },
             NumKind::F64 => match op {
-                BinOp::Div | BinOp::Rem => self.f64_div,
+                BinOp::Div => self.f64_div,
+                BinOp::Rem => self.f64_rem,
+                BinOp::Mul => self.f64_mul,
                 _ if cmp => self.f64_cmp,
-                _ => self.f64_op,
+                _ => self.f64_add,
+            },
+            NumKind::I64 | NumKind::U64 => match op {
+                BinOp::Div | BinOp::Rem => self.i64_div + self.branch,
+                _ => self.i64_op,
             },
             _ => match op {
                 BinOp::Mul => self.int_mul,
@@ -165,6 +209,7 @@ enum State {
 
 struct Est<'a> {
     prog: &'a Program,
+    target: &'a Target,
     m: CostModel,
     out: Vec<FnWcet>,
     state: Vec<State>,
@@ -175,6 +220,8 @@ struct Walk<'e, 'a> {
     est: &'e mut Est<'a>,
     /// Charge callees' worst cases (false: own code only).
     callees: bool,
+    target: &'a Target,
+    locals: &'a [Local],
     mult: u64,
     calls: BTreeMap<usize, u64>,
     unbounded: Option<(Span, String)>,
@@ -198,12 +245,50 @@ impl<'e, 'a> Walk<'e, 'a> {
     fn all(&mut self, xs: &[Expr]) -> Option<u64> {
         let mut c = Some(0);
         for x in xs {
-            c = add(c, self.expr(x));
+            c = add(c, self.value(x));
         }
         c
     }
 
+    /// Cost of moving a value of type `t` in memory; scalars live in registers.
+    fn copy(&self, t: &Type) -> u64 {
+        if !t.is_aggregate() {
+            return 0;
+        }
+        let m = &self.est.m;
+        let words = self.est.prog.layout(t, self.target).0.div_ceil(m.word);
+        // past a few words the compiler calls `memcpy`
+        words * (m.load + m.store) + if words > 8 { m.call + 2 * m.branch + 8 } else { 0 }
+    }
+
+    /// Evaluate `e` and hand its value on: an aggregate is copied.
+    fn value(&mut self, e: &Expr) -> Option<u64> {
+        add(self.expr(e), Some(self.copy(&e.ty)))
+    }
+
+    /// Evaluate the base of a field, element or method access in place;
+    /// a base that is not a place is materialised first.
+    fn base(&mut self, e: &Expr) -> Option<u64> {
+        match e.kind {
+            ExprKind::Local(_) | ExprKind::Field(..) | ExprKind::Index(..) => self.expr(e),
+            ExprKind::Static(_) => Some(self.est.m.load),
+            _ => self.value(e),
+        }
+    }
+
     fn expr(&mut self, e: &Expr) -> Option<u64> {
+        // operands spilled into temporaries to keep their order
+        let ops = crate::order::operands(e);
+        let mut spill = 0;
+        for (o, h) in ops.iter().zip(crate::order::hoisted(&ops, self.locals)) {
+            if h {
+                spill += self.est.m.store + self.est.m.load + self.copy(&o.expr.ty);
+            }
+        }
+        add(self.node(e), Some(spill))
+    }
+
+    fn node(&mut self, e: &Expr) -> Option<u64> {
         let m = self.est.m.clone();
         match &e.kind {
             ExprKind::Int(_)
@@ -215,12 +300,12 @@ impl<'e, 'a> Walk<'e, 'a> {
             | ExprKind::EnumVariant(..)
             | ExprKind::FsmState(..)
             | ExprKind::FsmNew(_)
-            | ExprKind::None
-            | ExprKind::RingNew
             | ExprKind::Error => Some(0),
+            // the whole object is zero-filled
+            ExprKind::None | ExprKind::RingNew => Some(self.copy(&e.ty)),
             ExprKind::Static(_) => Some(m.load),
-            ExprKind::Field(b, _) => add(self.expr(b), Some(m.load)),
-            ExprKind::Index(b, i) => add(add(self.expr(b), self.expr(i)), Some(m.load + m.int_op)),
+            ExprKind::Field(b, _) => add(self.base(b), Some(m.load)),
+            ExprKind::Index(b, i) => add(add(self.base(b), self.expr(i)), Some(m.load + m.int_op)),
             ExprKind::Unary(op, x) => {
                 let c = match (op, &x.ty) {
                     (UnOp::Neg, Type::Num(k, _)) => m.arith(BinOp::Sub, *k),
@@ -235,11 +320,13 @@ impl<'e, 'a> Walk<'e, 'a> {
                 };
                 add(add(self.expr(l), self.expr(r)), Some(c))
             }
-            ExprKind::Assign(p, v) => add(add(self.expr(v), self.expr(p)), Some(m.store)),
+            ExprKind::Assign(p, v) => add(add(self.value(v), self.expr(p)), Some(m.store)),
             ExprKind::Transition(p, ..) => add(self.expr(p), Some(m.store)),
             ExprKind::Call(fid, args) => {
-                let a: Vec<Expr> = args.iter().map(|x| x.expr.clone()).collect();
-                let c = add(self.all(&a), Some(m.call + a.len() as u64));
+                let mut c = Some(m.call + args.len() as u64);
+                for a in args {
+                    c = add(c, if a.mutable { self.expr(&a.expr) } else { self.value(&a.expr) });
+                }
                 *self.calls.entry(*fid).or_insert(0) += self.mult;
                 if !self.callees {
                     return c;
@@ -279,18 +366,25 @@ impl<'e, 'a> Walk<'e, 'a> {
                     }
                     Builtin::Atan2 => {
                         if f64 {
-                            m.trig64 + m.f64_div
+                            m.atan64
                         } else {
-                            m.trig32 + m.f32_div
+                            m.atan32
                         }
                     }
                 };
                 add(self.all(args), Some(c + m.call))
             }
             ExprKind::Print { .. } => self.unbounded(e.span, "`print`/`println` has no bounded execution time"),
-            ExprKind::Trace(_, x) => add(self.expr(x), Some(m.call + 4 * m.store)),
+            ExprKind::Trace(_, x) => add(self.expr(x), Some(m.call + m.conv64 + 2 * m.load + 4 * m.store)),
             ExprKind::Method(meth, r, args) => {
-                let base = add(self.expr(r), self.all(args));
+                let mut base = add(self.base(r), self.all(args));
+                // helpers take the receiver of `unwrap_or` and every element by
+                // value, and return their result by value
+                let mut moved = self.copy(&e.ty) + args.iter().map(|a| self.copy(&a.ty)).sum::<u64>();
+                if matches!(meth, Method::OptUnwrapOr | Method::ResUnwrapOr) {
+                    moved += self.copy(&r.ty);
+                }
+                base = add(base, Some(moved));
                 let elem_op = match &r.ty {
                     Type::RingBuf(t, _) => m.arith(BinOp::Add, Self::kind_of(t)),
                     _ => m.int_op,
@@ -309,7 +403,11 @@ impl<'e, 'a> Walk<'e, 'a> {
                     Method::RbGet | Method::RbLatest => m.call + m.branch + m.int_div + 2 * m.load,
                     Method::RbPush => m.call + m.branch + m.int_div + 2 * m.load + 2 * m.store,
                     Method::RbAverage => {
-                        m.call + m.branch + cap * (elem_op + m.int_div + m.load + m.loop_overhead) + m.f32_div
+                        let div = match &r.ty {
+                            Type::RingBuf(t, _) => m.arith(BinOp::Div, Self::kind_of(t)),
+                            _ => 0,
+                        };
+                        m.call + m.branch + cap * (elem_op + m.int_div + 2 * m.load + m.loop_overhead) + m.conv64 + div
                     }
                 };
                 add(base, Some(c))
@@ -317,14 +415,27 @@ impl<'e, 'a> Walk<'e, 'a> {
             ExprKind::Convert(x, _) => add(self.expr(x), Some(m.arith(BinOp::Mul, Self::kind_of(&e.ty)))),
             ExprKind::Cast(x) => {
                 let c = match (&x.ty, &e.ty) {
-                    (Type::Num(fk, _), Type::Num(tk, _)) if fk.is_float() && tk.is_int() => m.f2i + m.call,
-                    _ => m.int_op,
+                    (Type::Num(fk, _), Type::Num(tk, _)) if fk.is_float() && tk.is_int() => {
+                        m.call + if tk.defaulted().size() == 8 { m.f2i64 } else { m.f2i }
+                    }
+                    (Type::Num(fk, _), Type::Num(tk, _))
+                        if (fk.is_float() || tk.is_float())
+                            && fk.defaulted().size().max(tk.defaulted().size()) == 8 =>
+                    {
+                        m.conv64
+                    }
+                    _ => 2 * m.int_op,
                 };
                 add(self.expr(x), Some(c))
             }
             ExprKind::StructLit(_, xs) | ExprKind::ArrayLit(xs) => add(self.all(xs), Some(xs.len() as u64 * m.store)),
-            ExprKind::ArrayRepeat(x, n) => add(self.expr(x), Some(n * (m.store + m.loop_overhead))),
-            ExprKind::Some(x) | ExprKind::Ok(x) | ExprKind::Err(x) => add(self.expr(x), Some(2 * m.store)),
+            ExprKind::ArrayRepeat(x, n) => {
+                let each = m.store + self.copy(&x.ty) + m.loop_overhead;
+                add(self.value(x), Some(n.saturating_mul(each)))
+            }
+            ExprKind::Some(x) | ExprKind::Ok(x) | ExprKind::Err(x) => {
+                add(self.value(x), Some(2 * m.store + self.copy(&e.ty)))
+            }
             ExprKind::If(c, t, els) => {
                 let cc = self.expr(c);
                 let tc = self.block(t);
@@ -339,7 +450,8 @@ impl<'e, 'a> Walk<'e, 'a> {
                 add(add(cc, worst), Some(m.branch))
             }
             ExprKind::Match(s, arms) => {
-                let sc = self.expr(s);
+                // the scrutinee is copied to a temporary, its payload to bindings
+                let sc = add(self.value(s), Some(self.copy(&s.ty)));
                 let mut worst = Some(0u64);
                 let mut tests = 0u64;
                 for a in arms {
@@ -353,10 +465,12 @@ impl<'e, 'a> Walk<'e, 'a> {
                 add(sc, worst)
             }
             ExprKind::Block(b) => self.block(b),
-            ExprKind::Try(x) => add(self.expr(x), Some(m.load + m.branch)),
+            ExprKind::Try(x) => {
+                add(self.value(x), Some(self.copy(&x.ty) + m.load + m.branch)) // may return it
+            }
             ExprKind::Return(v) => {
                 let c = match v {
-                    Some(v) => self.expr(v),
+                    Some(v) => self.value(v),
                     None => Some(0),
                 };
                 add(c, Some(m.branch))
@@ -370,7 +484,7 @@ impl<'e, 'a> Walk<'e, 'a> {
         let mut c = Some(0u64);
         for s in &b.stmts {
             let sc = match s {
-                Stmt::Let(_, e) => add(self.expr(e), Some(m.store)),
+                Stmt::Let(_, e) => add(self.value(e), Some(m.store)),
                 Stmt::Expr(e) => self.expr(e),
                 Stmt::While { span, .. } => self.unbounded(*span, "`while` loop has no compile-time iteration bound"),
                 Stmt::For { start, end, body, const_bounds, span, .. } => {
@@ -400,7 +514,7 @@ impl<'e, 'a> Walk<'e, 'a> {
             c = add(c, sc);
         }
         if let Some(t) = &b.tail {
-            c = add(c, self.expr(t));
+            c = add(c, self.value(t));
         }
         c
     }
@@ -413,7 +527,7 @@ impl<'a> Est<'a> {
             State::Busy => return None, // recursion
             State::Todo => {}
         }
-        let prog = self.prog;
+        let (prog, target) = (self.prog, self.target);
         let f = &prog.fns[fid];
         if f.is_extern {
             self.state[fid] = State::Done;
@@ -428,10 +542,26 @@ impl<'a> Est<'a> {
         self.state[fid] = State::Busy;
         let (cycles, own, calls, unbounded) = match &f.body {
             Some(b) => {
-                let mut w = Walk { est: self, callees: true, mult: 1, calls: BTreeMap::new(), unbounded: None };
+                let mut w = Walk {
+                    est: self,
+                    callees: true,
+                    target,
+                    locals: &f.locals,
+                    mult: 1,
+                    calls: BTreeMap::new(),
+                    unbounded: None,
+                };
                 let cycles = w.block(b);
                 let (calls, unbounded) = (std::mem::take(&mut w.calls), w.unbounded.take());
-                let mut w2 = Walk { est: self, callees: false, mult: 1, calls: BTreeMap::new(), unbounded: None };
+                let mut w2 = Walk {
+                    est: self,
+                    callees: false,
+                    target,
+                    locals: &f.locals,
+                    mult: 1,
+                    calls: BTreeMap::new(),
+                    unbounded: None,
+                };
                 let own = w2.block(b);
                 (cycles, own, calls, unbounded)
             }
@@ -446,8 +576,13 @@ impl<'a> Est<'a> {
 
 pub fn analyze(prog: &Program, target: &Target, cpu_mhz: Option<f64>, diags: &mut Diags) -> WcetAnalysis {
     let n = prog.fns.len();
-    let mut est =
-        Est { prog, m: CostModel::for_target(target), out: vec![FnWcet::default(); n], state: vec![State::Todo; n] };
+    let mut est = Est {
+        prog,
+        target,
+        m: CostModel::for_target(target),
+        out: vec![FnWcet::default(); n],
+        state: vec![State::Todo; n],
+    };
     for fid in 0..n {
         est.wcet(fid);
     }

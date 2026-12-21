@@ -325,14 +325,6 @@ impl Builtin {
             _ => return None,
         })
     }
-
-    /// Stack cost (bytes) charged by the frame model for library calls.
-    pub fn stack_cost(self) -> u64 {
-        match self {
-            Builtin::Sin | Builtin::Cos | Builtin::Tan | Builtin::Atan2 => 32,
-            _ => 0,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -513,16 +505,106 @@ pub struct Target {
     /// Worst-case padding a compiler may add to realign the stack for wide
     /// vector stores (e.g. AVX-512 realigns frames to 64 bytes).
     pub realign_slack: u64,
+    /// Stack used below the calling frame by each class of library call.
+    pub soft_stack: u64,
+    pub math_stack: u64,
+    pub trig32_stack: u64,
+    pub trig64_stack: u64,
+}
+
+/// Library routine the C compiler may call to evaluate one operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibCall {
+    None,
+    /// `f64` arithmetic, 64-bit division and conversions: libgcc on Cortex-M,
+    /// plain instructions on a 64-bit host.
+    Soft,
+    /// `sqrt`, `atan2`, `fmod`.
+    Math,
+    /// `sin` / `cos` / `tan`, whose argument reduction needs a large frame.
+    Trig32,
+    Trig64,
+}
+
+/// The library call needed by the node `e` itself, not by its operands.
+pub fn lib_call(e: &Expr) -> LibCall {
+    let kind = |t: &Type| match t {
+        Type::Num(k, _) => Some(k.defaulted()),
+        _ => None,
+    };
+    let is_f64 = |t: &Type| kind(t) == Some(NumKind::F64);
+    let is_float = |t: &Type| kind(t).is_some_and(|k| k.is_float());
+    let wide_int = |t: &Type| kind(t).is_some_and(|k| k.is_int() && k.size() == 8);
+    let soft = |yes: bool| if yes { LibCall::Soft } else { LibCall::None };
+    match &e.kind {
+        ExprKind::Binary(op, l, _) => match op {
+            BinOp::And | BinOp::Or => LibCall::None,
+            BinOp::Rem if is_float(&l.ty) => LibCall::Math,
+            BinOp::Div | BinOp::Rem => soft(is_f64(&l.ty) || wide_int(&l.ty)),
+            _ => soft(is_f64(&l.ty)),
+        },
+        ExprKind::Convert(..) => soft(is_f64(&e.ty)),
+        ExprKind::Cast(x) => {
+            // float -> int goes through a `double` helper
+            let to_int = is_float(&x.ty) && !is_float(&e.ty);
+            let from_wide = wide_int(&x.ty) && is_float(&e.ty);
+            soft(to_int || from_wide || is_f64(&x.ty) != is_f64(&e.ty))
+        }
+        ExprKind::Trace(..) => LibCall::Soft, // records a `double`
+        ExprKind::Method(Method::RbAverage, r, _) => soft(matches!(&r.ty, Type::RingBuf(t, _) if is_f64(t))),
+        ExprKind::Builtin(b, args) => {
+            let wide = args.first().is_some_and(|a| is_f64(&a.ty));
+            match b {
+                Builtin::Sin | Builtin::Cos | Builtin::Tan if wide => LibCall::Trig64,
+                Builtin::Sin | Builtin::Cos | Builtin::Tan => LibCall::Trig32,
+                Builtin::Sqrt | Builtin::Atan2 => LibCall::Math,
+                Builtin::Abs => LibCall::None,
+                Builtin::Min | Builtin::Max | Builtin::Clamp => soft(wide),
+            }
+        }
+        _ => LibCall::None,
+    }
 }
 
 impl Target {
     /// AAPCS: worst-case prologue `push {r4-r11, lr}` (36 B) rounded to 8.
-    pub const CORTEX_M: Target =
-        Target { name: "cortex-m", ptr_size: 4, frame_overhead: 40, stack_align: 8, realign_slack: 0 };
+    ///
+    /// Library costs are measured on newlib and libgcc (`tests/target.rs`) and
+    /// rounded up; `sinf` alone needs about 480 B to reduce large arguments.
+    pub const CORTEX_M: Target = Target {
+        name: "cortex-m",
+        ptr_size: 4,
+        frame_overhead: 40,
+        stack_align: 8,
+        realign_slack: 0,
+        soft_stack: 96,
+        math_stack: 128,
+        trig32_stack: 512,
+        trig64_stack: 896,
+    };
     /// SysV x86-64 / AAPCS64: return address + all callee-saved GPRs; frames may
     /// be realigned to 64 bytes for AVX-512 stores (x86-64-v4).
-    pub const HOST: Target =
-        Target { name: "host", ptr_size: 8, frame_overhead: 64, stack_align: 64, realign_slack: 64 };
+    pub const HOST: Target = Target {
+        name: "host",
+        ptr_size: 8,
+        frame_overhead: 64,
+        stack_align: 64,
+        realign_slack: 64,
+        soft_stack: 0,
+        math_stack: 256,
+        trig32_stack: 256,
+        trig64_stack: 256,
+    };
+
+    pub fn lib_stack(&self, c: LibCall) -> u64 {
+        match c {
+            LibCall::None => 0,
+            LibCall::Soft => self.soft_stack,
+            LibCall::Math => self.math_stack,
+            LibCall::Trig32 => self.trig32_stack,
+            LibCall::Trig64 => self.trig64_stack,
+        }
+    }
 
     pub fn from_name(s: &str) -> Option<Target> {
         match s {
@@ -769,6 +851,9 @@ pub fn visit_children<'e>(e: &'e Expr, f: &mut dyn FnMut(&'e Expr)) {
     }
 }
 
+/// Visits the expressions of `b` and of its nested blocks. This drops the
+/// statements themselves: an analysis of loops or `critical` must walk blocks
+/// on its own.
 pub fn visit_block<'e>(b: &'e Block, f: &mut dyn FnMut(&'e Expr)) {
     for s in &b.stmts {
         match s {

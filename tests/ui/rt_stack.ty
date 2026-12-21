@@ -32,8 +32,28 @@ fn unknown_cost() -> f32 { //~ E4005
 }
 
 @task(rate = 400[Hz])
-@stack_max(64)
+@stack_max(160)                 // `trace` converts to f64: a library call
 fn tick() {
     let x = 1.0[m];
     trace("x", x);
+}
+
+// By-value arguments of an extern are pushed by the caller.
+@realtime @stack_max(64) extern "C" fn sink(b: Big);
+
+@stack_max(200)
+fn passes_by_value(mut b: Big) { //~ E4005
+    sink(b);
+}
+
+// Aggregate literals occupy the frame even when they are never named.
+@stack_max(300)
+fn literals(mut b: Big) { //~ E4005
+    b = Big { samples: [b.samples[0]; 32] };
+}
+
+// `sin` needs a large frame to reduce big arguments.
+@stack_max(256)
+fn uses_sin(x: f32[rad]) -> f32 { //~ E4005
+    return sin(x);
 }

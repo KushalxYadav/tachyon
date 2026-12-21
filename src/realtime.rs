@@ -26,8 +26,8 @@ pub struct Frame {
     pub overhead: u64,
     /// Frame size after alignment.
     pub total: u64,
-    /// Largest builtin library cost charged at a call from this frame.
-    pub builtin_cost: u64,
+    /// Largest stack use of a library call made from this frame.
+    pub lib_cost: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -55,7 +55,8 @@ fn is_rt(f: &FnDef) -> bool {
 struct Collect<'a> {
     calls: Vec<CallSite>,
     prints: Vec<Span>,
-    builtin_cost: u64,
+    lib_cost: u64,
+    target: &'a Target,
     temps: Vec<Type>,
     loops: Vec<(Span, &'static str)>,
     prog: &'a Program,
@@ -71,8 +72,18 @@ impl<'a> Collect<'a> {
                 self.temps.push(o.expr.ty.clone());
             }
         }
+        self.lib_cost = self.lib_cost.max(self.target.lib_stack(lib_call(e)));
         match &e.kind {
-            ExprKind::Call(fid, _) => {
+            ExprKind::Call(fid, args) => {
+                // By-value arguments are pushed by the caller. A Tachyon callee
+                // counts them as its parameters; an extern's declared budget
+                // covers only its own frame.
+                if self.prog.fns[*fid].is_extern {
+                    let words = args.len() > 4;
+                    for a in args.iter().filter(|a| !a.mutable && (words || a.expr.ty.is_aggregate())) {
+                        self.temps.push(a.expr.ty.clone());
+                    }
+                }
                 self.calls.push(CallSite { callee: *fid, span: e.span });
                 // aggregate results are materialised in the caller's frame
                 if e.ty.is_aggregate() {
@@ -80,7 +91,15 @@ impl<'a> Collect<'a> {
                 }
             }
             ExprKind::Print { .. } => self.prints.push(e.span),
-            ExprKind::Builtin(b, _) => self.builtin_cost = self.builtin_cost.max(b.stack_cost()),
+            // helpers take and return aggregates by value
+            ExprKind::Method(m, r, _) => {
+                if e.ty.is_aggregate() {
+                    self.temps.push(e.ty.clone());
+                }
+                if matches!(m, Method::OptUnwrapOr | Method::ResUnwrapOr) {
+                    self.temps.push(r.ty.clone());
+                }
+            }
             ExprKind::Match(s, _) => {
                 self.temps.push(s.ty.clone());
                 if !matches!(e.ty, Type::Void | Type::Never) {
@@ -89,10 +108,31 @@ impl<'a> Collect<'a> {
             }
             ExprKind::If(..) if !matches!(e.ty, Type::Void | Type::Never) => self.temps.push(e.ty.clone()),
             ExprKind::Try(x) => self.temps.push(x.ty.clone()),
-            ExprKind::ArrayRepeat(..) => self.temps.push(Type::num(NumKind::U32)),
+            // an aggregate literal is an object in the frame of its own
+            ExprKind::ArrayRepeat(x, _) => {
+                self.temps.extend([Type::num(NumKind::U32), x.ty.clone(), e.ty.clone()]);
+            }
+            ExprKind::StructLit(..)
+            | ExprKind::ArrayLit(_)
+            | ExprKind::RingNew
+            | ExprKind::Some(_)
+            | ExprKind::None
+            | ExprKind::Ok(_)
+            | ExprKind::Err(_) => self.temps.push(e.ty.clone()),
             _ => {}
         }
-        visit_children(e, &mut |c| self.expr(c));
+        match &e.kind {
+            // nested blocks have loops and critical sections of their own
+            ExprKind::If(c, t, els) => {
+                self.expr(c);
+                self.block(t);
+                if let Some(x) = els {
+                    self.expr(x);
+                }
+            }
+            ExprKind::Block(b) => self.block(b),
+            _ => visit_children(e, &mut |c| self.expr(c)),
+        }
     }
 
     fn block(&mut self, b: &Block) {
@@ -130,7 +170,6 @@ impl<'a> Collect<'a> {
         if let Some(t) = &b.tail {
             self.expr(t);
         }
-        let _ = self.prog;
     }
 }
 
@@ -223,7 +262,8 @@ pub fn verify(prog: &Program, target: &Target, diags: &mut Diags) -> RtAnalysis 
         let mut c = Collect {
             calls: Vec::new(),
             prints: Vec::new(),
-            builtin_cost: 0,
+            lib_cost: 0,
+            target,
             temps: Vec::new(),
             loops: Vec::new(),
             prog,
@@ -231,7 +271,7 @@ pub fn verify(prog: &Program, target: &Target, diags: &mut Diags) -> RtAnalysis 
         };
         c.block(body);
         calls[fid] = c.calls.clone();
-        frames[fid] = frame_of(prog, f, &c.temps, c.builtin_cost, target);
+        frames[fid] = frame_of(prog, f, &c.temps, c.lib_cost, target);
         per_fn[fid] = Some(c);
     }
 
@@ -380,7 +420,7 @@ pub fn verify(prog: &Program, target: &Target, diags: &mut Diags) -> RtAnalysis 
                     }
                 }
                 if acc < w {
-                    let _ = writeln!(chain, "  -> {:<24} {:>5} B  (math library call)", "<builtin>", w - acc);
+                    let _ = writeln!(chain, "  -> {:<24} {:>5} B  (library call)", "<library>", w - acc);
                 }
                 let _ = write!(chain, "  total {} B > budget {} B (over by {} B)", w, max, w - max);
                 diags.push(
@@ -499,7 +539,7 @@ fn worst(
         return Some((frames[f].total, vec![f])); // recursion: reported separately
     }
     path.push(f);
-    let mut best: Option<(u64, Vec<usize>)> = Some((frames[f].builtin_cost, Vec::new()));
+    let mut best: Option<(u64, Vec<usize>)> = Some((frames[f].lib_cost, Vec::new()));
     for c in &calls[f] {
         if path.contains(&c.callee) {
             continue;
@@ -527,7 +567,7 @@ fn worst(
     r
 }
 
-fn frame_of(prog: &Program, f: &FnDef, temps: &[Type], builtin_cost: u64, target: &Target) -> Frame {
+fn frame_of(prog: &Program, f: &FnDef, temps: &[Type], lib_cost: u64, target: &Target) -> Frame {
     let mut off = target.frame_overhead;
     let mut params = 0;
     let mut locals = 0;
@@ -555,7 +595,7 @@ fn frame_of(prog: &Program, f: &FnDef, temps: &[Type], builtin_cost: u64, target
         tmp += slot(&mut off, s, a);
     }
     let total = align_up(off + target.realign_slack, target.stack_align);
-    Frame { params, locals, temps: tmp, overhead: target.frame_overhead + (total - off), total, builtin_cost }
+    Frame { params, locals, temps: tmp, overhead: target.frame_overhead + (total - off), total, lib_cost }
 }
 
 /// Human-readable stack report for `tyc check --stack-report`.
