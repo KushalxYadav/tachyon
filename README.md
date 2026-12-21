@@ -340,6 +340,10 @@ cargo test
   `match`, `?`, shadowing, aggregates and calls must print what a reference
   interpreter computes, under GCC, Clang and the sanitizers; untyped literals
   must take the type of their context. `PROGRAM_CASES=N` scales both.
+* **Arithmetic** (`tests/numeric.rs`): random expressions over all ten numeric
+  types, casts, built-ins and unit conversions must match IEEE and
+  two's-complement arithmetic bit for bit, on the host and on an emulated
+  Cortex-M4F, with and without fused multiply-add. `NUMERIC_CASES=N`.
 * **FSM soundness** (`tests/fsm_soundness.rs`): random programs the verifier
   accepts are executed and must never make an undeclared transition.
 * **Bounds, constants, exclusivity, units** (`tests/soundness.rs`): accepted

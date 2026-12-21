@@ -20,6 +20,8 @@ use tachyon::codegen::{generate, CodegenOptions};
 use tachyon::driver::{analyze, Options};
 use tachyon::hir::Target;
 
+mod common;
+
 struct Rng(u64);
 impl Rng {
     fn below(&mut self, n: usize) -> usize {
@@ -521,20 +523,7 @@ __attribute__((noinline)) static void measure(thunk t) {
 ",
     );
     s.push_str(if arm {
-        "static void put(const char *s) { register int r0 __asm(\"r0\") = 4; register const char *r1 __asm(\"r1\") = s;
-    __asm volatile(\"bkpt 0xab\" : \"+r\"(r0) : \"r\"(r1) : \"memory\"); }
-static void num(uint32_t v) { char b[12]; int i = 11; b[i] = 0; do b[--i] = (char)('0' + v % 10); while (v /= 10); put(b + i); put(\" \"); }
-static void quit(void) { register int r0 __asm(\"r0\") = 0x18; register int r1 __asm(\"r1\") = 0x20026;
-    __asm volatile(\"bkpt 0xab\" :: \"r\"(r0), \"r\"(r1)); for (;;) { } }
-static void fault(void) { put(\"FAULT\\n\"); quit(); }
-extern uint32_t _estack, _sidata, _sdata, _edata, _sbss, _ebss;
-int main(void);
-void Reset(void) { *(volatile uint32_t *)0xE000ED88 |= 0xFu << 20; __asm volatile(\"dsb\\nisb\");
-    for (volatile uint32_t *s = &_sidata, *d = &_sdata; d < &_edata;) *d++ = *s++;
-    for (volatile uint32_t *d = &_sbss; d < &_ebss;) *d++ = 0;
-    ((volatile uint32_t *)0xE000E010)[1] = 0xFFFFFF; ((volatile uint32_t *)0xE000E010)[0] = 5; main(); quit(); }
-__attribute__((section(\".vec\"), used)) void *const vectors[] = { &_estack, Reset, fault, fault, fault, fault, fault };
-"
+        common::CORTEX_M_RUNTIME
     } else {
         "#include <stdio.h>\nstatic void num(uint32_t v) { printf(\"%u \", (unsigned)v); }\nstatic void put(const char *s) { fputs(s, stdout); }\n"
     });
@@ -548,45 +537,21 @@ __attribute__((section(\".vec\"), used)) void *const vectors[] = { &_estack, Res
     s
 }
 
-const LINKER_SCRIPT: &str = "
-MEMORY { F (rx) : ORIGIN = 0, LENGTH = 4M  R (rwx) : ORIGIN = 0x20000000, LENGTH = 4M }
-_estack = 0x20400000;
-SECTIONS {
- .text : { KEEP(*(.vec)) *(.text*) *(.rodata*) } > F
- .ARM.exidx : { *(.ARM.exidx*) } > F
- .data : ALIGN(4) { _sdata = .; *(.data*) . = ALIGN(4); _edata = .; } > R AT> F
- _sidata = LOADADDR(.data);
- .bss : ALIGN(4) { _sbss = .; *(.bss*) *(COMMON) . = ALIGN(4); _ebss = .; end = .; } > R
-}
-";
-
 /// One SysTick tick is 40 ns; at 2^6 ns per instruction it is 0.625 instructions.
 const ICOUNT: &str = "shift=6,sleep=off";
 
 fn measure(dir: &Path, c: &str, arm: bool, opt: &str) -> Vec<(usize, u64, u64)> {
-    let src = dir.join("t.c");
-    let exe = dir.join("t.elf");
-    std::fs::write(&src, c).unwrap();
-    let mut cc = Command::new(if arm { "arm-none-eabi-gcc" } else { "cc" });
-    cc.args(["-std=gnu11", opt, "-w", "-DTY_HOST"]);
-    if arm {
-        std::fs::write(dir.join("t.ld"), LINKER_SCRIPT).unwrap();
-        cc.args(["-mcpu=cortex-m4", "-mthumb", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard", "-nostartfiles"]);
-        cc.args(["--specs=nosys.specs", "-T"]).arg(dir.join("t.ld"));
-    }
-    let out = cc.arg(&src).args(["-lm", "-o"]).arg(&exe).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let run = if arm {
-        Command::new("qemu-system-arm")
-            .args(["-M", "mps2-an386", "-nographic", "-monitor", "none", "-serial", "none", "-icount", ICOUNT])
-            .args(["-semihosting-config", "enable=on,target=native", "-kernel"])
-            .arg(&exe)
-            .output()
-            .unwrap()
+    let flags = ["-std=gnu11", opt, "-w", "-DTY_HOST"];
+    let text = if arm {
+        common::run_on_cortex_m(dir, c, &flags, &["-icount", ICOUNT])
     } else {
-        Command::new(&exe).output().unwrap()
+        let (src, exe) = (dir.join("t.c"), dir.join("t.elf"));
+        std::fs::write(&src, c).unwrap();
+        let out = Command::new("cc").args(flags).arg(&src).args(["-lm", "-o"]).arg(&exe).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&exe).output().unwrap();
+        String::from_utf8_lossy(&run.stdout).into_owned() + &String::from_utf8_lossy(&run.stderr)
     };
-    let text = String::from_utf8_lossy(&run.stdout).into_owned() + &String::from_utf8_lossy(&run.stderr);
     text.lines()
         .map(|l| {
             let v: Vec<u64> = l.split_whitespace().map(|w| w.parse().unwrap_or_else(|_| panic!("{}", text))).collect();
@@ -594,10 +559,6 @@ fn measure(dir: &Path, c: &str, arm: bool, opt: &str) -> Vec<(usize, u64, u64)> 
             (v[0] as usize, (v[1] * 40).div_ceil(64), v[2])
         })
         .collect()
-}
-
-fn have(tool: &str) -> bool {
-    Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 fn check(arm: bool) {
@@ -682,9 +643,7 @@ fn check_program(seed: usize, n: usize, arm: bool, target: Target) -> (usize, f6
 
 #[test]
 fn bounds_hold_on_cortex_m() {
-    if !have("arm-none-eabi-gcc") || !have("qemu-system-arm") {
-        assert!(std::env::var("REQUIRE_ARM").is_err(), "arm-none-eabi-gcc and qemu-system-arm are required");
-        eprintln!("skipped: arm-none-eabi-gcc or qemu-system-arm not installed");
+    if !common::cortex_m_tools() {
         return;
     }
     check(true);

@@ -233,6 +233,13 @@ There are no implicit conversions between distinct numeric types: use `as`.
 unit annotation; with an annotation the units must match (`E2012`).
 Float→int casts saturate (NaN → 0).
 
+Floats are IEEE 754 single and double precision, rounded to nearest after every
+operation: `a * b + c` rounds twice, also on a CPU with fused multiply-add.
+`sin`, `cos`, `tan` and `atan2` are those of the C library.
+On a CPU without the hardware, the C toolchain supplies the arithmetic: GCC's
+software `double` for Cortex-M3/M4 is off by one unit in the last place when a
+power of two and a value of the opposite sign, with an exponent smaller by
+exactly 33, are added.
 Integer arithmetic wraps (two's complement). Integer division or remainder by
 zero yields `0` (no traps, no exceptions).
 
@@ -288,6 +295,13 @@ Patterns: `_`, a binding name, integer/bool literals, `Some(p)`, `None`,
 | `sin(x) cos(x) tan(x)`, `atan2(y,x)` | yes | float, radians |
 | `trace("tag", x)` | yes | lock-free fixed ring of 64 records; `tyc run --trace` echoes it |
 | `print(fmt, ..)`, `println(fmt, ..)` | **no** (`E4004`) | `{}` placeholders; units are printed after the value |
+
+`min(a, b)` is `a` when `a < b` and `b` otherwise; `max(a, b)` is `a` when
+`a > b` and `b` otherwise. `clamp(x, lo, hi)` is `lo` when `x < lo`, `hi` when
+`x > hi` and `x` otherwise. Every comparison with NaN is false, so `min` and
+`max` return their second argument if either is NaN, and `clamp` passes a NaN
+`x` on. Test a value that may be NaN with `x != x` before it reaches an
+actuator.
 
 ### 4.2 Built-in methods
 
@@ -552,6 +566,10 @@ writes the matching prototypes.
   defined semantics (wrapping, total division, saturating float→int casts),
   so arithmetic in the generated C contains no undefined behaviour. Only the
   helpers a program uses are emitted.
+* Floating-point results do not depend on compiler flags: the generated file
+  turns off fused multiply-add contraction, which Clang and GCC (outside
+  `-std=c11`) otherwise apply, and refuses to build with `-ffast-math` or
+  `-ffinite-math-only`, which would delete the NaN check in float→int casts.
 * Evaluation order is preserved: whenever one operand has side effects and
   another reads mutable state (a `mut` variable, by-reference parameter or
   static), the earlier one is evaluated into a temporary first. Loop conditions
