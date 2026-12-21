@@ -1,0 +1,52 @@
+// Strict left-to-right evaluation wherever C leaves the order unspecified.
+const BIG: f32 = 16777217.0;
+const BIG_EQ: bool = BIG == 16777216.0;
+static mut S: i32 = 1;
+
+struct P { x: i32, y: i32 }
+struct Q { a: Array<i32, 2>, r: RingBuf<i32, 4> }
+
+fn bump(mut n: i32) -> i32 { n = n + 1; return n; }
+fn drop1(mut n: i32) -> i32 { n = n - 1; return n; }
+fn tick() -> i32 { S = S + 1; return S; }
+fn pair(a: i32, b: i32) -> i32 { return a * 10 + b; }
+fn maybe(mut n: i32) -> Option<i32> { n = 50; return Some(1); }
+fn touch(mut q: Q) -> i32 { q.a[0] = 99; q.r.push(5); return 1; }
+
+fn propagate() -> Option<i32> {
+    let mut n = 2;
+    return Some(n + maybe(mut n)?);
+}
+
+fn main() {
+    let mut n = 1;
+    println("{} {}", n + bump(mut n), n);
+    println("{} {}", pair(S, tick()), pair(tick(), S));
+    let p = P { x: S, y: tick() };
+    println("{} {} {}", p.x, p.y, S == tick());
+    let a: Array<i32, 3> = [n, bump(mut n), n];
+    println("{} {} {}", a[0], a[1], a[2]);
+    n += bump(mut n);
+    println("{} {}", n, propagate().unwrap_or(0));
+    let mut q = Q { a: [7, 8], r: RingBuf::new() };
+    println("{} {}", q.r.len() + touch(mut q), q.a[0]);
+    q.a[0] = 7;
+    println("{}", q.a[0] + touch(mut q));
+    println("{}", q.a.get(0).unwrap_or(touch(mut q)));
+
+    // two side effects per evaluation of a loop condition
+    let mut x = 10;
+    let mut y = 0;
+    let mut c = 0;
+    while drop1(mut x) > bump(mut y) { c = c + 1; }
+    println("c={} x={} y={}", c, x, y);
+
+    // short-circuit: the right-hand side must not run at all
+    let r = false && bump(mut x) < bump(mut y);
+    let s = true || bump(mut x) < bump(mut y);
+    println("{} {} x={} y={}", r, s, x, y);
+
+    // constants are folded at the precision they have at run time
+    let big: f32 = 16777217.0;
+    println("{} {}", BIG_EQ, big == 16777216.0);
+}

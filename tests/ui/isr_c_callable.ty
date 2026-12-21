@@ -1,0 +1,15 @@
+// Functions no Tachyon context calls are still callable from C.
+static mut N: i32 = 0;
+
+@isr(priority = 2)
+fn handler() { N = N + 1; }
+
+fn read_from_c() -> i32 { return N; } //~ E4201
+
+fn helper() -> i32 { return N; } // only reached under `safe_from_c`'s mask
+
+fn safe_from_c() -> i32 {
+    let mut v = 0;
+    critical { v = helper(); }
+    return v;
+}

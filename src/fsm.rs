@@ -153,6 +153,7 @@ impl<'a> Flow<'a> {
         }
     }
 
+    /// Narrow by a single comparison of a place with a state.
     fn narrow(&self, cond: &Expr, st: St) -> (St, St) {
         let Some(env) = st else { return (None, None) };
         match &cond.kind {
@@ -184,21 +185,35 @@ impl<'a> Flow<'a> {
                     (ne, eq)
                 }
             }
+            _ => (Some(env.clone()), Some(env)),
+        }
+    }
+
+    /// Analyse a condition in execution order; returns the environments in
+    /// which it is true and false. Knowledge gained from a comparison is
+    /// dropped again if a later part of the condition changes the place
+    /// (`m == M::A && step(mut m)`), and the right-hand side of `&&` / `||`
+    /// is analysed only under the outcome that evaluates it.
+    fn cond(&mut self, c: &Expr, st: St) -> (St, St) {
+        match &c.kind {
             ExprKind::Binary(BinOp::And, a, b) => {
-                let (at, af) = self.narrow(a, Some(env));
-                let (bt, bf) = self.narrow(b, at);
+                let (at, af) = self.cond(a, st);
+                let (bt, bf) = self.cond(b, at);
                 (bt, join(af, bf))
             }
             ExprKind::Binary(BinOp::Or, a, b) => {
-                let (at, af) = self.narrow(a, Some(env));
-                let (bt, bf) = self.narrow(b, af);
+                let (at, af) = self.cond(a, st);
+                let (bt, bf) = self.cond(b, af);
                 (join(at, bt), bf)
             }
             ExprKind::Unary(UnOp::Not, x) => {
-                let (t, f) = self.narrow(x, Some(env));
+                let (t, f) = self.cond(x, st);
                 (f, t)
             }
-            _ => (Some(env.clone()), Some(env)),
+            _ => {
+                let st = self.expr(c, st);
+                self.narrow(c, st)
+            }
         }
     }
 
@@ -307,8 +322,7 @@ impl<'a> Flow<'a> {
                 st
             }
             ExprKind::If(c, t, els) => {
-                let st = self.expr(c, st);
-                let (ts, fs) = self.narrow(c, st);
+                let (ts, fs) = self.cond(c, st);
                 let t_out = self.block(t, ts);
                 let f_out = match els {
                     Some(x) => self.expr(x, fs),
@@ -436,12 +450,10 @@ impl<'a> Flow<'a> {
             Stmt::Expr(e) => self.expr(e, st),
             Stmt::While { cond, body, .. } => {
                 let (inp, lf) = self.fix(st, |fl, s| {
-                    let s = fl.expr(cond, s);
-                    let (t, _) = fl.narrow(cond, s);
+                    let (t, _) = fl.cond(cond, s);
                     fl.block(body, t)
                 });
-                let s = self.expr(cond, inp);
-                let (_, f) = self.narrow(cond, s);
+                let (_, f) = self.cond(cond, inp);
                 join(f, lf.breaks)
             }
             Stmt::For { start, end, body, .. } => {

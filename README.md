@@ -333,6 +333,11 @@ cargo test
   inline with `//~ CODE`; the suite fails on any missing or extra error.
 * **Run tests** (`tests/run/*.ty` + `.out`): verify → C11 → `cc -Werror` →
   execute → compare stdout; optional `.c` files provide FFI stubs.
+* **Differential tests** (`tests/differential.rs`): random expressions full of
+  side effects must give the same results in a reference interpreter and in
+  the compiled C, under GCC and Clang.
+* **FSM soundness** (`tests/fsm_soundness.rs`): random programs the verifier
+  accepts are executed and must never make an undeclared transition.
 * **Stack model check**: every example and run test is compiled with
   `-fstack-usage` (GCC, and Clang when present); the model must dominate.
 * **Robustness**: deterministic mutation fuzzing of the whole corpus (no

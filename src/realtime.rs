@@ -59,10 +59,18 @@ struct Collect<'a> {
     temps: Vec<Type>,
     loops: Vec<(Span, &'static str)>,
     prog: &'a Program,
+    locals: &'a [Local],
 }
 
 impl<'a> Collect<'a> {
     fn expr(&mut self, e: &Expr) {
+        // operands the back end evaluates into temporaries to keep their order
+        let ops = crate::order::operands(e);
+        for (o, h) in ops.iter().zip(crate::order::hoisted(&ops, self.locals)) {
+            if h {
+                self.temps.push(o.expr.ty.clone());
+            }
+        }
         match &e.kind {
             ExprKind::Call(fid, _) => {
                 self.calls.push(CallSite { callee: *fid, span: e.span });
@@ -219,6 +227,7 @@ pub fn verify(prog: &Program, target: &Target, diags: &mut Diags) -> RtAnalysis 
             temps: Vec::new(),
             loops: Vec::new(),
             prog,
+            locals: &f.locals,
         };
         c.block(body);
         calls[fid] = c.calls.clone();

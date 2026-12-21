@@ -16,6 +16,7 @@ pub mod errors;
 pub mod fsm;
 pub mod hir;
 pub mod lexer;
+pub mod order;
 pub mod parser;
 pub mod realtime;
 pub mod units;

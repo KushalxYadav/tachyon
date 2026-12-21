@@ -112,8 +112,17 @@ fn load(a: &Args) -> Result<Analysis, ExitCode> {
 }
 
 /// Standard strict flags every generated translation unit must pass.
-pub const STRICT_CFLAGS: &[&str] =
-    &["-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-Wno-type-limits", "-O2", "-DTY_HOST"];
+pub const STRICT_CFLAGS: &[&str] = &[
+    "-std=c11",
+    "-pedantic",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wno-type-limits",
+    "-Wno-tautological-compare",
+    "-O2",
+    "-DTY_HOST",
+];
 
 fn compile_c(a: &Args, c_path: &Path, exe: &Path, extra: &[&str]) -> Result<(), ExitCode> {
     let mut cmd = Command::new(&a.cc);

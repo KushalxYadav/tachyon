@@ -1283,6 +1283,15 @@ impl<'a> Checker<'a> {
 
     /// Compile-time evaluation of an HIR expression.
     pub(crate) fn const_eval(&mut self, e: &Expr) -> Option<ConstVal> {
+        let v = self.const_eval_exact(e)?;
+        // every f32 intermediate is rounded, exactly as at run time
+        Some(match (v, &e.ty) {
+            (ConstVal::Float(f), Type::Num(NumKind::F32, _)) => ConstVal::Float(f as f32 as f64),
+            (v, _) => v,
+        })
+    }
+
+    fn const_eval_exact(&mut self, e: &Expr) -> Option<ConstVal> {
         use crate::ast::{BinOp as B, UnOp as U};
         let wrap = |v: i128, t: &Type| -> i128 {
             match t {
@@ -1355,6 +1364,9 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Convert(x, f) => match self.const_eval(x)? {
+                ConstVal::Float(v) if matches!(e.ty, Type::Num(NumKind::F32, _)) => {
+                    ConstVal::Float(v * (f.to_f64() as f32) as f64)
+                }
                 ConstVal::Float(v) => ConstVal::Float(v * f.to_f64()),
                 ConstVal::Int(v) => ConstVal::Int(v * f.as_integer()?),
                 _ => return None,

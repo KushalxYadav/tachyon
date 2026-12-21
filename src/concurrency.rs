@@ -8,6 +8,9 @@
 //!       <  interrupt handlers (ordered by `priority = N`)
 //! ```
 //!
+//! A function that none of these reach is still callable from C and counts as
+//! a background context of its own.
+//!
 //! Every access to a `static mut` is attributed to the contexts that can reach
 //! it, together with whether interrupts are masked on that path (lexically
 //! inside `critical { .. }`, or in a function only reached from inside one).
@@ -125,7 +128,8 @@ impl Context {
     fn describe(&self, p: &Program) -> String {
         let f = &p.fns[self.root];
         match self.level {
-            0 => format!("`{}` (background)", f.name),
+            0 if p.main == Some(self.root) => format!("`{}` (background)", f.name),
+            0 => format!("`{}` (callable from C, background)", f.name),
             1 => format!("task `{}` ({} Hz)", f.name, self.key),
             _ => format!("interrupt handler `{}` (priority {})", f.name, self.key),
         }
@@ -152,6 +156,9 @@ pub fn verify(prog: &Program, diags: &mut Diags) {
             if let Some(b) = &f.body {
                 w.block(b);
             }
+            // calling a handler is already E4204; following the call would only
+            // repeat the handler's accesses under the wrong context
+            w.facts.calls.retain(|c| prog.fns[c.callee].attrs.isr_priority.is_none());
             w.facts
         })
         .collect();
@@ -165,6 +172,35 @@ pub fn verify(prog: &Program, diags: &mut Diags) {
             contexts.push(Context { root: fid, level: 2, key: p as f64 });
         } else if f.attrs.is_task {
             contexts.push(Context { root: fid, level: 1, key: f.attrs.task_rate_hz.unwrap_or(0.0) });
+        }
+    }
+
+    // Every function has external linkage, so one that no context reaches can
+    // still be called from C (a super-loop, a HAL callback). It is analysed as
+    // a background context of its own: callers first, so that a helper used
+    // only inside their critical sections stays protected.
+    let mut covered = vec![false; prog.fns.len()];
+    let cover = |root: usize, covered: &mut Vec<bool>| {
+        let mut stack = vec![root];
+        while let Some(f) = stack.pop() {
+            if !std::mem::replace(&mut covered[f], true) {
+                stack.extend(facts[f].calls.iter().map(|c| c.callee));
+            }
+        }
+    };
+    for c in &contexts {
+        cover(c.root, &mut covered);
+    }
+    let called: HashSet<usize> = (0..prog.fns.len())
+        .flat_map(|f| facts[f].calls.iter().filter(move |c| c.callee != f).map(|c| c.callee))
+        .collect();
+    for pass in 0..2 {
+        for f in 0..prog.fns.len() {
+            // second pass: whatever is left only sits in uncalled cycles
+            if prog.fns[f].body.is_some() && !covered[f] && (pass == 1 || !called.contains(&f)) {
+                contexts.push(Context { root: f, level: 0, key: 0.0 });
+                cover(f, &mut covered);
+            }
         }
     }
 

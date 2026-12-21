@@ -1,0 +1,33 @@
+// Knowledge gained in a condition must not outlive a later change in the same
+// condition; `&&` / `||` operands are analysed in execution order.
+fsm M initial(A) { state A -> B; state B -> C; state C -> A; }
+
+fn step(mut m: M) -> bool {
+    match m { A => m -> B, B => m -> C, C => m -> A }
+    return true;
+}
+
+fn stale_and(mut m: M) {
+    if m == M::A && step(mut m) { m -> B; } //~ E4101
+}
+
+fn stale_or(mut m: M) {
+    if m != M::A || step(mut m) { return; }
+    m -> B; //~ E4101
+}
+
+fn stale_while(mut m: M) {
+    while m == M::A && step(mut m) { m -> B; } //~ E4101
+}
+
+fn checked_last(mut m: M) {
+    if step(mut m) && m == M::A { m -> B; }
+}
+
+fn negated(mut m: M) {
+    if !(m != M::A) { m -> B; }
+}
+
+fn call_after_narrowing_other(mut m: M, mut n: M) {
+    if m == M::A && step(mut n) { m -> B; }
+}
