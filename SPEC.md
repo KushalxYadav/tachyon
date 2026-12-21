@@ -209,8 +209,12 @@ iff their dimension vectors **and** scales are equal, so `f32[N]` and
 | `x.value()` | explicit unit erasure → dimensionless | – |
 | typed boundary (argument, return, `let` annotation, assignment, field init) | identical unit | `E2003` |
 
+Exponents are limited to -127..=127 and scales to exact ratios of 127-bit
+integers; a unit outside that range is `E2007`, never rounded or clamped.
+
 Integer `.to[u]()` requires an exact integer factor (`i32[m].to[mm]()` is fine,
-`i32[mm].to[m]()` is `E2005`). Units are erased before C emission; the only
+`i32[mm].to[m]()` is `E2005`) that fits the integer type (`i32[h].to[us]()` is
+`E2005`; use `i64`). Units are erased before C emission; the only
 runtime trace of a unit is the constant factor of an explicit `.to[u]()`.
 
 ### 3.4 Numeric literals
@@ -515,8 +519,9 @@ writes the matching prototypes.
   static), the earlier one is evaluated into a temporary first. Loop conditions
   re-evaluate such temporaries on every iteration, and the right-hand side of
   `&&` / `||` runs only when it is needed.
-* Constants are folded at run-time precision: every `f32` intermediate is
-  rounded to single precision.
+* Constants are folded with run-time semantics: integers wrap, shift counts are
+  masked, and every `f32` intermediate is rounded to single precision.
+  (Trigonometric constants may differ from the C library in the last digit.)
 * `<math.h>` and `<stdio.h>` are included only when used.
 * Units are fully erased: `.to[u]()` lowers to a multiplication by an exact
   constant; everything else is plain arithmetic.

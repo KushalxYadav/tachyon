@@ -4,8 +4,6 @@
 //! `[M, L, T, I, Theta, Angle]` plus an exact scale factor
 //! `num/den * pi^pi_exp`.
 
-#![allow(clippy::should_implement_trait)]
-
 use std::fmt;
 
 pub const NDIMS: usize = 6;
@@ -42,28 +40,28 @@ impl Scale {
         Scale { num, den, pi }
     }
 
-    pub fn mul(self, o: Scale) -> Scale {
+    /// Exact product; `None` if it leaves the representable range.
+    pub fn try_mul(self, o: Scale) -> Option<Scale> {
         // reduce crosswise first to keep magnitudes small
         let g1 = gcd(self.num, o.den);
         let g2 = gcd(o.num, self.den);
-        Scale::new((self.num / g1) * (o.num / g2), (self.den / g2) * (o.den / g1), self.pi + o.pi)
+        let num = (self.num / g1).checked_mul(o.num / g2)?;
+        let den = (self.den / g2).checked_mul(o.den / g1)?;
+        let pi = self.pi.checked_add(o.pi).filter(|p| *p != i8::MIN)?;
+        Some(Scale::new(num, den, pi))
     }
 
     pub fn inv(self) -> Scale {
         Scale::new(self.den, self.num, -self.pi)
     }
 
-    pub fn div(self, o: Scale) -> Scale {
-        self.mul(o.inv())
+    pub fn try_div(self, o: Scale) -> Option<Scale> {
+        self.try_mul(o.inv())
     }
 
-    pub fn pow(self, e: i32) -> Scale {
-        let mut r = Scale::ONE;
+    pub fn try_pow(self, e: i32) -> Option<Scale> {
         let base = if e < 0 { self.inv() } else { self };
-        for _ in 0..e.unsigned_abs() {
-            r = r.mul(base);
-        }
-        r
+        (0..e.unsigned_abs()).try_fold(Scale::ONE, |r, _| r.try_mul(base))
     }
 
     pub fn sqrt(self) -> Option<Scale> {
@@ -71,8 +69,8 @@ impl Scale {
             return None;
         }
         let isqrt = |v: i128| -> Option<i128> {
-            let r = (v as f64).sqrt().round() as i128;
-            (r.saturating_sub(1)..=r + 1).find(|c| c * c == v)
+            let r = v.isqrt();
+            (r * r == v).then_some(r)
         };
         Some(Scale::new(isqrt(self.num)?, isqrt(self.den)?, self.pi / 2))
     }
@@ -166,28 +164,29 @@ impl Unit {
         self.dims == o.dims
     }
 
-    pub fn mul(&self, o: &Unit) -> Unit {
+    fn map_dims(f: impl Fn(usize) -> Option<i8>) -> Option<[i8; NDIMS]> {
         let mut dims = [0; NDIMS];
         for (i, d) in dims.iter_mut().enumerate() {
-            *d = self.dims[i].saturating_add(o.dims[i]);
+            // keep exponents negatable: -127..=127
+            *d = f(i).filter(|e| *e != i8::MIN)?;
         }
-        Unit { dims, scale: self.scale.mul(o.scale) }
+        Some(dims)
     }
 
-    pub fn div(&self, o: &Unit) -> Unit {
-        let mut dims = [0; NDIMS];
-        for (i, d) in dims.iter_mut().enumerate() {
-            *d = self.dims[i].saturating_sub(o.dims[i]);
-        }
-        Unit { dims, scale: self.scale.div(o.scale) }
+    /// Product of units; `None` if an exponent or the scale is out of range.
+    pub fn try_mul(&self, o: &Unit) -> Option<Unit> {
+        let dims = Unit::map_dims(|i| self.dims[i].checked_add(o.dims[i]))?;
+        Some(Unit { dims, scale: self.scale.try_mul(o.scale)? })
     }
 
-    pub fn pow(&self, e: i32) -> Unit {
-        let mut dims = [0; NDIMS];
-        for (i, d) in dims.iter_mut().enumerate() {
-            *d = (self.dims[i] as i32 * e).clamp(-127, 127) as i8;
-        }
-        Unit { dims, scale: self.scale.pow(e) }
+    pub fn try_div(&self, o: &Unit) -> Option<Unit> {
+        let dims = Unit::map_dims(|i| self.dims[i].checked_sub(o.dims[i]))?;
+        Some(Unit { dims, scale: self.scale.try_div(o.scale)? })
+    }
+
+    pub fn try_pow(&self, e: i32) -> Option<Unit> {
+        let dims = Unit::map_dims(|i| i8::try_from((self.dims[i] as i32).checked_mul(e)?).ok())?;
+        Some(Unit { dims, scale: self.scale.try_pow(e)? })
     }
 
     pub fn sqrt(&self) -> Option<Unit> {
@@ -206,7 +205,7 @@ impl Unit {
         if !self.same_dims(target) {
             return None;
         }
-        Some(self.scale.div(target.scale))
+        self.scale.try_div(target.scale)
     }
 
     pub fn is_angle_rad(&self) -> bool {
@@ -292,7 +291,7 @@ impl fmt::Display for Unit {
                 continue;
             }
             for e in [1i32, -1, 2, -2, 3, -3] {
-                let rest = self.div(&u.pow(e));
+                let Some(rest) = u.try_pow(e).and_then(|p| self.try_div(&p)) else { continue };
                 if rest.scale.is_one() {
                     let score = complexity(&rest.dims) + e.unsigned_abs();
                     if best.is_none_or(|b| score < b.0) {
@@ -319,6 +318,29 @@ impl fmt::Display for Unit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Unit {
+        fn mul(&self, o: &Unit) -> Unit {
+            self.try_mul(o).unwrap()
+        }
+        fn div(&self, o: &Unit) -> Unit {
+            self.try_div(o).unwrap()
+        }
+        fn pow(&self, e: i32) -> Unit {
+            self.try_pow(e).unwrap()
+        }
+    }
+
+    #[test]
+    fn out_of_range_units_are_detected() {
+        let big = u("m").pow(127);
+        assert_eq!(big.try_mul(&u("m")), None);
+        assert_eq!(u("m").try_pow(128), None);
+        assert_eq!(u("km").try_pow(13), None, "1000^13 exceeds the exact scale range");
+        // printing a unit near the limit must not overflow either
+        assert!(!u("km").pow(12).to_string().is_empty());
+        assert!(!u("um").pow(-6).to_string().is_empty());
+    }
 
     fn u(s: &str) -> Unit {
         Unit::named(s).unwrap()

@@ -560,6 +560,9 @@ impl<'d> Parser<'d> {
             let neg = self.eat(&Tok::Minus);
             if let Tok::Int(v) = *self.peek() {
                 let sp = self.bump().span;
+                if v > 127 {
+                    self.diags.push(Diagnostic::error("E2007", sp, "unit exponent is out of range (at most 127)"));
+                }
                 let e = v.min(127) as i32;
                 let e = if neg { -e } else { e };
                 let span = atom.span.to(sp);

@@ -1,0 +1,18 @@
+// Constants follow run-time semantics exactly.
+const SHL: i32 = 1 << 33;
+const SHR: i32 = -8 >> 33;
+const ABS: i8 = abs(-128);
+const CLAMP: i32 = clamp(1, 5, 2);
+const HOURS: i64[us] = 3[h].to[us]();
+
+fn id(x: i32) -> i32 { return x; }
+
+fn main() {
+    let n: u32 = 33;
+    let m: i8 = -128;
+    println("{} {}", SHL, id(1) << n);
+    println("{} {}", SHR, id(-8) >> n);
+    println("{} {}", ABS, abs(m));
+    println("{} {}", CLAMP, clamp(id(1), id(5), id(2)));
+    println("{}", HOURS);
+}
