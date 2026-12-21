@@ -737,7 +737,15 @@ impl<'a> Checker<'a> {
                 if !self.arity(m, args, 0, sp) {
                     return error_expr(sp);
                 }
-                mk(ExprKind::Int(*n as i128), Type::num(NumKind::I32), sp)
+                let len = mk(ExprKind::Int(*n as i128), Type::num(NumKind::I32), sp);
+                self.finish(&mut r);
+                if !crate::order::has_effects(&r) {
+                    return len;
+                }
+                // the length is a constant, but the receiver still has to run
+                let ty = len.ty.clone();
+                let b = Block { stmts: vec![Stmt::Expr(r)], tail: Some(Box::new(len)), ty: ty.clone(), span: sp };
+                mk(ExprKind::Block(Box::new(b)), ty, sp)
             }
             (Type::Array(t, _), "get") | (Type::RingBuf(t, _), "get") => {
                 if !self.arity(".get", args, 1, sp) {
@@ -809,15 +817,28 @@ impl<'a> Checker<'a> {
                     "is_ok" => Method::ResIsOk,
                     _ => Method::ResIsErr,
                 };
+                self.finish(&mut r);
                 mk(ExprKind::Method(mth, Box::new(r), vec![]), Type::Bool, sp)
             }
             (Type::Option(t), "unwrap_or") | (Type::Result(t, _), "unwrap_or") => {
                 if !self.arity(".unwrap_or", args, 1, sp) {
                     return error_expr(sp);
                 }
-                let t = (**t).clone();
+                let mut t = (**t).clone();
                 let mut d = self.expr(&args[0].expr, Some(&t));
+                if t.is_soft() {
+                    // an untyped receiver takes the type of the default
+                    t = match self.join_ty(&t, &d.ty) {
+                        Some(j) if !j.is_error() => j,
+                        _ => t.defaulted(),
+                    };
+                }
                 self.coerce(&mut d, &t, Site::Arg);
+                let settled = match &rty {
+                    Type::Result(_, e) => Type::Result(Box::new(t.clone()), Box::new(e.defaulted())),
+                    _ => Type::Option(Box::new(t.clone())),
+                };
+                self.retype(&mut r, &settled);
                 let mth = if matches!(rty, Type::Option(_)) { Method::OptUnwrapOr } else { Method::ResUnwrapOr };
                 mk(ExprKind::Method(mth, Box::new(r), vec![d]), t, sp)
             }

@@ -137,6 +137,10 @@ A struct contains itself by value (directly or through containers).
 
 `fn main` must take no parameters and return `()` or `i32`.
 
+### E2018 — operand never produces a value
+
+An expression that always leaves the function or loop (`return`, `break`, `continue`) is used where a value is needed. Write it as a statement of its own.
+
 ## Memory safety
 
 ### E3001 — exclusivity violation

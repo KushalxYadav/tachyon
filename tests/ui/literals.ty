@@ -1,0 +1,17 @@
+// Untyped literals are checked against the type their context gives them.
+fn at(h: i32) -> i64 { return [3000000000, 4].get(h).unwrap_or(7); }
+
+fn main() {
+    let h = 0;
+    let a: u8 = [300, 4][0]; //~ E0003
+    let b: u8 = [4, 300].get(h).unwrap_or(7); //~ E0003
+    let c: u8 = Some(4).unwrap_or(300); //~ E0003
+    let d = [3000000000, 4].get(h).unwrap_or(7); //~ E0003
+    let e = Some(3000000000).is_some(); //~ E0003
+    let f = [3000000000].len(); //~ E0003
+    let g = [1, 2].get(h).unwrap_or(true); //~ E2001
+    let i = [1, 2].get(h).unwrap_or(1.5); // `f64`
+    let j: i64 = [3000000000, 4][0];
+    let k = [1, 2].get(h).unwrap_or(j);
+    for n in 0..0 { let _z = [1, 2][n]; } // never runs
+}

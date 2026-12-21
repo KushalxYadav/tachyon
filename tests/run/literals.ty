@@ -1,0 +1,32 @@
+// Untyped literals take the type of their context, and constant folding
+// never drops a side effect.
+static mut N: i32 = 0;
+
+fn bump() -> i32 { N += 1; return N; }
+
+fn dead(h: i64) -> i64 {
+    return h;
+    [3000000000, 1][0]
+}
+fn dead_branch(h: i64) -> i64 {
+    let x: i64 = if h > 0 { h } else { return 1; 3000000000 };
+    return x;
+}
+
+fn main() {
+    let h = 0;
+    let w: i64 = 5;
+    let a: i64 = [3000000000, 4][0];
+    let b: i64 = [3000000000, 4].get(h).unwrap_or(7);
+    let c = [3000000000, 4].get(h).unwrap_or(w);
+    let d: Option<i64> = [[1, 3000000000], [2, 3]][0].get(1);
+    let e: f64 = [16777217, 4].get(h).unwrap_or(0.5);
+    let f = Some(3000000000).unwrap_or(7) + w;
+    println("{} {} {} {} {} {}", a, b, c, d.unwrap_or(0), e as i64, f);
+    let n = [bump(), bump()].len();
+    println("{} {}", n, N);
+    let mut x = 3;
+    x = x;
+    println("{} {}", x, 2 ^ 6);
+    println("{} {}", dead(4), dead_branch(0));
+}

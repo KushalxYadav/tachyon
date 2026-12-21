@@ -336,6 +336,10 @@ cargo test
 * **Differential tests** (`tests/differential.rs`): random expressions full of
   side effects must give the same results in a reference interpreter and in
   the compiled C, under GCC and Clang.
+* **Whole programs** (`tests/programs.rs`): random programs with nested loops,
+  `match`, `?`, shadowing, aggregates and calls must print what a reference
+  interpreter computes, under GCC, Clang and the sanitizers; untyped literals
+  must take the type of their context. `PROGRAM_CASES=N` scales both.
 * **FSM soundness** (`tests/fsm_soundness.rs`): random programs the verifier
   accepts are executed and must never make an undeclared transition.
 * **Bounds, constants, exclusivity, units** (`tests/soundness.rs`): accepted
