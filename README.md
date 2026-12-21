@@ -338,6 +338,10 @@ cargo test
   the compiled C, under GCC and Clang.
 * **FSM soundness** (`tests/fsm_soundness.rs`): random programs the verifier
   accepts are executed and must never make an undeclared transition.
+* **Bounds, constants, exclusivity, units** (`tests/soundness.rs`): accepted
+  indices are executed for every loop value; constants must equal their
+  run-time value; `mut` arguments must behave like copy-in/copy-out; unit
+  checking must agree with an independent model. `SOUND_CASES=N` scales them.
 * **Stack model check**: every example and run test is compiled with
   `-fstack-usage` (GCC, and Clang when present); the model must dominate.
 * **Robustness**: deterministic mutation fuzzing of the whole corpus (no

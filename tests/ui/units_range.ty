@@ -1,0 +1,29 @@
+// Units outside the representable range are errors, never silently clamped.
+fn big(a: f32[m^100], b: f32[m^90]) {
+    let c = a * b; //~ E2007
+    let d = a / b;
+}
+
+fn scales(a: f64[km^12]) {
+    let b = a * a; //~ E2007
+    let c = a.to[um^12](); //~ E2007
+    let d = a.to[m^12]();
+}
+
+fn declared(a: f32[km^13]) {} //~ E2007
+
+// An integer conversion factor must fit the integer type.
+fn ints(h: i32[h], w: i64[h]) {
+    let a = h.to[us](); //~ E2005
+    let b = w.to[us]();
+    let c: i32[us] = 1[h].to[us](); //~ E2005
+    let d: i64[us] = 1[h].to[us]();
+}
+
+// `-x` wraps for the most negative value, so it is not known to be positive.
+fn negate(xs: Array<i32, 5>) -> i32 {
+    let x: i32 = -2147483648;
+    let y: i32 = -7;
+    let ok = xs[(-y) % 5];
+    return xs[(-x) % 5]; //~ E3005
+}

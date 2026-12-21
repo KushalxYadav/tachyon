@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast;
 use crate::diag::{Diagnostic, Diags, Span};
 use crate::hir::*;
-use crate::units::Unit;
+use crate::units::{Scale, Unit};
 
 mod calls;
 mod expr;
@@ -1019,15 +1019,42 @@ impl<'a> Checker<'a> {
             ast::UnitExprKind::Mul(a, b) => {
                 let a = self.eval_unit(a);
                 let b = self.eval_unit(b);
-                Some(a?.mul(&b?))
+                let r = a?.try_mul(&b?);
+                self.unit_in_range(r, u.span)
             }
             ast::UnitExprKind::Div(a, b) => {
                 let a = self.eval_unit(a);
                 let b = self.eval_unit(b);
-                Some(a?.div(&b?))
+                let r = a?.try_div(&b?);
+                self.unit_in_range(r, u.span)
             }
-            ast::UnitExprKind::Pow(a, e) => Some(self.eval_unit(a)?.pow(*e)),
+            ast::UnitExprKind::Pow(a, e) => {
+                let r = self.eval_unit(a)?.try_pow(*e);
+                self.unit_in_range(r, u.span)
+            }
         }
+    }
+
+    fn unit_in_range(&mut self, u: Option<Unit>, span: Span) -> Option<Unit> {
+        if u.is_none() {
+            self.err(
+                Diagnostic::error("E2007", span, "this unit is out of range")
+                    .note("exponents are limited to -127..=127 and scale factors to exact 127-bit ratios"),
+            );
+        }
+        u
+    }
+
+    /// An integer `.to[u]()` multiplies by its factor, which must itself fit
+    /// the integer type.
+    pub(crate) fn int_factor_fits(&mut self, factor: Scale, k: NumKind, span: Span) -> bool {
+        let (_, hi) = k.int_range();
+        let ok = factor.as_integer().is_some_and(|f| f <= hi);
+        if !ok {
+            let msg = format!("the conversion factor {} does not fit in `{}`", factor.to_f64(), k.name());
+            self.err(Diagnostic::error("E2005", span, msg).help("use `i64` or a float type for this conversion"));
+        }
+        ok
     }
 
     fn generic_size(&mut self, arg: &ast::GenericArg) -> Option<u64> {
@@ -1324,8 +1351,12 @@ impl<'a> Checker<'a> {
                         B::BitAnd => ConstVal::Int(x & y),
                         B::BitOr => ConstVal::Int(x | y),
                         B::BitXor => ConstVal::Int(x ^ y),
-                        B::Shl => ConstVal::Int(wrap(x.wrapping_shl((y & 127) as u32), &e.ty)),
-                        B::Shr => ConstVal::Int(x.wrapping_shr((y & 127) as u32)),
+                        // shift counts are masked to the operand width, as at run time
+                        B::Shl | B::Shr => {
+                            let bits = l.ty.int_kind()?.size() as i128 * 8;
+                            let n = (y & (bits - 1)) as u32;
+                            ConstVal::Int(if *op == B::Shl { wrap(x << n, &e.ty) } else { x >> n })
+                        }
                         B::Eq => ConstVal::Bool(x == y),
                         B::Ne => ConstVal::Bool(x != y),
                         B::Lt => ConstVal::Bool(x < y),
@@ -1368,13 +1399,14 @@ impl<'a> Checker<'a> {
                     ConstVal::Float(v * (f.to_f64() as f32) as f64)
                 }
                 ConstVal::Float(v) => ConstVal::Float(v * f.to_f64()),
-                ConstVal::Int(v) => ConstVal::Int(v * f.as_integer()?),
+                ConstVal::Int(v) => ConstVal::Int(wrap(v.checked_mul(f.as_integer()?)?, &e.ty)),
                 _ => return None,
             },
             ExprKind::Method(Method::Value, x, _) => self.const_eval(x)?,
             ExprKind::Cast(x) => {
                 let v = self.const_eval(x)?;
                 match (&e.ty, v) {
+                    (Type::Num(NumKind::F32, _), ConstVal::Int(i)) => ConstVal::Float(i as f32 as f64),
                     (Type::Num(k, _), ConstVal::Int(i)) if k.is_float() => ConstVal::Float(i as f64),
                     (Type::Num(k, _), ConstVal::Int(i)) => ConstVal::Int(wrap_int(i, *k)),
                     (Type::Num(k, _), ConstVal::Float(f)) if k.is_float() => ConstVal::Float(f),
@@ -1396,7 +1428,7 @@ impl<'a> Checker<'a> {
                 let is_int = matches!(vals.first(), Some(ConstVal::Int(_)));
                 let res = match b {
                     Builtin::Abs => match &vals[0] {
-                        ConstVal::Int(x) => return Some(ConstVal::Int(x.abs())),
+                        ConstVal::Int(x) => return Some(ConstVal::Int(wrap(x.abs(), &e.ty))),
                         v => f(v)?.abs(),
                     },
                     Builtin::Min | Builtin::Max | Builtin::Clamp if is_int => {
@@ -1405,12 +1437,30 @@ impl<'a> Checker<'a> {
                         return Some(ConstVal::Int(match b {
                             Builtin::Min => xs[0].min(xs[1]),
                             Builtin::Max => xs[0].max(xs[1]),
-                            _ => xs[0].max(xs[1]).min(xs[2]),
+                            _ if xs[0] < xs[1] => xs[1],
+                            _ => xs[0].min(xs[2]),
                         }));
                     }
-                    Builtin::Min => f(&vals[0])?.min(f(&vals[1])?),
-                    Builtin::Max => f(&vals[0])?.max(f(&vals[1])?),
-                    Builtin::Clamp => f(&vals[0])?.max(f(&vals[1])?).min(f(&vals[2])?),
+                    // same comparisons as the runtime helpers (NaN, `lo > hi`)
+                    Builtin::Min | Builtin::Max => {
+                        let (x, y) = (f(&vals[0])?, f(&vals[1])?);
+                        let first = if *b == Builtin::Min { x < y } else { x > y };
+                        if first {
+                            x
+                        } else {
+                            y
+                        }
+                    }
+                    Builtin::Clamp => {
+                        let (x, lo, hi) = (f(&vals[0])?, f(&vals[1])?, f(&vals[2])?);
+                        if x < lo {
+                            lo
+                        } else if x > hi {
+                            hi
+                        } else {
+                            x
+                        }
+                    }
                     Builtin::Sqrt => f(&vals[0])?.sqrt(),
                     Builtin::Sin => f(&vals[0])?.sin(),
                     Builtin::Cos => f(&vals[0])?.cos(),
@@ -1468,7 +1518,9 @@ impl<'a> Checker<'a> {
             ExprKind::Local(id) => self.fx.intervals.get(id).copied(),
             ExprKind::Unary(crate::ast::UnOp::Neg, x) => {
                 let (a, b) = self.interval(x)?;
-                Some((-b, -a))
+                // `-MIN` wraps back to `MIN`
+                let (lo, hi) = e.ty.int_kind()?.int_range();
+                (-b >= lo && -a <= hi).then_some((-b, -a))
             }
             ExprKind::Cast(x) => {
                 let iv = self.interval(x)?;
@@ -1926,7 +1978,16 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            ExprKind::Convert(x, _) | ExprKind::Method(Method::Value, x, _) => {
+            ExprKind::Convert(x, factor) => {
+                if let Some(k) = want_kind {
+                    let (t, factor) = (sub(x, k), *factor);
+                    self.retype(x, &t);
+                    if k.is_int() && !k.is_soft() {
+                        self.int_factor_fits(factor, k, e.span);
+                    }
+                }
+            }
+            ExprKind::Method(Method::Value, x, _) => {
                 if let Some(k) = want_kind {
                     let t = sub(x, k);
                     self.retype(x, &t);

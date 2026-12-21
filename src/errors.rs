@@ -75,6 +75,9 @@ catalog! {
          must have an exact integer factor.",
     "E2006" => "unit on a non-unit type":
         "Units may only annotate f32, f64, i32 and i64.",
+    "E2007" => "unit out of range":
+        "A unit's exponents are limited to -127..=127 and its scale factor to an exact ratio of\n\
+         127-bit integers. Convert to base units with `.to[..]()` before combining further.",
     "E2008" => "cannot infer type":
         "`None`, `Ok(..)`, `Err(..)`, `RingBuf::new()` and empty arrays need an expected type\n\
          from an annotation, parameter or return type.",

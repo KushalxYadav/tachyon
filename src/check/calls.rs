@@ -654,6 +654,11 @@ impl<'a> Checker<'a> {
                 }
             };
             let Some(factor) = from.factor_to(&target) else {
+                if from.same_dims(&target) {
+                    let msg = format!("the conversion factor from `[{}]` to `[{}]` is out of range", from, target);
+                    self.err(Diagnostic::error("E2007", sp, msg));
+                    return error_expr(sp);
+                }
                 let msg = format!("cannot convert `{}` to `[{}]`", self.ts(&r.ty), target);
                 let d = Diagnostic::error("E2005", sp, msg).note(format!(
                     "dimensions differ: `{}` is {} but `{}` is {}",
@@ -683,6 +688,9 @@ impl<'a> Checker<'a> {
                     );
                     return error_expr(sp);
                 }
+            }
+            if k.is_int() && !k.is_soft() && !self.int_factor_fits(factor, k, sp) {
+                return error_expr(sp);
             }
             return mk(ExprKind::Convert(Box::new(r), factor), Type::Num(k, target), sp);
         }

@@ -580,8 +580,18 @@ impl<'a> Checker<'a> {
                 unit_check(self, &l, &r);
                 Type::Num(k, ul)
             }
-            BinOp::Mul => Type::Num(k, ul.mul(&ur)),
-            BinOp::Div => Type::Num(k, ul.div(&ur)),
+            BinOp::Mul | BinOp::Div => {
+                let u = if op == BinOp::Mul { ul.try_mul(&ur) } else { ul.try_div(&ur) };
+                let Some(u) = u else {
+                    let msg = format!("the unit of `{}` {} `{}` is out of range", ul, op.symbol(), ur);
+                    self.err(
+                        Diagnostic::error("E2007", sp, msg)
+                            .help("convert to base units with `.to[..]()` or drop the unit with `.value()` first"),
+                    );
+                    return error_expr(sp);
+                };
+                Type::Num(k, u)
+            }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 unit_check(self, &l, &r);
                 // comparisons don't propagate types outward: default literals now
