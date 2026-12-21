@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::ast;
 use crate::diag::{Diagnostic, Diags, SourceMap};
 use crate::hir::{self, Target};
-use crate::{check, fsm, lexer, parser, realtime};
+use crate::{check, concurrency, fsm, lexer, parser, realtime};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -160,6 +160,7 @@ pub fn analyze_here(name: &str, text: &str, loader: &Loader, opts: &Options) -> 
     if !diags.has_errors() {
         rt = Some(realtime::verify(&program, &opts.target, &mut diags));
         fsm::verify(&program, &mut diags);
+        concurrency::verify(&program, &mut diags);
     }
     diags.sort();
     let program = if diags.has_errors() { None } else { Some(program) };

@@ -83,6 +83,7 @@ impl<'a> Flow<'a> {
     fn place_str(&self, e: &Expr) -> String {
         match &e.kind {
             ExprKind::Local(id) => self.f.locals[*id].name.clone(),
+            ExprKind::Static(id) => self.prog.statics[*id].name.clone(),
             ExprKind::Field(b, i) => match &b.ty {
                 Type::Struct(s) => format!("{}.{}", self.place_str(b), self.prog.structs[*s].fields[*i].0),
                 _ => self.place_str(b),
@@ -426,7 +427,7 @@ impl<'a> Flow<'a> {
             Stmt::Let(id, e) => {
                 let mut st = self.expr(e, st);
                 if let Some(env) = &mut st {
-                    let p = Place { root: *id, path: Vec::new() };
+                    let p = Place { root: Root::Local(*id), path: Vec::new() };
                     Self::kill(env, &p);
                     self.bind(env, &p, e);
                 }
@@ -449,6 +450,7 @@ impl<'a> Flow<'a> {
                 let (inp, lf) = self.fix(st, |fl, s| fl.block(body, s));
                 join(inp, lf.breaks)
             }
+            Stmt::Critical { body, .. } => self.block(body, st),
             Stmt::Loop { max, body, .. } => {
                 let (inp, lf) = self.fix(st, |fl, s| fl.block(body, s));
                 if max.is_some() {

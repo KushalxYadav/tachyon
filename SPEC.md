@@ -25,7 +25,7 @@ Design goals, in priority order:
   `else if` chains) is limited to 256 levels (`E0101`), which bounds the
   recursion of every compiler pass.
 * Keywords: `fn let mut const struct enum fsm extern if else while for in loop
-  match return break continue true false as pub import impl`.
+  match return break continue true false as pub import impl static critical`.
   Contextual words (ordinary identifiers elsewhere): `state`, `terminal`,
   `initial` (inside `fsm`), `max` (inside `loop(...)`), `rate` (inside `@task`).
 * Integer literals: `42`, `1_000`, `0xFF`, `0b1010`.
@@ -396,6 +396,52 @@ whose AVX stores make compilers realign frames to 32/64 bytes.
 Builtin math has a fixed model cost (`sin/cos/tan/atan2`: 32 bytes;
 everything else is inlined: 0). `tyc check --stack-report` prints the
 per-function frame and worst-case chain.
+
+### 7.2 Interrupts and shared state
+
+```tachyon
+static mut SAMPLES: RingBuf<f32[V], 8> = RingBuf::new();
+
+@isr(priority = 3)                       // interrupt handler
+fn adc_isr() { SAMPLES.push(adc_read()); }
+
+@task(rate = 100[Hz])
+fn filter() {
+    let mut avg: Option<f32[V]> = None;
+    critical { avg = SAMPLES.average(); SAMPLES.clear(); }   // interrupts off
+}
+```
+
+* `static mut NAME: T = const_expr;` declares mutable global state (it may be
+  `pub` and is accessed as `NAME` or `m::NAME`). Initialisers are
+  compile-time constants (`E2014`); statics may not hold an fsm (`E4203`).
+* `@isr(priority = N)` (N in 1..=255, higher preempts lower) marks an
+  interrupt handler: real-time verified, no parameters, returns `()`
+  (`E4006`), and never called from code (`E4204`). The C output defines
+  `TY_ISR_<NAME>_PRIORITY`.
+* `critical { .. }` runs with interrupts disabled. Control flow may not leave
+  it early (`return`, `?`, or `break`/`continue` to an outer loop: `E4202`).
+* **Race proof (`E4201`).** Execution contexts are `main` (background),
+  every `@task` and every `@isr`, ordered for preemption as
+  `main < tasks (by rate) < interrupt handlers (by priority)`; contexts of
+  equal priority do not preempt each other. Each static access is attributed
+  to every context whose call graph reaches it, and counts as *protected* if
+  it is inside `critical`, or in a function reached only from inside one. An
+  unprotected access is rejected if a context that can preempt it also
+  accesses the same static and either access writes (read/read is fine).
+  The highest-priority accessor therefore needs no critical section.
+* A task called directly from `main` runs in both contexts and is checked in
+  both; on a host, simulate the scheduler and interrupts from C instead.
+* In C, statics are internal-linkage globals `tys_<name>`, and `critical`
+  lowers to `tyrt_irq_save()` / `tyrt_irq_restore()` around
+  `atomic_signal_fence` compiler fences. The platform port supplies the two
+  hooks (on Cortex-M: save `PRIMASK` and `__disable_irq()`, then restore it);
+  compiling with `-DTY_HOST` (as `tyc build`/`run` do) provides no-op host
+  versions.
+* Scope: one core, interrupt masking as the only lock, and the exclusivity
+  rule applies per call expression (a callee may also read a static that was
+  passed to it `mut`; the C output never uses `restrict`, so this stays
+  well-defined).
 
 ## 8. FFI
 

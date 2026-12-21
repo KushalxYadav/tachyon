@@ -172,6 +172,31 @@ error[E4101]: illegal transition `m -> Fly`: fsm `Mode` declares no transition F
 States can't be forged (`E4105`): fsm values come from `Fsm::new()` and change
 only through transitions; `match` must be exhaustive (`E4104`).
 
+## Interrupts and shared state
+
+`static mut` globals can be shared between `main`, `@task`s and `@isr`
+interrupt handlers. The compiler attributes every access to the contexts that
+can reach it and rejects any unprotected access that a higher-priority
+context could interleave with:
+
+```
+error[E4201]: data race on `SAMPLES`: read here without masking interrupts
+  --> isr.ty:15:15
+   |
+15 |     let avg = SAMPLES.average();      // race: the ISR can push mid-read
+   |               ^^^^^^^ in task `filter` (100 Hz)
+  ::: isr.ty:10:5
+   |
+10 |     SAMPLES.push(adc_read());
+   |     ------- interrupt handler `adc_isr` (priority 3) can preempt it and writes `SAMPLES` here
+   |
+   = help: wrap the access in `critical { .. }`, or touch the data only from one context
+```
+
+`critical { .. }` masks interrupts (no early exits allowed), and the
+highest-priority accessor needs no masking at all. See SPEC §7.2 and
+`examples/adc_isr.ty`.
+
 ## Modules
 
 Programs can span several files. `import a::b;` loads `a/b.ty` relative to
@@ -248,6 +273,7 @@ cargo build --release
 | `examples/flight_controller.ty` | the canonical PID + flight-mode FSM |
 | `examples/altitude_hold_sim.ty` | closed-loop simulation: 100 Hz `@task`, verified FSM mission, stack budget |
 | `examples/imu_attitude.ty` (+ `.c` HAL stub) | trusted FFI with declared stack cost, `RingBuf` smoothing, `deg`↔`rad`, `Result` faults |
+| `examples/adc_isr.ty` (+ `.c` hardware stand-in) | an ADC interrupt filling a `static mut` ring buffer drained by a task, proven race-free |
 | `examples/drone/main.ty` (+ `control/`, `flight/`) | the altitude-hold simulation split into modules (`import`, `pub`) with methods (`impl`) |
 
 ## Architecture
@@ -296,9 +322,8 @@ toolchain. Known limits, by design or not yet done:
 * No user generics, traits or closures. Modules are files imported by path
   (SPEC §2.2), with no package manager or separate compilation; methods are
   plain `impl` blocks without dynamic dispatch (SPEC §2.3).
-* No mutable globals and no model of ISR/task concurrency: state is passed
-  explicitly (`mut` parameters, task state). Hardware access is via
-  `extern "C"`.
+* Shared state is `static mut` with interrupt masking as the only lock, on a
+  single core (SPEC §7.2). Hardware access is via `extern "C"`.
 * Real-time proofs cover recursion, loop bounds, callee trust and stack depth;
   they do **not** compute WCET (execution time).
 * The stack frame model is an abstract, conservative model (cross-checked

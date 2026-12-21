@@ -164,6 +164,13 @@ impl<'a> Checker<'a> {
                 self.fx.scopes.pop();
                 (Stmt::For { var: v, start: a, end: b, body: bd, const_bounds, span: *span }, false)
             }
+            ast::Stmt::Critical { body, span } => {
+                self.fx.critical.push(self.fx.loops.len());
+                let b = self.block(body, Some(&Type::Void));
+                self.fx.critical.pop();
+                let diverges = b.ty == Type::Never;
+                (Stmt::Critical { body: b, span: *span }, diverges)
+            }
             ast::Stmt::Loop { max, body, span } => {
                 let max = match max {
                     Some(m) => {
@@ -253,6 +260,7 @@ impl<'a> Checker<'a> {
             ast::ExprKind::Return(v) => self.ret(v.as_deref(), sp),
             ast::ExprKind::Break | ast::ExprKind::Continue => {
                 let is_break = matches!(e.kind, ast::ExprKind::Break);
+                self.check_critical_exit(if is_break { "break" } else { "continue" }, sp, true);
                 match self.fx.loops.last_mut() {
                     Some(l) => {
                         if is_break {
@@ -297,6 +305,9 @@ impl<'a> Checker<'a> {
                 let ty = self.p.consts[id].ty.clone();
                 return mk(ExprKind::Const(id), ty, sp);
             }
+            if let Some(id) = self.static_in(self.cur, &path[0]) {
+                return self.static_ref(id, sp);
+            }
             if name == "None" {
                 return match expected {
                     Some(t @ Type::Option(_)) => mk(ExprKind::None, t.clone(), sp),
@@ -333,6 +344,9 @@ impl<'a> Checker<'a> {
                     self.const_value(id);
                     let ty = self.p.consts[id].ty.clone();
                     return mk(ExprKind::Const(id), ty, sp);
+                }
+                if let Some(id) = self.static_in(m, b) {
+                    return self.static_ref(id, sp);
                 }
                 let key = (m, b.name.clone());
                 let mut d = if self.fn_names.contains_key(&key) {
@@ -601,7 +615,8 @@ impl<'a> Checker<'a> {
             ));
             return false;
         };
-        let l = &self.fx.locals[p.root];
+        let Root::Local(root) = p.root else { return true }; // statics are `static mut`
+        let l = &self.fx.locals[root];
         if !l.mutable {
             let name = l.name.clone();
             let mut d = Diagnostic::error("E3002", e.span, format!("cannot mutate immutable `{}`", name))
@@ -1133,6 +1148,7 @@ impl<'a> Checker<'a> {
     fn try_expr(&mut self, x: &ast::Expr, sp: Span) -> Expr {
         let mut inner = self.expr(x, None);
         self.finish(&mut inner);
+        self.check_critical_exit("?", sp, false);
         if self.fx.in_const {
             self.err(Diagnostic::error("E2010", sp, "`?` cannot be used in a constant"));
             return error_expr(sp);
@@ -1216,6 +1232,7 @@ impl<'a> Checker<'a> {
             self.err(Diagnostic::error("E2014", sp, "`return` is not allowed in a constant"));
             return error_expr(sp);
         }
+        self.check_critical_exit("return", sp, false);
         let ret = self.fx.ret.clone();
         let val = match v {
             Some(v) => {
@@ -1242,6 +1259,37 @@ impl<'a> Checker<'a> {
             }
         };
         mk(ExprKind::Return(val), Type::Never, sp)
+    }
+
+    fn static_ref(&mut self, id: usize, sp: Span) -> Expr {
+        if self.fx.in_const {
+            let name = self.p.statics[id].name.clone();
+            self.err(Diagnostic::error(
+                "E2014",
+                sp,
+                format!("static `{}` is mutable state and cannot be used in a constant expression", name),
+            ));
+            return error_expr(sp);
+        }
+        let ty = self.p.statics[id].ty.clone();
+        mk(ExprKind::Static(id), ty, sp)
+    }
+
+    /// E4202: control flow may not leave a `critical` block (interrupts would
+    /// stay disabled). `loop_exit` is true for `break`/`continue`.
+    pub(crate) fn check_critical_exit(&mut self, what: &str, sp: Span, loop_exit: bool) {
+        let Some(&depth) = self.fx.critical.last() else { return };
+        if loop_exit && self.fx.loops.len() > depth {
+            return; // the loop is inside the critical block
+        }
+        self.err(
+            Diagnostic::error(
+                "E4202",
+                sp,
+                format!("`{}` would leave a `critical` block with interrupts disabled", what),
+            )
+            .help("compute a value inside `critical { .. }` and act on it after the block"),
+        );
     }
 
     pub(crate) fn num_unit_of(&self, e: &Expr) -> Unit {

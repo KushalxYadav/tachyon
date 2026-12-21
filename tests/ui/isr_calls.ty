@@ -1,0 +1,10 @@
+import mods::shared;
+
+@isr(priority = 4)
+fn handler() {}
+
+fn calls_isr() {
+    handler(); //~ E4204
+    shared::timer_isr(); //~ E4204
+}
+

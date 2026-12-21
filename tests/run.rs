@@ -9,7 +9,8 @@ use std::process::Command;
 use tachyon::codegen::{generate, CodegenOptions};
 use tachyon::driver::{analyze_with, Loader, Options};
 
-const CFLAGS: &[&str] = &["-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-Wno-type-limits", "-O2"];
+const CFLAGS: &[&str] =
+    &["-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-Wno-type-limits", "-O2", "-DTY_HOST"];
 
 fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("tachyon-run-tests-{}", std::process::id()));

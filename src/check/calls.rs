@@ -45,6 +45,7 @@ impl<'a> Checker<'a> {
     pub(crate) fn place_str(&self, e: &Expr) -> String {
         match &e.kind {
             ExprKind::Local(id) => self.fx.locals[*id].name.clone(),
+            ExprKind::Static(id) => self.p.statics[*id].name.clone(),
             ExprKind::Field(b, i) => {
                 let fname = match &b.ty {
                     Type::Struct(s) => self.p.structs[*s].fields[*i].0.clone(),
@@ -300,7 +301,8 @@ impl<'a> Checker<'a> {
 
     pub(crate) fn require_mut_place_pub(&mut self, e: &Expr) -> bool {
         let Some(p) = place_of(e) else { return false };
-        let l = &self.fx.locals[p.root];
+        let Root::Local(root) = p.root else { return true }; // statics are `static mut`
+        let l = &self.fx.locals[root];
         if l.mutable {
             return true;
         }
@@ -834,7 +836,8 @@ impl<'a> Checker<'a> {
             return;
         }
         let p = place_of(r).unwrap();
-        let l = &self.fx.locals[p.root];
+        let Root::Local(root) = p.root else { return }; // statics are `static mut`
+        let l = &self.fx.locals[root];
         if !l.mutable {
             let name = l.name.clone();
             let mut d =
