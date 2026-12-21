@@ -80,6 +80,15 @@ impl Walk {
                     self.expr(a, false);
                 }
             }
+            // nested blocks keep their own `critical` sections
+            ExprKind::If(c, t, els) => {
+                self.expr(c, false);
+                self.block(t);
+                if let Some(x) = els {
+                    self.expr(x, false);
+                }
+            }
+            ExprKind::Block(b) => self.block(b),
             _ => visit_children(e, &mut |c| self.expr(c, false)),
         }
     }

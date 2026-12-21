@@ -361,7 +361,7 @@ fn stack_check(mut a: Args) -> Result<(), ExitCode> {
         let (ccf, qual) = cc_frame.get(&cn.fns[e.func]).cloned().unwrap_or((0, "inlined".into()));
         let ccw = cc_worst(p, rt, &cc_frame, &cn, e.func, &mut Vec::new());
         let mw = e.worst.unwrap_or(0);
-        let ok = ccw.is_some_and(|w| w <= mw) && qual.trim() == "static";
+        let ok = ccw.is_some_and(|w| w <= mw) && matches!(qual.trim(), "static" | "dynamic,bounded");
         bad |= !ok;
         println!(
             "{:<w$} {:>7} B {:>7} B {:>8} B {:>8}  {}",

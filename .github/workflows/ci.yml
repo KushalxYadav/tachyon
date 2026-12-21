@@ -13,7 +13,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - name: Install C toolchains
-        run: sudo apt-get update && sudo apt-get install -y clang
+        run: sudo apt-get update && sudo apt-get install -y clang gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm
       - name: Format
         run: cargo fmt --check
       - name: Build
@@ -21,6 +21,8 @@ jobs:
       - name: Clippy (deny warnings)
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests (UI, end-to-end C11, stack model, fuzz, docs)
+        env:
+          REQUIRE_ARM: "1"
         run: cargo test
       - name: Heavy fuzz (verified mutants must compile)
         run: FUZZ_ITERS=300 cargo test --release --test robustness -- --ignored

@@ -1,0 +1,32 @@
+// Real-time rules and critical sections apply inside nested blocks.
+static mut N: i32 = 0;
+
+@realtime
+fn in_if(n: i32) -> i32 {
+    let mut i = 0;
+    if n > 0 {
+        while i < n { i = i + 1; } //~ E4003
+    }
+    return i;
+}
+
+@realtime
+fn in_match(n: i32) {
+    match n {
+        0 => { loop { } } //~ E4003
+        _ => { for i in 0..n { let q = i; } } //~ E4003
+    }
+}
+
+@realtime
+fn guarded(c: bool) {
+    if c { critical { N = 1; } }      // protected: no race
+}
+
+fn main() {
+    guarded(true);
+    match N { 0 => { critical { N = 3; } } _ => {} } //~ E4201
+}
+
+@isr(priority = 1)
+fn tick() { N = 2; }

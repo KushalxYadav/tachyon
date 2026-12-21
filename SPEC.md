@@ -379,10 +379,12 @@ for the selected target (`--target cortex-m` default, or `host`):
 frame(f) = round_up(overhead + Σ slots, stack_align)
 slots    = every parameter (mut params = one pointer), every `let`,
            pattern binding, `for` variable and its bound, `loop(max)`
-           counter, every compiler temporary, every aggregate-typed call
-           result, and the function's own aggregate return value — each
-           aligned to its natural alignment, with NO slot reuse
+           counter, every compiler temporary, every aggregate literal and
+           aggregate-typed call result, by-value arguments of externs, and
+           the function's own aggregate return value — each aligned to its
+           natural alignment, with NO slot reuse
 worst(f) = frame(f) + max(worst(callee) for callee in calls(f))
+           where library routines count as callees
 ```
 
 | Target | pointer | f64/i64 align | overhead (prologue) | frame rounding (incl. realignment) |
@@ -398,8 +400,18 @@ every example and run test with GCC (and Clang when present), both for the
 compiler's default target and for `-march=x86-64-v3` / `-march=x86-64-v4`,
 whose AVX stores make compilers realign frames to 32/64 bytes.
 
-Builtin math has a fixed model cost (`sin/cos/tan/atan2`: 32 bytes;
-everything else is inlined: 0). `tyc check --stack-report` prints the
+Library routines have a fixed stack cost, measured and rounded up:
+
+| Library stack (bytes) | `cortex-m` (newlib, libgcc) | `host` (glibc) |
+|---|---|---|
+| `f64` arithmetic, 64-bit division, conversions with `f64`/64-bit integers, float→int, `trace` | 96 | 0 (inline) |
+| `sqrt`, `atan2`, float `%` | 128 | 256 |
+| `sin`/`cos`/`tan` f32 · f64 (reduction of large arguments) | 512 · 896 | 256 · 256 |
+
+An extern's `@stack_max(K)` covers its own frame and callees; arguments passed
+to it by value are charged to the caller. `tests/target.rs` runs random
+programs on an emulated Cortex-M4F and on the host and checks that the deepest
+stack write never exceeds the bound. `tyc check --stack-report` prints the
 per-function frame and worst-case chain.
 
 ### 7.2 Interrupts and shared state
@@ -458,6 +470,10 @@ control flow is bounded, in abstract cycles from a per-target cost table:
 * sequences add; `if` and `match` take their most expensive branch, plus the
   comparisons and branch penalties that reach it; calls add the callee's
   worst case plus call overhead;
+* moving an aggregate (assignment, `let`, by-value argument, return, literal,
+  `match` scrutinee, `unwrap_or`, ...) costs one load and store per word, plus
+  a `memcpy` call for more than eight words; using a field or element in place
+  copies nothing;
 * `for` loops with constant bounds and `loop(max = N)` multiply their body
   cost (plus per-iteration overhead) by the trip count;
 * `while`, unbounded `loop`, recursion, `print`/`println` and externs
@@ -479,11 +495,23 @@ utilization.
 |---|---|---|
 | integer add/sub/logic/compare · multiply | 1 · 1 | 1 · 3 |
 | integer divide/remainder (total division adds a branch) | 12 + 3 | 25 + 15 |
+| 64-bit integer arithmetic · divide/remainder | 12 · 160 + 3 | 3 · 40 + 15 |
 | `f32` add/mul · divide · compare | 1 · 14 · 3 | 4 · 12 · 3 |
-| `f64` add/mul · divide · compare | 60 · 140 · 40 (software) | 4 · 15 · 3 |
+| `f64` add · mul · divide · compare | 160 · 1000 · 1450 · 90 (software) | 4 · 4 · 15 · 3 |
+| float `%` f32 · f64 (library loop) | 2800 · 35000 | 1500 · 12000 |
 | load · store · taken branch · call | 2 · 1 · 3 · 6 | 4 · 1 · 15 · 5 |
-| `sqrt` f32 · f64; `sin`/`cos`/`tan` f32 · f64 | 14 · 120; 120 · 300 | 15 · 20; 100 · 120 |
-| float→int cast (saturating helper, plus call) · loop iteration · `critical` entry+exit | 6 · 3 · 6 | 4 · 2 · 30 |
+| `sqrt` f32 · f64; `atan2` f32 · f64 | 50 · 1900; 200 · 4800 | 15 · 20; 200 · 600 |
+| `sin`/`cos`/`tan` f32 · f64 | 3000 · 20000 | 200 · 600 |
+| float→int cast to 32 · 64 bits (saturating helper, plus call); other conversions with `f64`/`i64` | 400 · 1100; 80 | 12 · 12; 5 |
+| loop iteration · `critical` entry+exit | 3 · 6 | 2 · 30 |
+
+The `cortex-m` library costs are 1.5 times the worst instruction count
+measured on newlib and libgcc over ordinary, huge, tiny and subnormal
+operands. Typical calls are much cheaper; the worst case is usually set by the
+reduction of a huge argument or by subnormal numbers.
+`tests/target.rs` checks that the instructions executed by random programs on
+an emulated Cortex-M4F never exceed the estimate. The `host` column is a rough
+guide and is not measured.
 
 The model ignores caches, wait states, bus contention and interrupts that
 preempt the measured code: it is a design-time budget, not a certified WCET.

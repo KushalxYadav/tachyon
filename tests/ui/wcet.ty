@@ -27,3 +27,21 @@ fn calls_budgeted() -> f32 {
     loop(max = 8) { s = s + fits(1.0); }
     return s;
 }
+
+// Copying an aggregate costs time in proportion to its size.
+struct Block { d: Array<f32, 500> }
+@wcet_max(200)
+fn copies(mut a: Block, mut b: Block) { //~ E4301
+    a = b;
+}
+
+@wcet_max(200)
+fn in_place(mut a: Block) {
+    a.d[3] = a.d[4];
+}
+
+// Float `%` and trigonometry are library loops.
+@wcet_max(1000)
+fn remainder(x: f32, y: f32) -> f32 { //~ E4301
+    return x % y;
+}

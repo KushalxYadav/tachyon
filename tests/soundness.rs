@@ -1,5 +1,5 @@
-//! Randomised soundness tests for the bounds, constant-folding, exclusivity
-//! and unit rules. Each compares the compiler with an independent oracle.
+//! Randomised soundness tests for the bounds, constant-folding, exclusivity,
+//! unit and data-race rules. Each compares the compiler with an independent oracle.
 //! `SOUND_CASES=N` scales every test.
 
 use std::process::Command;
@@ -817,4 +817,219 @@ fn units_match_an_independent_model() {
     assert_eq!(out.lines().count(), good.len());
     assert!(good.len() * 4 > n.min(1500) && illegal * 10 > n, "vacuous: {} legal, {} illegal", good.len(), illegal);
     eprintln!("units: {} legal run ({} compared), {} illegal, {} skipped", good.len(), compared, illegal, skipped);
+}
+
+// ------------------------------------------------------------ data races
+
+/// What a function body does to shared state, in order.
+enum Step {
+    /// static, whether it writes
+    Access(usize, bool),
+    Call(usize),
+    Critical(Vec<Step>),
+}
+
+fn gen_steps(r: &mut Rng, callees: &[usize], d: u32, out: &mut Vec<Step>, text: &mut String) {
+    for _ in 0..1 + r.below(3) {
+        match r.below(if d == 0 { 7 } else { 10 }) {
+            0..=4 => {
+                let s = r.below(3);
+                // every way of touching a static: (reads or writes, source)
+                let forms: [(bool, String); 9] = [
+                    (false, format!("let q = N{s};")),
+                    (false, format!("if N{s} > 3 {{ let q = 1; }}")),
+                    (false, format!("let q = look(N{s});")),
+                    (false, format!("let q = R{s}.len();")),
+                    (false, format!("match R{s}.latest() {{ Some(v) => {{ let q = v; }} None => {{}} }}")),
+                    (true, format!("N{s} = 4;")),
+                    (true, format!("bump(mut N{s});")),
+                    (true, format!("R{s}.push(1);")),
+                    (true, format!("for i in 0..2 {{ A{s}[i] = 2; }}")),
+                ];
+                let k = r.below(forms.len());
+                // N, R and A of the same number are three different statics
+                let class = [0, 0, 0, 1, 1, 0, 0, 1, 2][k];
+                out.push(Step::Access(s * 3 + class, forms[k].0));
+                text.push_str(&forms[k].1);
+            }
+            5 | 6 if !callees.is_empty() => {
+                let f = *r.pick(callees);
+                out.push(Step::Call(f));
+                text.push_str(&format!("h{f}();"));
+            }
+            7 | 8 => {
+                let mut inner = Vec::new();
+                text.push_str("critical {");
+                gen_steps(r, callees, d - 1, &mut inner, text);
+                text.push('}');
+                out.push(Step::Critical(inner));
+            }
+            9 => {
+                text.push_str("if true {");
+                gen_steps(r, callees, d - 1, out, text);
+                text.push('}');
+            }
+            _ => {}
+        }
+        text.push('\n');
+    }
+}
+
+/// Every access a context performs: (static, writes, interrupts masked).
+type Trace = Vec<(usize, bool, bool)>;
+
+fn trace(steps: &[Step], fns: &[Vec<Step>], masked: bool, called: &mut [bool], out: &mut Trace) {
+    for s in steps {
+        match s {
+            Step::Access(id, write) => out.push((*id, *write, masked)),
+            Step::Call(f) => {
+                called[*f] = true;
+                trace(&fns[*f], fns, masked, called, out);
+            }
+            Step::Critical(b) => trace(b, fns, true, called, out),
+        }
+    }
+}
+
+#[test]
+fn race_proof_matches_expanded_execution_traces() {
+    let mut r = Rng(0x4ace);
+    let n = cases(4000);
+    let (mut races, mut clean) = (0, 0);
+    for _ in 0..n {
+        let mut src = String::from(
+            "@realtime fn bump(mut x: i32) { x = x + 1; }\n@realtime fn look(x: i32) -> i32 { return x; }\n",
+        );
+        for s in 0..3 {
+            src.push_str(&format!(
+                "static mut N{s}: i32 = 0; static mut R{s}: RingBuf<i32, 4> = RingBuf::new(); static mut A{s}: Array<i32, 2> = [0; 2];\n"
+            ));
+        }
+        // helpers call only later helpers
+        let nh = r.below(4);
+        let mut helpers = Vec::new();
+        for h in 0..nh {
+            let later: Vec<usize> = (h + 1..nh).collect();
+            let (mut steps, mut text) = (Vec::new(), String::new());
+            gen_steps(&mut r, &later, 1, &mut steps, &mut text);
+            src.push_str(&format!("@realtime fn h{h}() {{ {text} }}\n"));
+            helpers.push(steps);
+        }
+        let all: Vec<usize> = (0..nh).collect();
+        // contexts: (rank, trace), where a higher rank preempts a lower one
+        let mut ctx: Vec<(u32, Trace)> = Vec::new();
+        let mut called = vec![false; nh];
+        for c in 0..2 + r.below(3) {
+            let (head, rank) = match (c, r.below(2)) {
+                (0, _) => ("fn main()".to_string(), 0),
+                (_, 0) => {
+                    let hz = 10 * (1 + r.below(3));
+                    (format!("@task(rate = {hz}[Hz]) fn c{c}()"), hz as u32)
+                }
+                _ => {
+                    let p = 1 + r.below(3);
+                    (format!("@isr(priority = {p}) fn c{c}()"), 1000 + p as u32)
+                }
+            };
+            let (mut steps, mut text) = (Vec::new(), String::new());
+            gen_steps(&mut r, &all, 2, &mut steps, &mut text);
+            src.push_str(&format!("{head} {{ {text} }}\n"));
+            let mut t = Vec::new();
+            trace(&steps, &helpers, false, &mut called, &mut t);
+            ctx.push((rank, t));
+        }
+        // helpers nothing runs are callable from C in the background
+        for h in 0..nh {
+            if !called[h] {
+                let mut t = Vec::new();
+                trace(&helpers[h], &helpers, false, &mut called, &mut t);
+                ctx.push((0, t));
+            }
+        }
+        let race = ctx.iter().any(|(ra, ta)| {
+            ta.iter()
+                .filter(|a| !a.2)
+                .any(|a| ctx.iter().any(|(rb, tb)| rb > ra && tb.iter().any(|b| b.0 == a.0 && (a.1 || b.1))))
+        });
+        let cs = codes(&src);
+        assert!(cs.iter().all(|c| *c == "E4201"), "unexpected {:?} for:\n{}", cs, src);
+        assert_eq!(!cs.is_empty(), race, "compiler reports {:?}, traces race = {}:\n{}", cs, race, src);
+        if race {
+            races += 1;
+        } else {
+            clean += 1;
+        }
+    }
+    assert!(races * 10 > n && clean * 10 > n, "unbalanced: {} races, {} clean", races, clean);
+    eprintln!("races: {} rejected, {} accepted", races, clean);
+}
+
+// ------------------------------------------------------------ real-time rules
+
+/// Random nesting of every block construct; each forbidden construct placed
+/// anywhere in it adds the code it must be reported with.
+fn gen_rt(r: &mut Rng, d: u32, want: &mut Vec<&'static str>) -> String {
+    if d == 0 || r.below(6) == 0 {
+        return match r.below(24) {
+            0 => {
+                want.push("E4003");
+                "while n > 3 { let w = 1; }".into()
+            }
+            1 => {
+                want.push("E4003");
+                "loop { break; }".into()
+            }
+            2 => {
+                want.push("E4003");
+                "for k in 0..n { let w = k; }".into()
+            }
+            3 => {
+                want.push("E4004");
+                "println(\"x\");".into()
+            }
+            4 => {
+                want.push("E4004");
+                "untrusted();".into()
+            }
+            5 => {
+                want.push("E4002");
+                "let w = plain(n);".into()
+            }
+            _ => "let w = n + fine(n);".into(),
+        };
+    }
+    let (a, b) = (gen_rt(r, d - 1, want), if r.below(2) == 0 { gen_rt(r, d - 1, want) } else { String::new() });
+    match r.below(9) {
+        0 => format!("if n > 1 {{ {a} }} else {{ {b} }}"),
+        1 => format!("if n > 1 {{ {a} }} else if n > 0 {{ {b} }}"),
+        2 => format!("match n {{ 0 => {{ {a} }} _ => {{ {b} }} }}"),
+        3 => format!("for i in 0..3 {{ {a} {b} }}"),
+        4 => format!("loop(max = 4) {{ {a} {b} }}"),
+        5 => format!("critical {{ {a} {b} }}"),
+        6 => format!("let v = if n > 2 {{ {a} 1 }} else {{ {b} 2 }};"),
+        7 => format!("let v = fine(if n > 2 {{ {a} 1 }} else {{ 2 }}); {b}"),
+        _ => format!("{a} {b}"),
+    }
+}
+
+#[test]
+fn real_time_rules_apply_at_every_nesting_depth() {
+    let mut r = Rng(0x4ea1);
+    let n = cases(4000);
+    let mut rejected = 0;
+    for _ in 0..n {
+        let mut want = Vec::new();
+        let body = gen_rt(&mut r, 4, &mut want);
+        let src = format!(
+            "extern \"C\" fn untrusted();\nfn plain(x: i32) -> i32 {{ return x; }}\n\
+             @realtime fn fine(x: i32) -> i32 {{ return x; }}\n@realtime fn f(n: i32) {{ {body} }}"
+        );
+        let mut got = codes(&src);
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want, "\n{}", src);
+        rejected += !want.is_empty() as usize;
+    }
+    assert!(rejected * 10 > n && rejected * 10 < n * 9, "{} of {} rejected", rejected, n);
+    eprintln!("real-time rules: {} of {} rejected", rejected, n);
 }
