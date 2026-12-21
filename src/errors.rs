@@ -102,6 +102,9 @@ catalog! {
         "A struct contains itself by value (directly or through containers).",
     "E2017" => "invalid program entry point":
         "`fn main` must take no parameters and return `()` or `i32`.",
+    "E2018" => "operand never produces a value":
+        "An expression that always leaves the function or loop (`return`, `break`, `continue`)\n\
+         is used where a value is needed. Write it as a statement of its own.",
     // ---- memory safety ---------------------------------------------------
     "E3001" => "exclusivity violation":
         "Law of Exclusivity: while a place is passed as `mut`, no other argument of the same\n\

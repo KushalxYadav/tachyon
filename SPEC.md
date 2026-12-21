@@ -222,7 +222,12 @@ runtime trace of a unit is the constant factor of an explicit `.to[u]()`.
 Unsuffixed literals are *flexible*: an integer literal adopts any integer or
 float type demanded by context, a float literal any float type. Without
 context integers default to `i32` and floats to `f64`. A literal's unit is part
-of its type (`2.0` is dimensionless; `2.0[m]` has unit `m`).
+of its type (`2.0` is dimensionless; `2.0[m]` has unit `m`). The target of a
+cast is a context too: in `(1 << n) as i64` the literal, and so the shift, is
+`i64`. Write `((1 as i32) << n) as i64` to shift an `i32`.
+Context reaches a literal through `[i]`, `.get(i)`, `.unwrap_or(d)`, branches
+and blocks: `let x: i64 = [1, 2][0];` indexes an array of `i64`. An untyped
+receiver of `.unwrap_or(d)` also takes the type of `d`.
 There are no implicit conversions between distinct numeric types: use `as`.
 `x as T` converts the numeric kind and **preserves** the unit when `T` has no
 unit annotation; with an annotation the units must match (`E2012`).
@@ -266,6 +271,11 @@ Precedence (high → low): postfix (`()` `.f` `.m()` `[i]` `?`), unary (`-` `!`)
 assignment / transition. Struct literals are not allowed in `if`/`while`/`match`
 heads (as in Rust). Evaluation order is strictly left to right.
 
+An expression that always leaves (`return`, `break`, `continue`, or a block
+ending in one) may be a statement, a branch, a block tail or the operand of
+`return`. Where a value is needed, as in a condition or an argument, it is an
+error (`E2018`).
+
 Patterns: `_`, a binding name, integer/bool literals, `Some(p)`, `None`,
 `Ok(p)`, `Err(p)`, `Enum::Variant`, `Fsm::State` or a bare state/variant name.
 
@@ -285,7 +295,7 @@ Patterns: `_`, a binding name, integer/bool literals, `Some(p)`, `None`,
 |---|---|---|
 | numeric | `.to[u]()` | rescaled value |
 | numeric | `.value()` | dimensionless value |
-| `Array<T,N>` | `.len()` | `i32` (compile-time constant `N`) |
+| `Array<T,N>` | `.len()` | `i32` (constant `N`; the receiver is still evaluated) |
 | `Array<T,N>` | `.get(i)` | `Option<T>` |
 | `Array<T,N>` | `.set(i, v)` | `bool` (false if out of range; mutates) |
 | `RingBuf<T,N>` | `RingBuf::new()` | empty buffer (type from context) |

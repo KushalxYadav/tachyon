@@ -1,0 +1,39 @@
+// An expression that always leaves is a statement, never an operand.
+struct S { x: i32 }
+
+fn take(a: i32, b: i32) -> i32 { return a + b; }
+
+fn cond(a: i32) -> i32 {
+    if { return a; } { return 1; } //~ E2018
+    return 2;
+}
+fn arg(a: i32) -> i32 {
+    return take(a, { return 3; }); //~ E2018
+}
+fn field(a: i32) -> i32 {
+    let s = S { x: { return a; } }; //~ E2018
+    return s.x;
+}
+fn element(a: i32) -> i32 {
+    return [a, { return 3; }].len(); //~ E2018
+}
+fn operand(a: i32) -> i32 {
+    return a + { return 3; }; //~ E2018
+}
+fn logic(a: i32) -> bool {
+    return a > 0 && { return true; }; //~ E2018
+}
+fn in_loop() {
+    while true {
+        let x: i32 = { break; }; //~ E2018
+    }
+}
+
+// Statements, branches and tails may leave, and so may `return`'s operand.
+fn fine(a: i32) -> i32 {
+    let x = if a > 0 { a } else { return 0; };
+    let y = match x { 1 => 5, _ => { return x; } };
+    return y;
+}
+
+fn main() { println("{}", take(cond(1), arg(1)) + field(1) + element(1) + fine(1)); }

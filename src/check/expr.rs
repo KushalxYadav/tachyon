@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::{join_kind, num_unit, suggest, Checker, LoopCtx, Site, TypeName};
+use super::{join_kind, no_value, num_unit, suggest, Checker, Compat, LoopCtx, Site, TypeName};
 use crate::ast::{self, BinOp, UnOp};
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
@@ -31,6 +31,13 @@ impl<'a> Checker<'a> {
         let tail = b.tail.as_ref().map(|t| {
             let mut e = self.expr(t, expected);
             if expected == Some(&Type::Void) {
+                self.finish(&mut e);
+            }
+            if diverges {
+                // never reached, so no one else will settle its literals
+                if let Some(t) = expected.filter(|t| matches!(self.compat(&e.ty, t), Compat::Ok)) {
+                    self.retype(&mut e, t);
+                }
                 self.finish(&mut e);
             }
             Box::new(e)
@@ -149,6 +156,8 @@ impl<'a> Checker<'a> {
                 };
                 let var_iv = match (self.interval(&a), self.interval(&b)) {
                     (Some((lo, _)), Some((_, hi))) if lo < hi => Some((lo, hi - 1)),
+                    // the body never runs: any one value describes the variable
+                    (Some((lo, _)), Some(_)) => Some((lo, lo)),
                     _ => None,
                 };
                 self.fx.scopes.push(HashMap::new());
@@ -454,6 +463,10 @@ impl<'a> Checker<'a> {
         }
         match (op, &ty) {
             (_, Type::Error) => error_expr(sp),
+            (_, Type::Never) => {
+                self.err(no_value(e.span));
+                error_expr(sp)
+            }
             (UnOp::Neg, Type::Num(k, _)) => {
                 if !k.is_signed() && !k.is_float() {
                     self.err(Diagnostic::error("E2011", sp, format!("cannot negate unsigned type `{}`", self.ts(&ty))));
@@ -478,6 +491,10 @@ impl<'a> Checker<'a> {
 
     pub(crate) fn binary_typed(&mut self, op: BinOp, mut l: Expr, mut r: Expr, sp: Span) -> Expr {
         if l.ty.is_error() || r.ty.is_error() {
+            return error_expr(sp);
+        }
+        if let Some(x) = [&l, &r].into_iter().find(|x| x.ty == Type::Never) {
+            self.err(no_value(x.span));
             return error_expr(sp);
         }
         match op {

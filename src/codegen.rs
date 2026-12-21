@@ -764,6 +764,11 @@ impl<'a> Gen<'a> {
                 if v.is_empty() {
                     return String::new();
                 }
+                if p == v {
+                    // `x = x`: C compilers warn about a self-assignment
+                    self.line(&format!("(void){};", p));
+                    return String::new();
+                }
                 format!("{} = {}", p, v)
             }
             ExprKind::Transition(place, fsm, s) => {
@@ -973,6 +978,10 @@ impl<'a> Gen<'a> {
             Type::Num(k, _) => Some(*k),
             _ => None,
         };
+        if let (BinOp::BitXor, ExprKind::Int(x), ExprKind::Int(y), Some(k)) = (op, &l.kind, &r.kind, k) {
+            // GCC and Clang take `2 ^ 6` for a mistyped power
+            return format!("({})", int_lit(x ^ y, k));
+        }
         match (op, k) {
             (BinOp::And, _) => format!("({} && {})", a, b),
             (BinOp::Or, _) => format!("({} || {})", a, b),

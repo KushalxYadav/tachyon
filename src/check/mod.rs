@@ -1769,6 +1769,7 @@ impl<'a> Checker<'a> {
             fx.scopes[0].insert(l.name.clone(), i);
         }
         self.fx = fx;
+        let errors = self.d.items.len();
         let expected = if ret == Type::Void { Type::Void } else { ret.clone() };
         let mut b = self.block(body, Some(&expected));
         if ret != Type::Void && !ret.is_error() {
@@ -1790,6 +1791,16 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+        }
+        let mut spans = Vec::new();
+        if self.d.items.len() == errors {
+            diverging_block(&b, &mut spans);
+        }
+        if cfg!(debug_assertions) && !self.d.has_errors() && spans.is_empty() {
+            visit_block(&b, &mut |e| assert_settled(e));
+        }
+        for sp in spans {
+            self.err(no_value(sp));
         }
         let fx = std::mem::take(&mut self.fx);
         let f = &mut self.p.fns[fid];
@@ -2040,7 +2051,27 @@ impl<'a> Checker<'a> {
                     self.retype(x, t);
                 }
             }
-            ExprKind::Method(Method::OptUnwrapOr | Method::ResUnwrapOr, _, args) => {
+            ExprKind::Index(x, _) => {
+                if let Type::Array(_, n) = x.ty {
+                    self.retype(x, &Type::Array(Box::new(want.clone()), n));
+                }
+            }
+            ExprKind::Method(Method::ArrGet | Method::RbGet | Method::RbLatest | Method::RbAverage, x, _) => {
+                let recv = match (&x.ty, want) {
+                    (Type::Array(_, n), Type::Option(t)) => Some(Type::Array(t.clone(), *n)),
+                    (Type::RingBuf(_, n), Type::Option(t)) => Some(Type::RingBuf(t.clone(), *n)),
+                    _ => None,
+                };
+                if let Some(t) = recv {
+                    self.retype(x, &t);
+                }
+            }
+            ExprKind::Method(Method::OptUnwrapOr | Method::ResUnwrapOr, x, args) => {
+                let recv = match &x.ty {
+                    Type::Result(_, err) => Type::Result(Box::new(want.clone()), err.clone()),
+                    _ => Type::Option(Box::new(want.clone())),
+                };
+                self.retype(x, &recv);
                 for a in args.iter_mut() {
                     self.retype(a, want);
                 }
@@ -2079,5 +2110,71 @@ pub(crate) fn join_kind(a: NumKind, b: NumKind) -> Option<NumKind> {
         (IntLit, k) | (k, IntLit) => Some(k),
         (FloatLit, k) | (k, FloatLit) if k.is_float() => Some(k),
         _ => None,
+    }
+}
+
+/// Every literal must have a concrete type once a body is checked: the code
+/// generator would silently pick the default for one that does not.
+fn assert_settled(e: &Expr) {
+    assert!(!e.ty.is_soft(), "the literal type `{:?}` was never settled at {:?}", e.ty, e.span);
+    visit_children(e, &mut |c| assert_settled(c));
+}
+
+// ------------------------------------------------------------ E2018
+
+pub(crate) fn no_value(sp: Span) -> Diagnostic {
+    Diagnostic::error("E2018", sp, "this expression never produces a value")
+        .label("control always leaves here")
+        .help("make the `return`, `break` or `continue` a statement of its own")
+}
+
+/// Collects operands of type `!`. Only statements, block tails, branches and
+/// the operand of `return` may diverge; anywhere else a value is needed.
+fn diverging_expr(e: &Expr, out: &mut Vec<Span>) {
+    match &e.kind {
+        ExprKind::If(c, t, els) => {
+            diverging_operand(c, out);
+            diverging_block(t, out);
+            if let Some(x) = els {
+                diverging_expr(x, out);
+            }
+        }
+        ExprKind::Match(s, arms) => {
+            diverging_operand(s, out);
+            arms.iter().for_each(|a| diverging_expr(&a.body, out));
+        }
+        ExprKind::Block(b) => diverging_block(b, out),
+        ExprKind::Return(Some(v)) => diverging_expr(v, out),
+        _ => visit_children(e, &mut |c| diverging_operand(c, out)),
+    }
+}
+
+fn diverging_operand(e: &Expr, out: &mut Vec<Span>) {
+    if e.ty == Type::Never {
+        out.push(e.span);
+    } else {
+        diverging_expr(e, out);
+    }
+}
+
+fn diverging_block(b: &Block, out: &mut Vec<Span>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let(_, e) => diverging_operand(e, out),
+            Stmt::Expr(e) => diverging_expr(e, out),
+            Stmt::While { cond, body, .. } => {
+                diverging_operand(cond, out);
+                diverging_block(body, out);
+            }
+            Stmt::For { start, end, body, .. } => {
+                diverging_operand(start, out);
+                diverging_operand(end, out);
+                diverging_block(body, out);
+            }
+            Stmt::Loop { body, .. } | Stmt::Critical { body, .. } => diverging_block(body, out),
+        }
+    }
+    if let Some(t) = &b.tail {
+        diverging_expr(t, out);
     }
 }
