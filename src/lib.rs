@@ -9,6 +9,7 @@
 pub mod ast;
 pub mod check;
 pub mod codegen;
+pub mod concurrency;
 pub mod diag;
 pub mod driver;
 pub mod errors;

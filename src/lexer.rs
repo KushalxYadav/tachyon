@@ -33,6 +33,8 @@ pub enum Tok {
     Pub,
     Import,
     Impl,
+    Static,
+    Critical,
     // delimiters
     LParen,
     RParen,
@@ -116,6 +118,8 @@ impl Tok {
             Tok::Pub => "pub",
             Tok::Import => "import",
             Tok::Impl => "impl",
+            Tok::Static => "static",
+            Tok::Critical => "critical",
             Tok::LParen => "(",
             Tok::RParen => ")",
             Tok::LBrace => "{",
@@ -192,6 +196,8 @@ fn keyword(s: &str) -> Option<Tok> {
         "pub" => Tok::Pub,
         "import" => Tok::Import,
         "impl" => Tok::Impl,
+        "static" => Tok::Static,
+        "critical" => Tok::Critical,
         _ => return None,
     })
 }

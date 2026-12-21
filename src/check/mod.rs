@@ -49,6 +49,8 @@ pub(crate) struct FnCtx {
     pub loops: Vec<LoopCtx>,
     pub intervals: HashMap<usize, (i128, i128)>,
     pub in_const: bool,
+    /// Loop depth at the entry of each enclosing `critical` block.
+    pub critical: Vec<usize>,
 }
 
 impl Default for FnCtx {
@@ -60,6 +62,7 @@ impl Default for FnCtx {
             loops: Vec::new(),
             intervals: HashMap::new(),
             in_const: false,
+            critical: Vec::new(),
         }
     }
 }
@@ -114,6 +117,8 @@ pub struct Checker<'a> {
     pub(crate) type_names: HashMap<(usize, String), TypeName>,
     pub(crate) fn_names: HashMap<(usize, String), usize>,
     pub(crate) const_names: HashMap<(usize, String), usize>,
+    pub(crate) static_names: HashMap<(usize, String), usize>,
+    static_asts: Vec<(usize, ast::StaticDecl)>,
     pub(crate) pub_types: HashSet<(usize, String)>,
     pub(crate) pub_values: HashSet<(usize, String)>,
     const_asts: Vec<(usize, ast::ConstDecl)>,
@@ -163,6 +168,8 @@ pub fn check_modules(mods: &[Module], diags: &mut Diags) -> Program {
         type_names: HashMap::new(),
         fn_names: HashMap::new(),
         const_names: HashMap::new(),
+        static_names: HashMap::new(),
+        static_asts: Vec::new(),
         pub_types: HashSet::new(),
         pub_values: HashSet::new(),
         const_asts: Vec::new(),
@@ -325,6 +332,10 @@ impl<'a> Checker<'a> {
         for id in 0..self.const_asts.len() {
             self.ensure_const(id);
         }
+        // 4b. statics (constant initialisers)
+        for id in 0..self.static_asts.len() {
+            self.check_static(id);
+        }
         // 5. bodies
         for (mi, m) in mods.iter().enumerate() {
             self.cur = mi;
@@ -370,6 +381,22 @@ impl<'a> Checker<'a> {
         let cur = self.cur;
         match item {
             ast::Item::Import(_) | ast::Item::Impl(_) => {}
+            ast::Item::Static(st) => {
+                self.no_attrs(&st.attrs, "static");
+                self.ident_ok(&st.name.name, st.name.span);
+                if self.declare_value(&st.name, st.public) {
+                    let idx = self.p.statics.len();
+                    self.static_names.insert((cur, st.name.name.clone()), idx);
+                    self.static_asts.push((cur, st.clone()));
+                    let name = self.qual(&st.name.name);
+                    self.p.statics.push(StaticDef {
+                        name,
+                        ty: Type::Error,
+                        value: ConstVal::Int(0),
+                        span: st.name.span,
+                    });
+                }
+            }
             ast::Item::Struct(s) => {
                 self.no_attrs(&s.attrs, "struct");
                 if self.declare_type(&s.name, s.public) {
@@ -595,6 +622,59 @@ impl<'a> Checker<'a> {
     }
 
     /// Look up a constant named `name` in module `m`, checking visibility.
+    /// Look up a `static mut` named `name` in module `m`, checking visibility.
+    pub(crate) fn static_in(&mut self, m: usize, name: &ast::Ident) -> Option<usize> {
+        let key = (m, name.name.clone());
+        let id = self.static_names.get(&key).copied()?;
+        let public = self.pub_values.contains(&key);
+        self.check_visible(m, public, "static", name);
+        Some(id)
+    }
+
+    /// Type-check a static's declaration and fold its initialiser.
+    fn check_static(&mut self, id: usize) {
+        let (sm, decl) = self.static_asts[id].clone();
+        let saved_mod = std::mem::replace(&mut self.cur, sm);
+        let ty = self.resolve_type(&decl.ty);
+        if self.p.contains_fsm(&ty) {
+            self.err(
+                Diagnostic::error(
+                    "E4203",
+                    decl.ty.span,
+                    format!("static `{}` cannot hold a verified fsm (type `{}`)", decl.name.name, self.ts(&ty)),
+                )
+                .note("an interrupt could change a shared state machine behind the transition proof")
+                .help("keep fsm values in task state passed as `mut` parameters"),
+            );
+        }
+        if matches!(ty, Type::Void) {
+            self.err(Diagnostic::error("E2001", decl.ty.span, "a static cannot have type `()`"));
+        }
+        let saved = std::mem::take(&mut self.fx);
+        self.fx.in_const = true;
+        let mut e = self.expr(&decl.value, Some(&ty));
+        self.coerce(&mut e, &ty, Site::Let);
+        self.fx = saved;
+        let value = if e.ty.is_error() || ty.is_error() {
+            ConstVal::Int(0)
+        } else {
+            match self.const_eval(&e) {
+                Some(v) => v,
+                None => {
+                    self.err(Diagnostic::error(
+                        "E2014",
+                        decl.value.span,
+                        "static initializer is not a compile-time constant",
+                    ));
+                    ConstVal::Int(0)
+                }
+            }
+        };
+        self.p.statics[id].ty = ty;
+        self.p.statics[id].value = value;
+        self.cur = saved_mod;
+    }
+
     pub(crate) fn const_in(&mut self, m: usize, name: &ast::Ident) -> Option<usize> {
         let key = (m, name.name.clone());
         let c = self.const_names.get(&key).copied()?;
@@ -643,7 +723,10 @@ impl<'a> Checker<'a> {
     fn declare_type(&mut self, name: &ast::Ident, public: bool) -> bool {
         self.ident_ok(&name.name, name.span);
         let key = (self.cur, name.name.clone());
-        if self.fn_names.contains_key(&key) || self.const_names.contains_key(&key) {
+        if self.fn_names.contains_key(&key)
+            || self.const_names.contains_key(&key)
+            || self.static_names.contains_key(&key)
+        {
             self.err(Diagnostic::error(
                 "E1002",
                 name.span,
@@ -707,7 +790,10 @@ impl<'a> Checker<'a> {
             ));
             return false;
         }
-        if self.fn_names.contains_key(&key) || self.const_names.contains_key(&key) {
+        if self.fn_names.contains_key(&key)
+            || self.const_names.contains_key(&key)
+            || self.static_names.contains_key(&key)
+        {
             self.err(Diagnostic::error(
                 "E1002",
                 name.span,
@@ -1339,6 +1425,7 @@ impl<'a> Checker<'a> {
             ExprKind::EnumVariant(_, v) => ConstVal::Enum(*v),
             ExprKind::FsmNew(i) => ConstVal::Enum(self.p.fsms[*i].initial),
             ExprKind::None => ConstVal::None,
+            ExprKind::RingNew => ConstVal::EmptyRing,
             ExprKind::Some(x) => ConstVal::Some(Box::new(self.const_eval(x)?)),
             ExprKind::If(c, t, els) => {
                 let c = self.const_eval(c)?;
@@ -1435,6 +1522,19 @@ impl<'a> Checker<'a> {
         }
         let ret = ret.map(|t| self.resolve_type(t)).unwrap_or(Type::Void);
         let fattrs = self.fn_attrs(attrs, is_extern);
+        if fattrs.isr_priority.is_some() && (!ps.is_empty() || ret != Type::Void || fattrs.is_task) {
+            self.err(
+                Diagnostic::error(
+                    "E4006",
+                    name.span,
+                    format!(
+                        "interrupt handler `{}` must take no parameters, return `()`, and not be a `@task`",
+                        name.name
+                    ),
+                )
+                .help("share data with the rest of the program through `static mut` items"),
+            );
+        }
         if fattrs.is_task && (ps.len() > 1 || ps.iter().any(|p| !p.mutable)) {
             self.err(
                 Diagnostic::error(
@@ -1497,6 +1597,27 @@ impl<'a> Checker<'a> {
                         out.realtime = true;
                     }
                 }
+                "isr" => {
+                    if is_extern {
+                        self.err(Diagnostic::error("E0102", a.span, "`@isr` cannot be applied to extern functions"));
+                        continue;
+                    }
+                    let prio = match a.args.as_slice() {
+                        [ast::AttrArg { key: Some(k), value }] if k.name == "priority" => match &value.kind {
+                            ast::ExprKind::Int(v, None) if (1..=255).contains(v) => Some(*v as u32),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match prio {
+                        Some(p) => out.isr_priority = Some(p),
+                        None => self.err(
+                            Diagnostic::error("E4006", a.span, "`@isr` requires `priority = N` with N in 1..=255")
+                                .help("higher numbers preempt lower ones, e.g. `@isr(priority = 3)`"),
+                        ),
+                    }
+                    out.realtime = true;
+                }
                 "task" => {
                     if is_extern {
                         self.err(Diagnostic::error("E0102", a.span, "`@task` cannot be applied to extern functions"));
@@ -1547,7 +1668,7 @@ impl<'a> Checker<'a> {
                 }
                 _ => {
                     let mut d = Diagnostic::error("E0102", a.name.span, format!("unknown attribute `@{}`", n));
-                    if let Some(s) = suggest(n, ["realtime", "stack_max", "task"].into_iter()) {
+                    if let Some(s) = suggest(n, ["realtime", "stack_max", "task", "isr"].into_iter()) {
                         d = d.help(format!("did you mean `@{}`?", s));
                     }
                     self.err(d);

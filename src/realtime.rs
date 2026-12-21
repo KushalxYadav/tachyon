@@ -91,6 +91,10 @@ impl<'a> Collect<'a> {
         for s in &b.stmts {
             match s {
                 Stmt::Let(_, e) | Stmt::Expr(e) => self.expr(e),
+                Stmt::Critical { body, .. } => {
+                    self.temps.push(Type::num(NumKind::U32)); // saved interrupt state
+                    self.block(body);
+                }
                 Stmt::While { cond, body, span } => {
                     self.loops.push((*span, "`while` loop"));
                     self.expr(cond);
@@ -220,6 +224,25 @@ pub fn verify(prog: &Program, target: &Target, diags: &mut Diags) -> RtAnalysis 
         calls[fid] = c.calls.clone();
         frames[fid] = frame_of(prog, f, &c.temps, c.builtin_cost, target);
         per_fn[fid] = Some(c);
+    }
+
+    // Interrupt handlers are invoked by hardware only (E4204): a call from
+    // code would hide the handler's real execution context from the race proof.
+    for f in prog.fns.iter() {
+        for cs in calls_of(&per_fn, prog, f) {
+            let g = &prog.fns[cs.callee];
+            if g.attrs.isr_priority.is_some() {
+                diags.push(
+                    Diagnostic::error(
+                        "E4204",
+                        cs.span,
+                        format!("interrupt handler `{}` cannot be called directly", g.name),
+                    )
+                    .secondary(g.name_span, "declared `@isr` here")
+                    .help("move the shared logic into a `@realtime` function called by both"),
+                );
+            }
+        }
     }
 
     // Rules 2-4: callee trust and loop bounds, per real-time function.
@@ -382,6 +405,11 @@ pub fn verify(prog: &Program, target: &Target, diags: &mut Diags) -> RtAnalysis 
     }
 
     RtAnalysis { calls, stack, target: *target }
+}
+
+fn calls_of(per_fn: &[Option<Collect>], prog: &Program, f: &FnDef) -> Vec<CallSite> {
+    let fid = prog.fns.iter().position(|g| std::ptr::eq(g, f)).unwrap();
+    per_fn[fid].as_ref().map(|c| c.calls.clone()).unwrap_or_default()
 }
 
 fn find_cycle(graph: &[Vec<usize>], comp: &[usize], start: usize) -> Vec<usize> {

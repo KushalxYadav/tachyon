@@ -1,0 +1,9 @@
+// Shared state exported from a module.
+pub static mut EVENTS: i32 = 0;
+static mut PRIVATE_COUNT: i32 = 0;
+
+@isr(priority = 5)
+pub fn timer_isr() {
+    EVENTS = EVENTS + 1;
+    PRIVATE_COUNT = PRIVATE_COUNT + 1;
+}

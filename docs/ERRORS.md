@@ -183,7 +183,7 @@ The worst-case stack depth of the call DAG rooted at a @stack_max(N) function ex
 
 ### E4006 — invalid real-time attribute
 
-@stack_max needs a positive integer byte count; @task needs `rate = X[Hz]` with a frequency unit and a positive rate; a task takes no parameters or a single `mut` state parameter, and returns `()`.
+@stack_max needs a positive integer byte count; @isr needs `priority = N` (1..=255), takes no parameters and returns `()`; @task needs `rate = X[Hz]` with a frequency unit and a positive rate; a task takes no parameters or a single `mut` state parameter, and returns `()`.
 
 ## Verified finite state machines
 
@@ -210,3 +210,21 @@ FSM values are created only with `Fsm::new()` (initial state) and change only vi
 ### E4106 — malformed fsm declaration
 
 Duplicate state, unknown target or initial state, or a `terminal` state with outgoing transitions.
+
+## Interrupts and shared state
+
+### E4201 — data race on shared state
+
+A `static mut` is accessed outside `critical { .. }` while a context that can preempt it (a faster task, or a higher-priority interrupt handler) also accesses it, and one of the two accesses writes. Contexts: main < tasks (by rate) < `@isr` (by priority). Accesses reached only from inside a critical section count as protected.
+
+### E4202 — control flow leaves a critical section
+
+`return`, `?`, or `break`/`continue` to a loop outside the block would leave `critical { .. }` with interrupts still disabled.
+
+### E4203 — invalid static
+
+A `static mut` cannot hold a verified fsm: an interrupt could change the state behind the transition proof. Keep fsm values in task state passed as `mut` parameters.
+
+### E4204 — interrupt handler called directly
+
+`@isr` functions are invoked by hardware only; calling one from code would hide its real execution context from the race proof. Share the logic through a `@realtime` function.

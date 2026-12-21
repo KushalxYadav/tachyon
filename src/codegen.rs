@@ -232,6 +232,7 @@ pub struct CNames {
     pub variants: Vec<Vec<String>>,
     pub states: Vec<Vec<String>>,
     pub consts: Vec<String>,
+    pub statics: Vec<String>,
 }
 
 fn user_mangle(name: &str) -> String {
@@ -281,7 +282,8 @@ impl CNames {
             .map(|f| if f.is_extern { f.name.clone() } else { claim(format!("ty_{}", flat(&f.name))) })
             .collect();
         let consts = p.consts.iter().map(|c| claim(format!("tyk_{}", flat(&c.name)))).collect();
-        CNames { fns, structs, enums, fsms, variants, states, consts }
+        let statics = p.statics.iter().map(|st| claim(format!("tys_{}", flat(&st.name)))).collect();
+        CNames { fns, structs, enums, fsms, variants, states, consts, statics }
     }
 
     /// Suffix used in `TY_TASK_<NAME>_*` macros for a task function.
@@ -301,6 +303,8 @@ struct Gen<'a> {
     uses_stdio: bool,
     uses_trace: bool,
     used_consts: HashSet<usize>,
+    used_statics: HashSet<usize>,
+    uses_critical: bool,
     // current function
     out: String,
     indent: usize,
@@ -429,6 +433,9 @@ impl<'a> Gen<'a> {
         }
         for f in 0..self.p.fsms.len() {
             self.need(&Type::Fsm(f));
+        }
+        for st in &self.p.statics {
+            self.need(&st.ty);
         }
         for c in &self.p.consts {
             self.need(&c.ty);
@@ -717,6 +724,10 @@ impl<'a> Gen<'a> {
             ExprKind::Bool(b) => (if *b { "true" } else { "false" }).into(),
             ExprKind::Str(s) => c_str(s),
             ExprKind::Local(id) => self.local(*id),
+            ExprKind::Static(id) => {
+                self.used_statics.insert(*id);
+                self.cn.statics[*id].clone()
+            }
             ExprKind::Const(id) => {
                 self.used_consts.insert(*id);
                 self.cn.consts[*id].clone()
@@ -1363,6 +1374,21 @@ impl<'a> Gen<'a> {
                 self.indent -= 1;
                 self.line("}");
             }
+            Stmt::Critical { body, .. } => {
+                // interrupts off; the fences stop the C compiler from moving
+                // shared-memory accesses across the section boundaries
+                self.uses_critical = true;
+                let t = self.fresh();
+                self.line("{");
+                self.indent += 1;
+                self.line(&format!("const uint32_t {} = tyrt_irq_save();", t));
+                self.line("TYRT_FENCE();");
+                self.block_stmts(body, None);
+                self.line("TYRT_FENCE();");
+                self.line(&format!("tyrt_irq_restore({});", t));
+                self.indent -= 1;
+                self.line("}");
+            }
             Stmt::Loop { max, body, .. } => {
                 match max {
                     Some(n) => {
@@ -1559,6 +1585,7 @@ fn const_init(g: &Gen, v: &ConstVal, t: &Type) -> String {
             format!("{{ .data = {{ {} }} }}", items.join(", "))
         }
         (ConstVal::None, _) => "{ .is_some = false }".into(),
+        (ConstVal::EmptyRing, _) => "{ .head = 0u, .len = 0u }".into(),
         (ConstVal::Some(x), Type::Option(t)) => format!("{{ .is_some = true, .value = {} }}", const_init(g, x, t)),
         _ => "0".into(),
     }
@@ -1663,6 +1690,8 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
         uses_stdio: false,
         uses_trace: false,
         used_consts: HashSet::new(),
+        used_statics: HashSet::new(),
+        uses_critical: false,
         out: String::new(),
         indent: 0,
         names: Vec::new(),
@@ -1725,6 +1754,41 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
              }\n\n",
         );
     }
+    if g.uses_critical {
+        out.push_str(
+            "/* ---- critical sections: interrupt masking supplied by the platform port ---- */\n\
+             #if !defined(__STDC_NO_ATOMICS__)\n\
+             #include <stdatomic.h>\n\
+             #define TYRT_FENCE() atomic_signal_fence(memory_order_seq_cst)\n\
+             #else\n\
+             #define TYRT_FENCE() ((void)0)\n\
+             #endif\n\
+             #ifdef TY_HOST\n\
+             static inline uint32_t tyrt_irq_save(void) { return 0u; }\n\
+             static inline void tyrt_irq_restore(uint32_t state) { (void)state; }\n\
+             #else\n\
+             /* e.g. Cortex-M: { uint32_t p = __get_PRIMASK(); __disable_irq(); return p; } / __set_PRIMASK(state) */\n\
+             uint32_t tyrt_irq_save(void);\n\
+             void tyrt_irq_restore(uint32_t state);\n\
+             #endif\n\n",
+        );
+    }
+    let mut used_statics: Vec<usize> = g.used_statics.iter().copied().collect();
+    used_statics.sort_unstable();
+    if !used_statics.is_empty() {
+        out.push_str("/* ---- shared state (`static mut`; races excluded by the static proof) ---- */\n");
+        for id in used_statics {
+            let st = &p.statics[id];
+            let _ = writeln!(
+                out,
+                "static {} {} = {};",
+                g.cfield(&st.ty),
+                g.cn.statics[id],
+                const_init(&g, &st.value, &st.ty)
+            );
+        }
+        out.push('\n');
+    }
     if !used.is_empty() {
         out.push_str("/* ---- constants (folded at compile time) ---- */\n");
         for id in used {
@@ -1735,6 +1799,19 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
                 g.cfield(&c.ty),
                 g.cn.consts[id],
                 const_init(&g, &c.value, &c.ty)
+            );
+        }
+        out.push('\n');
+    }
+    let isrs: Vec<usize> = (0..p.fns.len()).filter(|&i| p.fns[i].attrs.isr_priority.is_some()).collect();
+    if !isrs.is_empty() {
+        out.push_str("/* ---- interrupt handlers (install in the vector table at these priorities) ---- */\n");
+        for fid in isrs {
+            let _ = writeln!(
+                out,
+                "#define TY_ISR_{}_PRIORITY {}u",
+                g.cn.task_macro(fid),
+                p.fns[fid].attrs.isr_priority.unwrap_or(0)
             );
         }
         out.push('\n');
@@ -1783,6 +1860,8 @@ pub fn header(p: &Program, guard: &str) -> String {
         uses_stdio: false,
         uses_trace: false,
         used_consts: HashSet::new(),
+        used_statics: HashSet::new(),
+        uses_critical: false,
         out: String::new(),
         indent: 0,
         names: Vec::new(),
@@ -1799,6 +1878,10 @@ pub fn header(p: &Program, guard: &str) -> String {
     let mut helpers = Vec::new();
     for t in g.type_order.clone() {
         g.emit_type(&t, &mut out, &mut helpers);
+    }
+    for fid in (0..p.fns.len()).filter(|&i| p.fns[i].attrs.isr_priority.is_some()) {
+        let prio = p.fns[fid].attrs.isr_priority.unwrap_or(0);
+        let _ = writeln!(out, "#define TY_ISR_{}_PRIORITY {}u", g.cn.task_macro(fid), prio);
     }
     for fid in (0..p.fns.len()).filter(|&i| p.fns[i].attrs.is_task) {
         let hz = p.fns[fid].attrs.task_rate_hz.unwrap_or(0.0);

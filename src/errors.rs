@@ -135,7 +135,8 @@ catalog! {
          exceeds N bytes under the target's frame model. The diagnostic lists the offending\n\
          call chain with a per-function byte breakdown.",
     "E4006" => "invalid real-time attribute":
-        "@stack_max needs a positive integer byte count; @task needs `rate = X[Hz]` with a\n\
+        "@stack_max needs a positive integer byte count; @isr needs `priority = N` (1..=255),\n\
+         takes no parameters and returns `()`; @task needs `rate = X[Hz]` with a\n\
          frequency unit and a positive rate; a task takes no parameters or a single `mut`\n\
          state parameter, and returns `()`.",
     // ---- verified FSMs ---------------------------------------------------
@@ -155,6 +156,20 @@ catalog! {
     "E4106" => "malformed fsm declaration":
         "Duplicate state, unknown target or initial state, or a `terminal` state with\n\
          outgoing transitions.",
+    "E4201" => "data race on shared state":
+        "A `static mut` is accessed outside `critical { .. }` while a context that can preempt\n\
+         it (a faster task, or a higher-priority interrupt handler) also accesses it, and one\n\
+         of the two accesses writes. Contexts: main < tasks (by rate) < `@isr` (by priority).\n\
+         Accesses reached only from inside a critical section count as protected.",
+    "E4202" => "control flow leaves a critical section":
+        "`return`, `?`, or `break`/`continue` to a loop outside the block would leave\n\
+         `critical { .. }` with interrupts still disabled.",
+    "E4203" => "invalid static":
+        "A `static mut` cannot hold a verified fsm: an interrupt could change the state behind\n\
+         the transition proof. Keep fsm values in task state passed as `mut` parameters.",
+    "E4204" => "interrupt handler called directly":
+        "`@isr` functions are invoked by hardware only; calling one from code would hide its real\n\
+         execution context from the race proof. Share the logic through a `@realtime` function.",
 }
 
 /// The catalog rendered as Markdown (the source of `docs/ERRORS.md`).
@@ -171,6 +186,7 @@ pub fn markdown() -> String {
         ("E3", "Memory safety"),
         ("E40", "Real-time verifier"),
         ("E41", "Verified finite state machines"),
+        ("E42", "Interrupts and shared state"),
     ];
     for (prefix, title) in groups {
         out.push_str(&format!("\n## {}\n", title));

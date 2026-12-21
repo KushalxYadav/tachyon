@@ -1,0 +1,36 @@
+import mods::shared;
+
+fsm M initial(A) { state A -> B; state B -> A; }
+
+static mut BAD: M = M::new(); //~ E4203
+static mut NOT_CONST: i32 = compute(); //~ E2014
+static mut OK: i32 = 1 + 2;
+const C: i32 = OK; //~ E2014
+
+fn compute() -> i32 { return 1; }
+
+@isr(priority = 0) //~ E4006
+fn zero_prio() {}
+
+@isr(priority = 3)
+fn with_args(x: i32) {} //~ E4006
+
+@isr(priority = 3)
+@task(rate = 10[Hz])
+fn both() {} //~ E4006
+
+fn escapes(xs: Array<i32, 4>) -> i32 {
+    critical {
+        if OK > 0 { return 1; } //~ E4202
+        for i in 0..4 {
+            if xs[i] == 0 { break; }       // loop inside the block: fine
+        }
+    }
+    loop(max = 4) {
+        critical {
+            break; //~ E4202
+        }
+    }
+    let p = shared::PRIVATE_COUNT; //~ E1010
+    return 0;
+}

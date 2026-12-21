@@ -145,7 +145,8 @@ impl<'d> Parser<'d> {
                 | Tok::At
                 | Tok::Pub
                 | Tok::Import
-                | Tok::Impl => return,
+                | Tok::Impl
+                | Tok::Static => return,
                 _ => {
                     self.bump();
                 }
@@ -219,6 +220,7 @@ impl<'d> Parser<'d> {
             Tok::Enum => self.enum_decl(attrs, public, lo).map(Item::Enum),
             Tok::Const => self.const_decl(attrs, public, lo).map(Item::Const),
             Tok::Fsm => self.fsm_decl(attrs, public, lo).map(Item::Fsm),
+            Tok::Static => self.static_decl(attrs, public, lo).map(Item::Static),
             Tok::Import => {
                 let sp = self.span();
                 self.diags.push(Diagnostic::error("E0101", sp, "`import` cannot take attributes or `pub`"));
@@ -261,6 +263,25 @@ impl<'d> Parser<'d> {
         result?;
         self.expect(Tok::RBrace)?;
         Ok(ImplDecl { target, fns, span: lo.to(self.prev_span()) })
+    }
+
+    fn static_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<StaticDecl> {
+        self.expect(Tok::Static)?;
+        if !self.eat(&Tok::Mut) {
+            let sp = self.span();
+            self.diags.push(
+                Diagnostic::error("E0101", sp, "expected `mut` after `static`")
+                    .help("statics are mutable shared state (`static mut X: T = ..;`); use `const` for constants"),
+            );
+            return Err(());
+        }
+        let name = self.ident()?;
+        self.expect(Tok::Colon)?;
+        let ty = self.ty()?;
+        self.expect(Tok::Eq)?;
+        let value = self.expr()?;
+        self.expect(Tok::Semi)?;
+        Ok(StaticDecl { attrs, public, name, ty, value, span: lo.to(self.prev_span()) })
     }
 
     fn import_decl(&mut self) -> PResult<ImportDecl> {
@@ -657,6 +678,12 @@ impl<'d> Parser<'d> {
                 let end = self.expr_no_struct()?;
                 let body = self.block()?;
                 stmts.push(Stmt::For { var, start, end, body, span: lo.to(self.prev_span()) });
+                Ok(false)
+            }
+            Tok::Critical => {
+                self.bump();
+                let body = self.block()?;
+                stmts.push(Stmt::Critical { body, span: lo.to(self.prev_span()) });
                 Ok(false)
             }
             Tok::Loop => {
@@ -1230,6 +1257,22 @@ mod tests {
         assert!(imp.fns[0].public && !imp.fns[0].has_self);
         assert!(imp.fns[1].has_self && !imp.fns[1].params[0].mutable && imp.fns[1].attrs.len() == 1);
         assert!(imp.fns[2].has_self && imp.fns[2].params[0].mutable && imp.fns[2].params.len() == 2);
+    }
+
+    #[test]
+    fn statics_isr_and_critical() {
+        let p = parse_ok(
+            "pub static mut N: i32 = 0;
+             @isr(priority = 3) fn h() { critical { N = N + 1; } }",
+        );
+        assert!(matches!(&p.items[0], Item::Static(st) if st.public && st.name.name == "N"));
+        let Item::Fn(f) = &p.items[1] else { panic!("expected fn") };
+        assert_eq!(f.attrs[0].name.name, "isr");
+        assert!(matches!(f.body.stmts[0], Stmt::Critical { .. }));
+        let mut d = Diags::new();
+        let toks = lex("static X: i32 = 0;", &mut d);
+        parse(toks, &mut d);
+        assert!(d.items.iter().any(|x| x.code == "E0101"), "`static` without `mut` must be rejected");
     }
 
     #[test]

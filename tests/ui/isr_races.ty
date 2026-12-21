@@ -1,0 +1,40 @@
+import mods::shared;
+
+static mut LEVEL: f32[V] = 0.0[V];
+static mut LOG: RingBuf<i32, 4> = RingBuf::new();
+static mut MODE_FLAG: bool = false;
+
+@isr(priority = 2)
+fn low_isr() {
+    LEVEL = LEVEL + 1.0[V]; //~ E4201
+    // (the read on the right only meets high_isr's read: read/read is not a race)
+    LOG.push(1);
+}
+
+@isr(priority = 7)
+fn high_isr() {
+    let l = LEVEL;          // highest accessor: no masking needed
+    MODE_FLAG = true;
+}
+
+@task(rate = 50[Hz])
+fn slow_task() {
+    let n = LOG.len(); //~ E4201
+    critical {
+        let m = LOG.len();
+        let e = shared::EVENTS;
+    }
+    if MODE_FLAG { } //~ E4201
+}
+
+@task(rate = 1[kHz])
+fn fast_task() {
+    MODE_FLAG = false; //~ E4201
+}
+
+fn helper() -> i32 { return shared::EVENTS; } // protected: only called inside critical
+
+fn main() {
+    critical { let x = helper(); }
+    let y = shared::EVENTS; //~ E4201
+}

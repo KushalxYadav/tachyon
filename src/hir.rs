@@ -241,6 +241,8 @@ pub enum ConstVal {
     Enum(usize),
     None,
     Some(Box<ConstVal>),
+    /// `RingBuf::new()`
+    EmptyRing,
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +259,17 @@ pub struct FnAttrs {
     pub stack_max: Option<(u64, Span)>,
     pub task_rate_hz: Option<f64>,
     pub is_task: bool,
+    /// `@isr(priority = N)`: an interrupt handler at priority `N` (higher preempts lower).
+    pub isr_priority: Option<u32>,
+}
+
+/// `static mut` global state.
+#[derive(Clone, Debug)]
+pub struct StaticDef {
+    pub name: String,
+    pub ty: Type,
+    pub value: ConstVal,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -396,6 +409,8 @@ pub enum ExprKind {
     Str(String),
     Local(usize),
     Const(usize),
+    /// A `static mut` global (always a place).
+    Static(usize),
     Field(Box<Expr>, usize),
     Index(Box<Expr>, Box<Expr>),
     Unary(UnOp, Box<Expr>),
@@ -449,9 +464,29 @@ pub struct Block {
 pub enum Stmt {
     Let(usize, Expr),
     Expr(Expr),
-    While { cond: Expr, body: Block, span: Span },
-    For { var: usize, start: Expr, end: Expr, body: Block, const_bounds: Option<(i128, i128)>, span: Span },
-    Loop { max: Option<u64>, body: Block, span: Span },
+    While {
+        cond: Expr,
+        body: Block,
+        span: Span,
+    },
+    For {
+        var: usize,
+        start: Expr,
+        end: Expr,
+        body: Block,
+        const_bounds: Option<(i128, i128)>,
+        span: Span,
+    },
+    Loop {
+        max: Option<u64>,
+        body: Block,
+        span: Span,
+    },
+    /// `critical { .. }`: interrupts disabled for the duration of the block.
+    Critical {
+        body: Block,
+        span: Span,
+    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -460,6 +495,7 @@ pub struct Program {
     pub enums: Vec<EnumDef>,
     pub fsms: Vec<FsmDef>,
     pub consts: Vec<ConstDef>,
+    pub statics: Vec<StaticDef>,
     pub fns: Vec<FnDef>,
     pub main: Option<usize>,
 }
@@ -595,9 +631,16 @@ pub enum PathElem {
     Index(Option<i128>),
 }
 
+/// What a place is rooted at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Root {
+    Local(usize),
+    Static(usize),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Place {
-    pub root: usize,
+    pub root: Root,
     pub path: Vec<PathElem>,
 }
 
@@ -622,7 +665,8 @@ impl Place {
 /// The place denoted by an expression, if it is one.
 pub fn place_of(e: &Expr) -> Option<Place> {
     match &e.kind {
-        ExprKind::Local(id) => Some(Place { root: *id, path: Vec::new() }),
+        ExprKind::Local(id) => Some(Place { root: Root::Local(*id), path: Vec::new() }),
+        ExprKind::Static(id) => Some(Place { root: Root::Static(*id), path: Vec::new() }),
         ExprKind::Field(b, i) => {
             let mut p = place_of(b)?;
             p.path.push(PathElem::Field(*i));
@@ -671,6 +715,7 @@ pub fn visit_children<'e>(e: &'e Expr, f: &mut dyn FnMut(&'e Expr)) {
         | ExprKind::Str(_)
         | ExprKind::Local(_)
         | ExprKind::Const(_)
+        | ExprKind::Static(_)
         | ExprKind::EnumVariant(..)
         | ExprKind::FsmState(..)
         | ExprKind::FsmNew(_)
@@ -734,7 +779,7 @@ pub fn visit_block<'e>(b: &'e Block, f: &mut dyn FnMut(&'e Expr)) {
                 f(end);
                 visit_block(body, f);
             }
-            Stmt::Loop { body, .. } => visit_block(body, f),
+            Stmt::Loop { body, .. } | Stmt::Critical { body, .. } => visit_block(body, f),
         }
     }
     if let Some(t) = &b.tail {
@@ -748,14 +793,14 @@ mod tests {
 
     #[test]
     fn place_overlap() {
-        let a = Place { root: 0, path: vec![PathElem::Field(0)] };
-        let b = Place { root: 0, path: vec![PathElem::Field(1)] };
-        let whole = Place { root: 0, path: vec![] };
+        let a = Place { root: Root::Local(0), path: vec![PathElem::Field(0)] };
+        let b = Place { root: Root::Local(0), path: vec![PathElem::Field(1)] };
+        let whole = Place { root: Root::Local(0), path: vec![] };
         assert!(!a.overlaps(&b));
         assert!(a.overlaps(&whole));
-        let i1 = Place { root: 1, path: vec![PathElem::Index(Some(1))] };
-        let i2 = Place { root: 1, path: vec![PathElem::Index(Some(2))] };
-        let idyn = Place { root: 1, path: vec![PathElem::Index(None)] };
+        let i1 = Place { root: Root::Local(1), path: vec![PathElem::Index(Some(1))] };
+        let i2 = Place { root: Root::Local(1), path: vec![PathElem::Index(Some(2))] };
+        let idyn = Place { root: Root::Local(1), path: vec![PathElem::Index(None)] };
         assert!(!i1.overlaps(&i2));
         assert!(i1.overlaps(&idyn));
     }

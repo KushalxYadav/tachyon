@@ -17,6 +17,19 @@ pub enum Item {
     Fsm(FsmDecl),
     Import(ImportDecl),
     Impl(ImplDecl),
+    Static(StaticDecl),
+}
+
+/// `static mut NAME: T = const_expr;` — mutable global state shared between
+/// `main`, tasks and interrupt handlers.
+#[derive(Debug, Clone)]
+pub struct StaticDecl {
+    pub attrs: Vec<Attr>,
+    pub public: bool,
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub value: Expr,
+    pub span: Span,
 }
 
 /// `impl Type { fn .. }` — methods (first parameter `self` / `mut self`)
@@ -191,11 +204,36 @@ pub struct Block {
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
-    Let { mutable: bool, name: Ident, ty: Option<TypeExpr>, init: Expr, span: Span },
+    Let {
+        mutable: bool,
+        name: Ident,
+        ty: Option<TypeExpr>,
+        init: Expr,
+        span: Span,
+    },
     Expr(Expr),
-    While { cond: Expr, body: Block, span: Span },
-    For { var: Ident, start: Expr, end: Expr, body: Block, span: Span },
-    Loop { max: Option<Expr>, body: Block, span: Span },
+    While {
+        cond: Expr,
+        body: Block,
+        span: Span,
+    },
+    For {
+        var: Ident,
+        start: Expr,
+        end: Expr,
+        body: Block,
+        span: Span,
+    },
+    Loop {
+        max: Option<Expr>,
+        body: Block,
+        span: Span,
+    },
+    /// `critical { .. }` — runs with interrupts disabled.
+    Critical {
+        body: Block,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
