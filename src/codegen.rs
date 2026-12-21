@@ -592,7 +592,7 @@ impl<'a> Gen<'a> {
     /// Record use of a runtime/type helper so that only used helpers are emitted.
     fn h(&mut self, name: String) -> String {
         if let Some(k) = name.strip_prefix("tyrt_abs_") {
-            if !k.starts_with('f') {
+            if k.starts_with('i') {
                 self.used_helpers.insert(format!("tyrt_neg_{}", k));
             }
         }
@@ -993,6 +993,11 @@ impl<'a> Gen<'a> {
                 let f = if k.defaulted() == NumKind::F32 { "fmodf" } else { "fmod" };
                 format!("{}({}, {})", f, a, b)
             }
+            // GCC turns `0.0 - x` into `-x`, which is -0.0 for zero, when it sees
+            // the constant next to a cast or `fabs`; a function hides it
+            (BinOp::Sub, Some(k)) if k.is_float() && is_constant(l) => {
+                format!("{}({}, {})", self.h(format!("tyrt_sub_{}", kind_name(k))), a, b)
+            }
             (_, Some(k)) if k.is_float() => format!("({} {} {})", a, op.symbol(), b),
             (_, Some(k)) => {
                 let rk = match ty {
@@ -1136,7 +1141,8 @@ impl<'a> Gen<'a> {
                     Type::Num(k, u) => {
                         if k.is_float() {
                             fmt.push_str("%g");
-                            cargs.push(format!("(double){}", v));
+                            self.uses_math = true;
+                            cargs.push(format!("{}((double){})", self.h("tyrt_shown".into()), v));
                         } else if k.is_signed() {
                             fmt.push_str("%lld");
                             cargs.push(format!("(long long){}", v));
@@ -1548,6 +1554,18 @@ fn is_zero(e: &Expr, p: &Program) -> bool {
     }
 }
 
+/// Whether a C compiler sees a constant in the code generated for `e`.
+fn is_constant(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Const(_) => true,
+        ExprKind::Field(x, _) | ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Convert(x, _) => is_constant(x),
+        ExprKind::Index(x, y) | ExprKind::Binary(_, x, y) => is_constant(x) && is_constant(y),
+        ExprKind::Method(Method::Value, x, _) => is_constant(x),
+        ExprKind::Builtin(_, xs) => xs.iter().all(is_constant),
+        _ => false,
+    }
+}
+
 fn collect_expr_types(e: &Expr, out: &mut Vec<Type>) {
     out.push(e.ty.clone());
     if let ExprKind::Try(x) = &e.kind {
@@ -1665,8 +1683,30 @@ fn prelude() -> Vec<(String, String)> {
             ),
         );
     }
+    for k in [NumKind::F32, NumKind::F64] {
+        let (t, n) = (kind_c(k), kind_name(k));
+        add(format!("tyrt_sub_{n}"), format!("static inline {t} tyrt_sub_{n}({t} a, {t} b) {{ return a - b; }}"));
+    }
+    // the sign of a NaN depends on the C compiler
+    add("tyrt_shown".into(), "static inline double tyrt_shown(double x) { return x != x ? (double)NAN : x; }".into());
     hs
 }
+
+/// Keeps the C compiler from changing floating-point results: GCC (outside
+/// `-std=c11`) and Clang fuse `a * b + c` into one rounding step, and fast-math
+/// deletes the NaN checks that keep float→int casts defined.
+const IEEE_ONLY: &str = "\
+/* ---- floating point: every operation rounds once, as specified ---- */
+#if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
+#error \"Tachyon code needs IEEE arithmetic: build it without -ffast-math and -ffinite-math-only\"
+#endif
+#if defined(__clang__) || !defined(__GNUC__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(__FP_FAST_FMA) || defined(__FP_FAST_FMAF)
+#pragma GCC optimize(\"fp-contract=off\")
+#endif
+
+";
 
 /// Generate the complete C11 translation unit for a verified program.
 pub fn generate(p: &Program, opts: &CodegenOptions) -> String {
@@ -1715,9 +1755,10 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
     if g.uses_stdio {
         out.push_str("#include <stdio.h>\n");
     } else if g.uses_trace {
-        out.push_str("#ifdef TY_TRACE_ECHO\n#include <stdio.h>\n#endif\n");
+        out.push_str("#ifdef TY_TRACE_ECHO\n#include <math.h>\n#include <stdio.h>\n#endif\n");
     }
     out.push('\n');
+    let after_includes = out.len();
     out.push_str("/* ---- types ---- */\n");
     let mut type_helpers = Vec::new();
     for t in g.type_order.clone() {
@@ -1743,7 +1784,7 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
              tyrt_trace_ring[tyrt_trace_head & 63u] = (tyrt_trace_rec){ .tag = tag, .value = value };\n    \
              tyrt_trace_head++;\n\
              #ifdef TY_TRACE_ECHO\n    \
-             printf(\"[trace] %s = %g\\n\", tag, value);\n\
+             printf(\"[trace] %s = %g\\n\", tag, value != value ? (double)NAN : value);\n\
              #endif\n\
              }\n\n",
         );
@@ -1839,6 +1880,9 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
                 let _ = write!(out, "int main(void) {{\n    return (int){}();\n}}\n", g.cn.fns[m]);
             }
         }
+    }
+    if out.contains("float") || out.contains("double") {
+        out.insert_str(after_includes, IEEE_ONLY);
     }
     out
 }
