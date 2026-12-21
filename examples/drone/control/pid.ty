@@ -18,6 +18,7 @@ impl PidController {
 
     @realtime
     @stack_max(256)
+    @wcet_max(200)
     pub fn compute_vertical_accel(
         mut self,
         target_alt: f32[m],

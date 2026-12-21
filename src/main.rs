@@ -11,7 +11,7 @@ const USAGE: &str = "\
 tyc — the Tachyon compiler
 
 USAGE:
-    tyc check  <file.ty> [--target T] [--stack-report]
+    tyc check  <file.ty> [--target T] [--stack-report] [--wcet-report] [--cpu-mhz MHZ]
     tyc emit-c <file.ty> [-o out.c] [--header out.h] [--target T]
     tyc build  <file.ty> [-o exe] [--cc CC] [--link file.c]... [--cflag F]... [--target T]
     tyc run    <file.ty> [--cc CC] [--link file.c]... [--cflag F]... [--trace]
@@ -34,6 +34,8 @@ struct Args {
     cflags: Vec<String>,
     target: Target,
     stack_report: bool,
+    wcet_report: bool,
+    cpu_mhz: Option<f64>,
     trace: bool,
 }
 
@@ -50,6 +52,8 @@ fn parse_args() -> Result<Args, String> {
         cflags: Vec::new(),
         target: Target::CORTEX_M,
         stack_report: false,
+        wcet_report: false,
+        cpu_mhz: None,
         trace: false,
     };
     while let Some(x) = it.next() {
@@ -65,6 +69,14 @@ fn parse_args() -> Result<Args, String> {
                 a.target = Target::from_name(&t).ok_or_else(|| format!("error: unknown target `{}`", t))?;
             }
             "--stack-report" => a.stack_report = true,
+            "--wcet-report" => a.wcet_report = true,
+            "--cpu-mhz" => {
+                let v = val("--cpu-mhz")?;
+                match v.parse::<f64>() {
+                    Ok(m) if m > 0.0 => a.cpu_mhz = Some(m),
+                    _ => return Err(format!("error: `--cpu-mhz` expects a positive number, found `{}`", v)),
+                }
+            }
             "--trace" => a.trace = true,
             s if s.starts_with('-') && a.cmd != "explain" => {
                 return Err(format!("error: unknown option `{}`\n\n{}", s, USAGE))
@@ -85,7 +97,7 @@ fn load(a: &Args) -> Result<Analysis, ExitCode> {
         eprintln!("{}", USAGE);
         return Err(ExitCode::from(2));
     };
-    let an = match analyze_path(Path::new(file), &Options { target: a.target }) {
+    let an = match analyze_path(Path::new(file), &Options { target: a.target, cpu_mhz: a.cpu_mhz }) {
         Ok(an) => an,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -184,6 +196,11 @@ fn run() -> Result<(), ExitCode> {
             if a.stack_report {
                 if let (Some(p), Some(rt)) = (&an.program, &an.rt) {
                     print!("{}", tachyon::realtime::report(p, rt));
+                }
+            }
+            if a.wcet_report {
+                if let (Some(p), Some(w)) = (&an.program, &an.wcet) {
+                    print!("{}", tachyon::wcet::report(p, w));
                 }
             }
             eprintln!("ok: `{}` verified (types, units, memory safety, real-time, fsm)", an.file.name);

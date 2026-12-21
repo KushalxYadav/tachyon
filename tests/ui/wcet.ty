@@ -1,0 +1,29 @@
+// @wcet_max budgets under the default (cortex-m) cost model.
+@realtime @wcet_max(50) extern "C" fn sensor() -> f32;
+@realtime extern "C" fn undeclared() -> f32;
+
+@wcet_max(2000)
+fn fits(x: f32) -> f32 {
+    let mut acc: f32 = 0.0;
+    for i in 0..16 { acc = acc + x * 2.0; }
+    return acc + sensor();
+}
+
+@wcet_max(500)
+fn too_slow(x: f64) -> f64 { //~ E4301
+    let mut acc: f64 = 0.0;
+    for i in 0..16 { acc = acc + x / 3.0; }   // f64 division is software-emulated
+    return acc;
+}
+
+@wcet_max(1000)
+fn calls_unknown() -> f32 { //~ E4301
+    return undeclared();
+}
+
+@wcet_max(10000)
+fn calls_budgeted() -> f32 {
+    let mut s: f32 = 0.0;
+    loop(max = 8) { s = s + fits(1.0); }
+    return s;
+}

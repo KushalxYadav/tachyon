@@ -1597,6 +1597,25 @@ impl<'a> Checker<'a> {
                         out.realtime = true;
                     }
                 }
+                "wcet_max" => {
+                    let v = match a.args.as_slice() {
+                        [ast::AttrArg { key: None, value }] => match &value.kind {
+                            ast::ExprKind::Int(v, None) if *v > 0 => Some(*v as u64),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match v {
+                        Some(v) => out.wcet_max = Some((v, a.span)),
+                        None => self.err(
+                            Diagnostic::error("E4006", a.span, "`@wcet_max` requires a positive integer cycle count")
+                                .help("write e.g. `@wcet_max(2000)`"),
+                        ),
+                    }
+                    if !is_extern {
+                        out.realtime = true;
+                    }
+                }
                 "isr" => {
                     if is_extern {
                         self.err(Diagnostic::error("E0102", a.span, "`@isr` cannot be applied to extern functions"));
@@ -1668,7 +1687,7 @@ impl<'a> Checker<'a> {
                 }
                 _ => {
                     let mut d = Diagnostic::error("E0102", a.name.span, format!("unknown attribute `@{}`", n));
-                    if let Some(s) = suggest(n, ["realtime", "stack_max", "task", "isr"].into_iter()) {
+                    if let Some(s) = suggest(n, ["realtime", "stack_max", "task", "isr", "wcet_max"].into_iter()) {
                         d = d.help(format!("did you mean `@{}`?", s));
                     }
                     self.err(d);
