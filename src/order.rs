@@ -67,7 +67,7 @@ pub fn has_effects(e: &Expr) -> bool {
 
 /// Whether `e` yields the same value whenever it is evaluated: it has no side
 /// effects and reads no mutable variable, by-reference parameter or static.
-fn order_independent(e: &Expr, locals: &[Local]) -> bool {
+pub fn order_independent(e: &Expr, locals: &[Local]) -> bool {
     let own = match &e.kind {
         ExprKind::Local(id) => !locals[*id].mutable && !locals[*id].by_ref,
         ExprKind::Static(_) => false,

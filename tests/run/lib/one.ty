@@ -1,0 +1,2 @@
+pub struct _T { x: i32 }
+pub fn _f() -> i32 { return 10; }

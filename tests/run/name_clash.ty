@@ -1,0 +1,37 @@
+// Names that would run together in C if they were simply joined.
+import lib::one;
+import lib::one_ as two;
+
+struct unit { x: i32 }
+struct A { x: i32 }
+struct A_ { x: i32, y: i32 }
+struct B { x: i32 }
+struct _B { x: i32, y: i32 }
+struct ty_A { x: i32, y: i32, z: i32 }
+enum E { _X, Y }
+enum E_ { X, Y }
+
+fn none(fail: bool) -> Result<(), i32> {
+    if fail { return Err(3); }
+    return Ok(());
+}
+fn some() -> Result<unit, i32> { return Ok(unit { x: 5 }); }
+fn ab() -> Result<A_, B> { return Ok(A_ { x: 1, y: 2 }); }
+fn ba() -> Result<A, _B> { return Err(_B { x: 3, y: 4 }); }
+
+@task(rate = 100[Hz])
+fn step() {}
+@task(rate = 50[Hz])
+fn STEP() {}
+
+fn main() {
+    println("{} {}", none(true).is_ok(), some().unwrap_or(unit { x: 0 }).x);
+    println("{} {}", ab().unwrap_or(A_ { x: 0, y: 0 }).y, ba().is_ok());
+    let a = Some(ty_A { x: 1, y: 2, z: 3 });
+    let b = Some(A { x: 4 });
+    println("{} {}", a.is_some(), b.unwrap_or(A { x: 0 }).x);
+    println("{} {}", E::_X, E_::X);
+    let p = one::_T { x: 1 };
+    let q = two::T { x: 1, y: 2 };
+    println("{} {} {} {}", p.x, q.y, one::_f(), two::f());
+}

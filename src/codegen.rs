@@ -239,14 +239,18 @@ pub struct CNames {
     pub states: Vec<Vec<String>>,
     pub consts: Vec<String>,
     pub statics: Vec<String>,
+    macros: Vec<String>,
 }
 
-fn user_mangle(name: &str) -> String {
-    if name.contains("::") {
-        let f = flat(name);
-        format!("{}{}", f.len(), f)
+/// A user type inside a container name, from its (unique) C name. Names in
+/// which a separator could be misread (`m::T`, `_T`, `T_`) are prefixed with
+/// their length, and so is `unit`, which stands for `()`.
+fn user_mangle(cname: &str) -> String {
+    let n = cname.strip_prefix("ty_").unwrap_or(cname);
+    if n.contains("__") || n.starts_with('_') || n.ends_with('_') || n == "unit" {
+        format!("{}{}", n.len(), n)
     } else {
-        name.to_string()
+        n.to_string()
     }
 }
 
@@ -282,19 +286,32 @@ impl CNames {
             states.push(f.states.iter().map(|v| claim(format!("{}__{}", n, v))).collect());
             fsms.push(n);
         }
-        let fns = p
+        let fns: Vec<String> = p
             .fns
             .iter()
             .map(|f| if f.is_extern { f.name.clone() } else { claim(format!("ty_{}", flat(&f.name))) })
             .collect();
+        let mut macros: Vec<String> = Vec::new();
+        for (f, n) in p.fns.iter().zip(&fns) {
+            // names that differ only in case meet in upper case
+            let base = n.strip_prefix("ty_").unwrap_or(n).to_uppercase();
+            let mut m = base.clone();
+            let mut k = 2;
+            let used = f.attrs.is_task || f.attrs.isr_priority.is_some();
+            while used && macros.contains(&m) {
+                m = format!("{}_{}", base, k);
+                k += 1;
+            }
+            macros.push(if used { m } else { String::new() });
+        }
         let consts = p.consts.iter().map(|c| claim(format!("tyk_{}", flat(&c.name)))).collect();
         let statics = p.statics.iter().map(|st| claim(format!("tys_{}", flat(&st.name)))).collect();
-        CNames { fns, structs, enums, fsms, variants, states, consts, statics }
+        CNames { fns, structs, enums, fsms, variants, states, consts, statics, macros }
     }
 
     /// Suffix used in `TY_TASK_<NAME>_*` macros for a task function.
     pub fn task_macro(&self, fid: usize) -> String {
-        self.fns[fid].trim_start_matches("ty_").to_uppercase()
+        self.macros[fid].clone()
     }
 }
 
@@ -364,9 +381,9 @@ impl<'a> Gen<'a> {
             Type::Void | Type::Never | Type::Error => "unit".into(),
             // qualified names are length-prefixed so that `__` inside them
             // can't be confused with the component separator
-            Type::Struct(i) => user_mangle(&self.p.structs[*i].name),
-            Type::Enum(i) => user_mangle(&self.p.enums[*i].name),
-            Type::Fsm(i) => user_mangle(&self.p.fsms[*i].name),
+            Type::Struct(i) => user_mangle(&self.cn.structs[*i]),
+            Type::Enum(i) => user_mangle(&self.cn.enums[*i]),
+            Type::Fsm(i) => user_mangle(&self.cn.fsms[*i]),
             Type::Array(e, n) => format!("Array__{}__{}", self.mangle(e), n),
             Type::RingBuf(e, n) => format!("RingBuf__{}__{}", self.mangle(e), n),
             Type::Option(e) => format!("Option__{}", self.mangle(e)),
@@ -475,19 +492,18 @@ impl<'a> Gen<'a> {
                 let _ = writeln!(out, "}} {};\n", name);
             }
             Type::Enum(_) | Type::Fsm(_) => {
-                let vars: &Vec<String> = match t {
-                    Type::Enum(i) => &self.p.enums[*i].variants,
-                    Type::Fsm(i) => &self.p.fsms[*i].states,
+                let (vars, names) = match t {
+                    Type::Enum(i) => (&self.p.enums[*i].variants, &self.cn.variants[*i]),
+                    Type::Fsm(i) => (&self.p.fsms[*i].states, &self.cn.states[*i]),
                     _ => unreachable!(),
                 };
-                let items: Vec<String> =
-                    vars.iter().enumerate().map(|(i, v)| format!("{}__{} = {}", name, v, i)).collect();
+                let items: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{} = {}", n, i)).collect();
                 let _ = writeln!(out, "typedef enum {{ {} }} {};\n", items.join(", "), name);
                 let mut d = String::new();
                 let _ = writeln!(d, "static inline const char *tyrt_name__{}({} v) {{", self.mangle(t), name);
                 let _ = writeln!(d, "    switch (v) {{");
-                for v in vars {
-                    let _ = writeln!(d, "    case {}__{}: return \"{}\";", name, v, v);
+                for (v, n) in vars.iter().zip(names) {
+                    let _ = writeln!(d, "    case {}: return \"{}\";", n, v);
                 }
                 let _ = writeln!(d, "    }}\n    return \"?\";\n}}");
                 helpers.push((format!("tyrt_name__{}", self.mangle(t)), d));

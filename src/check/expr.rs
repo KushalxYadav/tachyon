@@ -849,6 +849,7 @@ impl<'a> Checker<'a> {
         };
         let decl = self.p.structs[si].fields.clone();
         let mut vals: Vec<Option<Expr>> = vec![None; decl.len()];
+        let mut written = Vec::new();
         for (fname, fexpr) in fields {
             match decl.iter().position(|(n, _)| *n == fname.name) {
                 Some(fi) => {
@@ -863,6 +864,7 @@ impl<'a> Checker<'a> {
                         ));
                     }
                     vals[fi] = Some(v);
+                    written.push(fi);
                 }
                 None => {
                     self.expr(fexpr, None);
@@ -892,8 +894,28 @@ impl<'a> Checker<'a> {
                 ),
             ));
         }
-        let vals: Vec<Expr> = vals.into_iter().map(|v| v.unwrap_or_else(|| error_expr(sp))).collect();
-        mk(ExprKind::StructLit(si, vals), Type::Struct(si), sp)
+        let mut vals: Vec<Expr> = vals.into_iter().map(|v| v.unwrap_or_else(|| error_expr(sp))).collect();
+        let ty = Type::Struct(si);
+        if written.is_sorted() || !vals.iter().any(crate::order::has_effects) {
+            return mk(ExprKind::StructLit(si, vals), ty, sp);
+        }
+        // the literal is stored in declaration order, but its fields are
+        // evaluated in the order they are written
+        let mut stmts = Vec::new();
+        self.fx.scopes.push(Default::default());
+        for fi in written {
+            if crate::order::order_independent(&vals[fi], &self.fx.locals) {
+                continue;
+            }
+            let (fty, vsp) = (decl[fi].1.clone(), vals[fi].span);
+            let id = self.declare(&decl[fi].0, fty.clone(), false, LocalKind::Let, vsp);
+            let v = std::mem::replace(&mut vals[fi], mk(ExprKind::Local(id), fty, vsp));
+            stmts.push(Stmt::Let(id, v));
+        }
+        self.fx.scopes.pop();
+        let lit = mk(ExprKind::StructLit(si, vals), ty.clone(), sp);
+        let b = Block { stmts, tail: Some(Box::new(lit)), ty: ty.clone(), span: sp };
+        mk(ExprKind::Block(Box::new(b)), ty, sp)
     }
 
     fn array_lit(&mut self, xs: &[ast::Expr], sp: Span, expected: Option<&Type>) -> Expr {

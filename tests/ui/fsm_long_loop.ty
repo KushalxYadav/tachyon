@@ -1,0 +1,183 @@
+// A state that is reached only after more rounds than the proof follows
+// one by one: M and N take turns, so V first moves in round 78.
+fsm M initial(S0) {
+    state S0 -> S1;
+    state S1 -> S2;
+    state S2 -> S3;
+    state S3 -> S4;
+    state S4 -> S5;
+    state S5 -> S6;
+    state S6 -> S7;
+    state S7 -> S8;
+    state S8 -> S9;
+    state S9 -> S10;
+    state S10 -> S11;
+    state S11 -> S12;
+    state S12 -> S13;
+    state S13 -> S14;
+    state S14 -> S15;
+    state S15 -> S16;
+    state S16 -> S17;
+    state S17 -> S18;
+    state S18 -> S19;
+    state S19 -> S20;
+    state S20 -> S21;
+    state S21 -> S22;
+    state S22 -> S23;
+    state S23 -> S24;
+    state S24 -> S25;
+    state S25 -> S26;
+    state S26 -> S27;
+    state S27 -> S28;
+    state S28 -> S29;
+    state S29 -> S30;
+    state S30 -> S31;
+    state S31 -> S32;
+    state S32 -> S33;
+    state S33 -> S34;
+    state S34 -> S35;
+    state S35 -> S36;
+    state S36 -> S37;
+    state S37 -> S38;
+    state S38 -> S39;
+    terminal state S39;
+}
+fsm N initial(S0) {
+    state S0 -> S1;
+    state S1 -> S2;
+    state S2 -> S3;
+    state S3 -> S4;
+    state S4 -> S5;
+    state S5 -> S6;
+    state S6 -> S7;
+    state S7 -> S8;
+    state S8 -> S9;
+    state S9 -> S10;
+    state S10 -> S11;
+    state S11 -> S12;
+    state S12 -> S13;
+    state S13 -> S14;
+    state S14 -> S15;
+    state S15 -> S16;
+    state S16 -> S17;
+    state S17 -> S18;
+    state S18 -> S19;
+    state S19 -> S20;
+    state S20 -> S21;
+    state S21 -> S22;
+    state S22 -> S23;
+    state S23 -> S24;
+    state S24 -> S25;
+    state S25 -> S26;
+    state S26 -> S27;
+    state S27 -> S28;
+    state S28 -> S29;
+    state S29 -> S30;
+    state S30 -> S31;
+    state S31 -> S32;
+    state S32 -> S33;
+    state S33 -> S34;
+    state S34 -> S35;
+    state S35 -> S36;
+    state S36 -> S37;
+    state S37 -> S38;
+    state S38 -> S39;
+    terminal state S39;
+}
+fsm V initial(Good) {
+    state Good -> Mid;
+    state Mid -> Bad;
+    state Bad -> Good;
+}
+
+fn main() {
+    let mut m = M::new();
+    let mut n = N::new();
+    let mut v = V::new();
+    for t in 0..200 {
+        if n == N::S38 { v -> Bad; } //~ E4101
+        match m {
+            S0 => m -> S1,
+            S1 => m -> S2,
+            S2 => m -> S3,
+            S3 => m -> S4,
+            S4 => m -> S5,
+            S5 => m -> S6,
+            S6 => m -> S7,
+            S7 => m -> S8,
+            S8 => m -> S9,
+            S9 => m -> S10,
+            S10 => m -> S11,
+            S11 => m -> S12,
+            S12 => m -> S13,
+            S13 => m -> S14,
+            S14 => m -> S15,
+            S15 => m -> S16,
+            S16 => m -> S17,
+            S17 => m -> S18,
+            S18 => m -> S19,
+            S19 => m -> S20,
+            S20 => m -> S21,
+            S21 => m -> S22,
+            S22 => m -> S23,
+            S23 => m -> S24,
+            S24 => m -> S25,
+            S25 => m -> S26,
+            S26 => m -> S27,
+            S27 => m -> S28,
+            S28 => m -> S29,
+            S29 => m -> S30,
+            S30 => m -> S31,
+            S31 => m -> S32,
+            S32 => m -> S33,
+            S33 => m -> S34,
+            S34 => m -> S35,
+            S35 => m -> S36,
+            S36 => m -> S37,
+            S37 => m -> S38,
+            S38 => m -> S39,
+            S39 => match n {
+                S0 => n -> S1,
+                S1 => n -> S2,
+                S2 => n -> S3,
+                S3 => n -> S4,
+                S4 => n -> S5,
+                S5 => n -> S6,
+                S6 => n -> S7,
+                S7 => n -> S8,
+                S8 => n -> S9,
+                S9 => n -> S10,
+                S10 => n -> S11,
+                S11 => n -> S12,
+                S12 => n -> S13,
+                S13 => n -> S14,
+                S14 => n -> S15,
+                S15 => n -> S16,
+                S16 => n -> S17,
+                S17 => n -> S18,
+                S18 => n -> S19,
+                S19 => n -> S20,
+                S20 => n -> S21,
+                S21 => n -> S22,
+                S22 => n -> S23,
+                S23 => n -> S24,
+                S24 => n -> S25,
+                S25 => n -> S26,
+                S26 => n -> S27,
+                S27 => n -> S28,
+                S28 => n -> S29,
+                S29 => n -> S30,
+                S30 => n -> S31,
+                S31 => n -> S32,
+                S32 => n -> S33,
+                S33 => n -> S34,
+                S34 => n -> S35,
+                S35 => n -> S36,
+                S36 => n -> S37,
+                S37 => n -> S38,
+                S38 => n -> S39,
+                S39 => {}
+            }
+        }
+    }
+}
