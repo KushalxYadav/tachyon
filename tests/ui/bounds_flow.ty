@@ -1,0 +1,130 @@
+// Indices proven by following variables through conditions and loops.
+const N: i32 = 8;
+static mut HEAD: u32 = 0;
+static mut LOG: Array<i32, 8> = [0; 8];
+
+struct Q { head: i32, data: Array<i32, 8> }
+
+fn next(mut s: u32) -> u32 { s = s * 1664525 + 1013904223; return s; }
+fn bump(mut i: i32) { i = i + 100; }
+@realtime extern "C" fn adc() -> i32;
+
+fn conditions(xs: Array<i32, 8>, i: i32, u: u32, q: Q) -> i32 {
+    let mut s = 0;
+    if i >= 0 && i < 8 { s = s + xs[i]; }
+    if 0 <= i && i <= N - 1 { s = s + xs[i]; }
+    if i < 8 { s = s + xs[i]; } //~ E3005
+    if u < 8 { s = s + xs[u]; }
+    if !(u >= 8) { s = s + xs[u]; } else { s = s + xs[u]; } //~ E3005
+    if u < 8 && xs[u] > 3 { s = s + 1; }
+    if u >= 8 || xs[u] > 3 { s = s + 1; }
+    if u < 8 || xs[u] > 3 { s = s + 1; } //~ E3005
+    if u + 1 < 8 { s = s + xs[u + 1]; } //~ E3005
+    if u < 7 { s = s + xs[u + 1]; }
+    if u < 100 && u + 1 < 8 { s = s + xs[u + 1]; }
+    match i { 0 => { s = xs[i]; } 1 => { s = xs[i + 6]; } 9 => { s = xs[i]; } _ => {} } //~ E3004
+    let h = q.head;
+    if h >= 0 && h < 8 { s = s + q.data[h]; }
+    if q.head >= 0 && q.head < 8 { s = s + q.data[q.head]; } //~ E3005
+    if i < 0 || i >= 8 { return s; }
+    return s + xs[i];
+}
+
+fn arithmetic(xs: Array<i32, 8>, i: i32, u: u32, b: u8) -> i32 {
+    let mut s = xs[u % 8] + xs[u & 7] + xs[b >> 5] + xs[b / 32];
+    s = s + xs[clamp(i, 0, 7)] + xs[min(u, 7)] + xs[max(0, min(i, 7))];
+    s = s + xs[i % 8]; //~ E3005
+    s = s + xs[(i % 8 + 8) % 8];
+    s = s + xs[i & 7];
+    s = s + xs[abs(i % 8)];
+    s = s + xs[abs(i) % 8]; //~ E3005
+    s = s + xs[u % 9]; //~ E3005
+    s = s + xs[if i > 0 { 3 } else { 4 }];
+    s = s + xs[if i > 0 { 3 } else { 8 }]; //~ E3005
+    return s;
+}
+
+fn variables(i0: i32) -> i32 {
+    let mut xs: Array<i32, 8> = [0; 8];
+    let mut i = 3;
+    xs[i] = 1;
+    i = i + 4;
+    xs[i] = 2;
+    i += 1;
+    xs[i] = 3; //~ E3004
+    i = i0;
+    xs[i] = 4; //~ E3005
+    i = 0;
+    bump(mut i);
+    xs[i] = 5; //~ E3005
+    i = 2;
+    if i0 > 0 { i = 5; }
+    xs[i] += 6;
+    xs[i + 3] = 7; //~ E3005
+    return xs[0];
+}
+
+fn loops(n: i32, xs: Array<i32, 8>) -> i32 {
+    let mut s = 0;
+    let mut i = 0;
+    while i < 8 { s = s + xs[i]; i = i + 1; }
+    s = s + xs[i - 1];
+    i = 7;
+    while i >= 0 { s = s + xs[i]; i = i - 1; }
+    i = 0;
+    while i < n { s = s + xs[i]; i = i + 1; } //~ E3005
+    i = 0;
+    while i < n { if i >= 8 { break; } s = s + xs[i]; i = i + 1; }
+    i = 0;
+    loop { s = s + xs[i]; i = i + 1; if i == 8 { break; } }
+    i = 0;
+    loop(max = 50) { s = s + xs[i]; i = (i + 1) % 8; }
+    i = 0;
+    loop(max = 50) { i = i + 1; if i > 7 { i = 0; continue; } s = s + xs[i]; }
+    i = 0;
+    loop(max = 50) { s = s + xs[i]; i = i + 1; } //~ E3005
+    if n <= 8 { for k in 0..n { s = s + xs[k]; } }
+    for k in 0..n { s = s + xs[k]; } //~ E3005
+    for a in 0..8 { let mut b = a; while b > 0 && xs[b] < xs[b - 1] { b = b - 1; } }
+    for k in 8..4 { s = s + xs[k]; }
+    return s;
+}
+
+fn shared(mut k: u32) {
+    if HEAD < 8 { LOG[HEAD] = 1; } //~ E3005
+    LOG[HEAD % 8] = adc();
+    HEAD = HEAD + 1;
+    if k < 8 {
+        LOG[k] = 1;
+        HEAD = 9; // `k` may be `HEAD`
+        LOG[k] = 1; //~ E3005
+    }
+}
+
+// What is learnt is about the value that was compared.
+fn compared(xs: Array<i32, 8>, i0: u32) -> i32 {
+    let mut i = i0;
+    if i < 8 && set(mut i, i0) { return xs[i]; } //~ E3005
+    if i < if set(mut i, i0) { 8 } else { 8 } { return xs[i]; } //~ E3005
+    if if set(mut i, i0) { i } else { i } < 8 { return 0; }
+    let k = i;
+    if k < 8 { i = 9; return xs[k]; }
+    return 0;
+}
+fn set(mut i: u32, v: u32) -> bool { i = v; return true; }
+
+// The place must stay the same while the call runs.
+fn settled(mut seed: u32) {
+    let mut xs: Array<i32, 8> = [0; 8];
+    let mut i = 0;
+    xs[next(mut seed) % 8] += 1;
+    bump(mut xs[next(mut seed) % 8]); //~ E3007
+    two(mut xs[i], inc(mut i)); //~ E3007
+    i = 1;
+    two(mut xs[i], adc());
+    two(mut LOG[HEAD % 8], adc()); //~ E3007
+}
+fn inc(mut i: i32) -> i32 { i = i + 1; return i; }
+fn two(mut a: i32, b: i32) { a = b; }
+
+fn main() { }

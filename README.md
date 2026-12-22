@@ -113,8 +113,9 @@ error[E3001]: overlapping access to `pid` violates the Law of Exclusivity
 ```
 
 Fixed-capacity `Array<T, N>` and `RingBuf<T, N>` live on the stack. `a[i]`
-must be **proven** in bounds by interval analysis (constants, `for` loops with
-constant bounds, arithmetic over them); otherwise use `.get(i) -> Option<T>`.
+must be **proven** in bounds. The compiler follows integer variables through
+assignments, conditions and loops, so `if i >= 0 && i < 8 { xs[i] }` and
+`xs[clamp(i, 0, 7)]` are fine; otherwise use `.get(i) -> Option<T>`.
 `Option`/`Result` with exhaustive `match` and `?`. Nothing can panic.
 
 ### 3. Hard real-time static proofs
@@ -365,7 +366,8 @@ source ─▶ lexer ─▶ parser ─▶ AST ─▶ checker ─▶ typed HIR ─
 |---|---|
 | `src/lexer.rs`, `src/parser.rs` | LL(1) recursive descent; units after literals/types; nesting-bounded |
 | `src/units.rs` | exact dimension/scale algebra and unit display |
-| `src/check/` | name resolution, bidirectional typing with flexible literals, units, `mut`/exclusivity, bounds proofs, exhaustiveness |
+| `src/check/` | name resolution, bidirectional typing with flexible literals, units, `mut`/exclusivity, exhaustiveness |
+| `src/bounds.rs` | proof that every array index is in range |
 | `src/realtime.rs` | call graph, Tarjan SCC, loop/FFI rules, stack frame model and worst-case chains |
 | `src/fsm.rs` | state-set dataflow analysis for transition legality |
 | `src/codegen.rs` | C11 emission: monomorphised containers, defined-semantics integer helpers, ordered evaluation |
@@ -412,6 +414,10 @@ cargo test
   and handlers nest. No update of shared data may be lost or seen half done, the
   stack must stay within the bound for the whole program, and the same programs
   must corrupt data once masking is off. `INTERRUPT_CASES=N`.
+* **Array bounds** (`tests/bounds.rs`): random programs run in a reference
+  interpreter; every index that is ever out of range must have been refused.
+  With those clamped, the compiled C must give the same results under the
+  address and undefined-behaviour sanitizers. `BOUNDS_CASES=N`.
 * **Deadlines** (`tests/timing.rs`): random tasks and handlers run on the
   emulated Cortex-M4F, each started by a timer of its own. No measured response
   may exceed the proven one, and many programs that the proof refuses must
@@ -449,7 +455,8 @@ toolchain. Known limits, by design or not yet done:
   target compiler's own stack analysis as well.
 * FSM analysis looks at one function at a time; parameters start in "any state"
   unless a `where` clause says otherwise (SPEC §6.1).
-* Bounds proofs use a simple interval domain; anything unproven needs
+* Bounds proofs follow the range of each variable, not relations between two of
+  them, and not fields or statics (SPEC §5.1); anything unproven needs
   `.get(i)` / `.set(i, v)`.
 
 See [SPEC.md](SPEC.md) for the full language definition.

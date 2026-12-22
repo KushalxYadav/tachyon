@@ -161,11 +161,15 @@ An index known at compile time lies outside `0..N` of an `Array<T, N>`.
 
 ### E3005 — index not provably in bounds
 
-Indexing with `a[i]` requires a compile-time proof that `i` is in `0..N` (constants and `for i in a..b` with constant bounds qualify). Use `.get(i)` (returns Option<T>) or `.set(i, v)` (returns bool) for runtime indices.
+`[]` indexing is allowed only when the index is proven to be in range. The proof follows integer variables through assignments, conditions and loops, so checking a variable first is enough: `if i >= 0 && i < 8 { xs[i] }`. So is `xs[clamp(i, 0, 7)]`, or `% 8` on an unsigned index. Fields and statics are not followed: copy them into a variable. Otherwise use `.get(i)` (returns `Option<T>`) or `.set(i, v)`.
 
 ### E3006 — invalid assignment target
 
 Only variables, fields and array elements can be assigned.
+
+### E3007 — index of a `mut` place is not settled
+
+The index of a place that is passed `mut` has a side effect, or another argument may change it. Put the index into a variable first.
 
 ## Real-time verifier
 

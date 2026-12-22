@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::ast;
 use crate::diag::{Diagnostic, Diags, SourceMap};
 use crate::hir::{self, Target};
-use crate::{check, concurrency, fsm, lexer, parser, realtime, wcet};
+use crate::{bounds, check, concurrency, fsm, lexer, parser, realtime, wcet};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -161,6 +161,7 @@ pub fn analyze_here(name: &str, text: &str, loader: &Loader, opts: &Options) -> 
         return Analysis { file, diags, program: None, rt: None, wcet: None };
     }
     let program = check::check_modules(&mods, &mut diags);
+    bounds::verify(&program, &mut diags);
     let mut rt = None;
     let mut wcet = None;
     if !diags.has_errors() {

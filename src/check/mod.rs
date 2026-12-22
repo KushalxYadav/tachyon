@@ -47,7 +47,6 @@ pub(crate) struct FnCtx {
     pub scopes: Vec<HashMap<String, usize>>,
     pub ret: Type,
     pub loops: Vec<LoopCtx>,
-    pub intervals: HashMap<usize, (i128, i128)>,
     pub in_const: bool,
     /// Loop depth at the entry of each enclosing `critical` block.
     pub critical: Vec<usize>,
@@ -60,7 +59,6 @@ impl Default for FnCtx {
             scopes: vec![HashMap::new()],
             ret: Type::Void,
             loops: Vec::new(),
-            intervals: HashMap::new(),
             in_const: false,
             critical: Vec::new(),
         }
@@ -1525,50 +1523,6 @@ impl<'a> Checker<'a> {
             ExprKind::Block(b) if b.stmts.is_empty() => self.const_eval(b.tail.as_ref()?)?,
             _ => return None,
         })
-    }
-
-    /// Sound integer interval of an expression, if statically known.
-    pub(crate) fn interval(&mut self, e: &Expr) -> Option<(i128, i128)> {
-        use crate::ast::BinOp as B;
-        e.ty.int_kind()?;
-        match &e.kind {
-            ExprKind::Int(v) => Some((*v, *v)),
-            ExprKind::Const(id) => match self.const_value(*id) {
-                ConstVal::Int(v) => Some((v, v)),
-                _ => None,
-            },
-            ExprKind::Local(id) => self.fx.intervals.get(id).copied(),
-            ExprKind::Unary(crate::ast::UnOp::Neg, x) => {
-                let (a, b) = self.interval(x)?;
-                // `-MIN` wraps back to `MIN`
-                let (lo, hi) = e.ty.int_kind()?.int_range();
-                (-b >= lo && -a <= hi).then_some((-b, -a))
-            }
-            ExprKind::Cast(x) => {
-                let iv = self.interval(x)?;
-                let (lo, hi) = e.ty.int_kind()?.int_range();
-                (iv.0 >= lo && iv.1 <= hi).then_some(iv)
-            }
-            ExprKind::Binary(op, l, r) => {
-                let (a, b) = self.interval(l)?;
-                let (c, d) = self.interval(r)?;
-                let res = match op {
-                    B::Add => (a.checked_add(c)?, b.checked_add(d)?),
-                    B::Sub => (a.checked_sub(d)?, b.checked_sub(c)?),
-                    B::Mul => {
-                        let ps = [a.checked_mul(c)?, a.checked_mul(d)?, b.checked_mul(c)?, b.checked_mul(d)?];
-                        (*ps.iter().min()?, *ps.iter().max()?)
-                    }
-                    B::Rem if c == d && c > 0 && a >= 0 => (0, b.min(c - 1)),
-                    B::Div if c == d && c > 0 && a >= 0 => (a / c, b / c),
-                    _ => return None,
-                };
-                // the result must also fit the (wrapping) machine type
-                let (lo, hi) = e.ty.int_kind()?.int_range();
-                (res.0 >= lo && res.1 <= hi).then_some(res)
-            }
-            _ => None,
-        }
     }
 
     // ================================================================ signatures

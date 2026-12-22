@@ -822,7 +822,10 @@ impl<'a> Gen<'a> {
                 let xs = self.expr(x);
                 match (op, &x.ty) {
                     (UnOp::Not, Type::Bool) => format!("(!{})", xs),
-                    (UnOp::Not, Type::Num(k, _)) => format!("(({})~{})", kind_c(*k), xs),
+                    // GCC warns about some comparisons of `~a`, but not of a call
+                    (UnOp::Not, Type::Num(k, _)) => {
+                        format!("{}({})", self.h(format!("tyrt_not_{}", kind_name(*k))), xs)
+                    }
                     (UnOp::Neg, Type::Num(k, _)) if k.is_float() => format!("(-{})", xs),
                     (UnOp::Neg, Type::Num(k, _)) => {
                         if let ExprKind::Int(v) = x.kind {
@@ -1759,6 +1762,7 @@ fn prelude() -> Vec<(String, String)> {
             format!("tyrt_neg_{n}"),
             format!("static inline {t} tyrt_neg_{n}({t} a) {{ return ({t})(({u})0 - ({u})a); }}"),
         );
+        add(format!("tyrt_not_{n}"), format!("static inline {t} tyrt_not_{n}({t} a) {{ return ({t})~a; }}"));
         add(
             format!("tyrt_shl_{n}"),
             format!("static inline {t} tyrt_shl_{n}({t} a, uint32_t s) {{ return ({t})(({u})a << (s & {m}u)); }}"),

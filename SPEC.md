@@ -281,6 +281,9 @@ assignment / transition. Struct literals are not allowed in `if`/`while`/`match`
 heads (as in Rust). Evaluation order is strictly left to right; the fields of
 a struct literal are evaluated in the order they are written, whatever order
 the struct declares them in.
+An assignment evaluates the indices on its left side first, and only once, also
+in `a[i] += x`. Reading `a[i]` evaluates `a` first: `a[f(mut a)]` is an element of
+`a` as it was before the call.
 
 An expression that always leaves (`return`, `break`, `continue`, or a block
 ending in one) may be a statement, a branch, a block tail or the operand of
@@ -343,10 +346,38 @@ There is no `unwrap`: no operation in Tachyon can panic.
   mutating method). Places overlap when one is a prefix of the other;
   distinct fields of a struct are disjoint, as are distinct constant indices.
 * **Bounds.** `a[i]` on `Array<T, N>` must be *proven* in bounds at compile
-  time by interval analysis: integer literals, integer constants, immutable
-  bindings of such, `for` variables with constant bounds, and `+ - * %` over
-  those. A provably out-of-range constant index is `E3004`; an unproven index
-  is `E3005` — use `.get(i)` / `.set(i, v)`.
+  time (`E3005`); otherwise use `.get(i)` / `.set(i, v)`. A constant index out
+  of range is `E3004`.
+* **Settled places (`E3007`).** The index of a place that is passed `mut` (or
+  is the receiver of a mutating method) may not have side effects, and no other
+  argument may change a variable that it reads.
+
+### 5.1 How bounds are proven
+
+The compiler follows the range of every integer variable of a function, in
+evaluation order:
+
+* **Values.** Literals, constants, `+ - * / %`, `& | ^ << >>`, `-`, `!`, casts,
+  `abs`, `min`, `max`, `clamp`, `.len()` and `if`/`match` have the range that
+  follows from their operands. A result that could wrap has the full range of
+  its type, as has everything else: fields, elements, statics, results of
+  calls, parameters.
+* **Conditions.** A comparison narrows the variables on both sides, also as
+  part of `x + 1` or of a cast that keeps the value. `&&`, `||`, `!`, `if`,
+  `while` and integer patterns of `match` are understood, and so is leaving
+  early: after `if i >= 8 { return; }`, `i` is below 8.
+* **Loops.** A `for` variable is within its bounds, which need not be constant.
+  What holds for other variables must hold in every iteration:
+  `while i < 8 { s = s + a[i]; i = i + 1; }` is accepted.
+* **References.** A `mut` argument has any value after the call. As a `mut`
+  parameter can stand for a static, or for the same variable as another `mut`
+  parameter, what is known about one is lost with every call and every write
+  to a static or to another one.
+
+Relations between two variables are not followed: `if n <= 8 { if i < n {..} }`
+proves `i < 8`, `if i < n { if n <= 8 {..} }` does not. Fields and statics can
+change at any time as far as the proof is concerned: copy one into a variable,
+check that, and use it as the index.
 
 ## 6. Verified finite state machines
 
