@@ -4,6 +4,8 @@ fn my__fn() {} //~ E1008
 struct Bad__Name { a: i32 } //~ E1008
 enum E { Ok__Variant } //~ E1008
 extern "C" fn ty_helper(); //~ E1008
+extern "C" fn int(x: i32) -> i32; //~ E1008
+extern "C" fn main(); //~ E1008
 const Point: i32 = 1; //~ E1002
 
 fn locals() {

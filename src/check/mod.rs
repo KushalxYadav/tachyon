@@ -474,6 +474,14 @@ impl<'a> Checker<'a> {
                         ),
                     ));
                 }
+                let n = f.name.name.as_str();
+                if n == "main" || crate::codegen::C_KEYWORDS.contains(&n) {
+                    let why = if n == "main" { "the program's entry point" } else { "a keyword of C" };
+                    self.err(
+                        Diagnostic::error("E1008", f.name.span, format!("extern function `{}` is {}", n, why))
+                            .note("an `extern \"C\"` function has the same name in C"),
+                    );
+                }
                 if self.declare_value(&f.name, f.public) {
                     self.fn_names.insert((cur, f.name.name.clone()), usize::MAX);
                 }

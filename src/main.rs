@@ -229,7 +229,7 @@ fn run() -> Result<(), ExitCode> {
             if let Some(h) = &a.header {
                 let guard = Path::new(h)
                     .file_name()
-                    .map(|n| n.to_string_lossy().to_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), "_"))
+                    .map(|n| codegen::header_guard(&n.to_string_lossy()))
                     .unwrap_or_else(|| "TACHYON_H".into());
                 std::fs::write(h, codegen::header(p, &guard)).map_err(|e| {
                     eprintln!("error: cannot write `{}`: {}", h, e);
