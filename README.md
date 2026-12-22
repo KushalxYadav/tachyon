@@ -286,6 +286,10 @@ cargo build --release
 ./target/release/tyc emit-c examples/flight_controller.ty -o fc.c --header fc.h
 ```
 
+In the C file that implements the program's `extern "C"` functions, define
+`TY_DECLARE_EXTERNS` before including the header. The C compiler then rejects a
+definition whose types differ from the declaration in Tachyon (SPEC §8).
+
 | Command | Purpose |
 |---|---|
 | `tyc check f.ty [--target cortex-m\|host] [--stack-report] [--wcet-report] [--cpu-mhz F]` | run every static proof; stack and execution-time reports; task schedulability |
@@ -343,7 +347,8 @@ cargo test
   type of their context. `PROGRAM_CASES=N` scales both.
 * **C interface** (`tests/ffi.rs`): random functions pass structs, enums, state
   machines and containers to and from clients in C and C++ that are written from
-  the generated header alone. `FFI_CASES=N`.
+  the generated header alone, and definitions that do not match their Tachyon
+  declaration must be refused. `FFI_CASES=N`.
 * **Arithmetic** (`tests/numeric.rs`): random expressions over all ten numeric
   types, casts, built-ins and unit conversions must match IEEE and
   two's-complement arithmetic bit for bit, on the host and on an emulated
