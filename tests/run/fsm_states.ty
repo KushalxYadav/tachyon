@@ -1,0 +1,46 @@
+// `where` clauses on functions and methods: states accepted and promised.
+fsm Mode initial(Idle) {
+    state Idle -> Armed;
+    state Armed -> Flying | Idle;
+    state Flying -> Idle;
+}
+struct Drone { mode: Mode, thrust: f32 }
+struct Pair { a: Drone, b: Mode }
+impl Drone {
+    fn new() -> Drone { return Drone { mode: Mode::new(), thrust: 0.0 }; }
+    fn launch(mut self, t: f32) where self.mode in Armed -> Flying {
+        self.mode -> Flying;
+        self.thrust = t;
+    }
+    fn stop(mut self) where self.mode in _ -> Mode::Idle {
+        match self.mode { Idle => {} Armed => self.mode -> Idle, Flying => self.mode -> Idle }
+    }
+}
+impl Mode { fn arm(mut self) where self in Idle -> Armed { self -> Armed; } fn up(self) -> bool where self in Armed | Flying { return self == Mode::Flying; } }
+fn try_arm(mut m: Mode, x: Option<i32>) -> Option<i32> where m in Idle -> Armed | Idle, { let v = x?; m.arm(); return Some(v); }
+fn both(mut p: Pair) where p.a.mode in Armed -> Flying, p.b in Idle -> Armed { p.a.launch(0.5); p.b.arm(); }
+fn fresh(m: Mode) -> i32 where m in Idle { return 1; }
+fn where_(where: i32) -> i32 { return where; }
+fn main() {
+    let mut d = Drone::new();
+    d.stop();
+    d.mode -> Armed;
+    d.launch(0.6);
+    println("{} {}", d.mode, d.mode.up());
+    d.mode -> Idle;
+    let mut p = Pair { a: d, b: Mode::new() };
+    p.a.mode.arm();
+    both(mut p);
+    println("{} {}", p.a.mode, p.b);
+    p.b -> Flying;
+    p.a.mode -> Idle;
+    let mut arr = [Mode::new(); 2];
+    if arr[0] == Mode::Idle { arr[0].arm(); arr[0] -> Flying; }
+    println("{} {}", fresh(Mode::new()), where_(2));
+    let failed = try_arm(mut d.mode, None);
+    println("{} {}", d.mode, failed.is_none());
+    d.stop();
+    let armed = try_arm(mut d.mode, Some(7));
+    println("{} {}", d.mode, armed.unwrap_or(0));
+    println("{}", arr[0]);
+}

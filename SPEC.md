@@ -26,7 +26,7 @@ Design goals, in priority order:
   recursion of every compiler pass.
 * Keywords: `fn let mut const struct enum fsm extern if else while for in loop
   match return break continue true false as pub import impl static critical`.
-  Contextual words (ordinary identifiers elsewhere): `state`, `terminal`,
+  Contextual words (ordinary identifiers elsewhere): `where`, `state`, `terminal`,
   `initial` (inside `fsm`), `max` (inside `loop(...)`), `rate` (inside `@task`).
 * Integer literals: `42`, `1_000`, `0xFF`, `0b1010`.
   Float literals: `1.0`, `9.81`, `1e-3`, `2.5E6`.
@@ -42,7 +42,7 @@ const NAME: Type = const_expr;
 struct Name { field: Type, ... }
 enum Name { A, B, C }
 fsm Name initial(S0) { state S0 -> S1 | S2; ...; terminal state Done; }
-@attrs fn name(mut p: T, q: U) -> R { ... }
+@attrs fn name(mut p: T, q: U) -> R { ... }      // `where` clause: §6.1
 @realtime extern "C" fn hal_read() -> f32[Pa];
 import sensors::imu;          // see §2.2
 pub fn exported() { ... }     // `pub` makes an item visible to other modules
@@ -361,7 +361,8 @@ fsm FlightMode initial(Idle) {
 
 Declaration proofs:
 
-* `E4106` duplicate state, unknown target/initial, or `terminal` with targets.
+* `E4106` duplicate state, unknown target/initial, `terminal` with targets, or
+  more than 64 states.
 * `E4102` every state must be reachable from `initial(..)`.
 * `E4103` a state without successors must be marked `terminal`.
 
@@ -380,8 +381,47 @@ Use-site proofs:
   joins take the union; loops are iterated to a fixpoint (a place still
   changing after 64 rounds is taken to be in any state); places of unknown
   provenance (parameters, call results) may hold any state; passing a place
-  `mut` resets its knowledge.
-* `E4104`: a `match` over an fsm must cover all states (or have `_`).
+  `mut` resets its knowledge. A `where` clause (§6.1) says more about both.
+* `E4104`: a `match` over an fsm must cover all states (or have `_`), even
+  states that the analysis has ruled out.
+
+### 6.1 States of parameters
+
+Every function is checked on its own. A `where` clause after the return type
+tells its callers which states it accepts, and in which it leaves a machine:
+
+```tachyon
+impl Vehicle {
+    fn launch(mut self, t: f32) where self.mode in Armed -> Takeoff {
+        self.mode -> Takeoff;       // legal: `mode` is known to be Armed
+        self.thrust = t;
+    }
+}
+```
+
+```
+fn f(..) -> T where <place> in <states> [-> <states>], ..  { .. }
+```
+
+A place is a parameter, or a field reached from one (`d.nav.mode`); it must be
+an fsm. States are joined with `|`; `_` before the arrow means any state.
+
+* `m in A | B`: the machine is in one of these states on entry. The body starts
+  with that knowledge, and every call must prove it (`E4107`). An argument
+  passed by value is a copy, so its state is the one it had when it was
+  evaluated.
+* `-> C | D`: the machine is in one of these states on return. Every `return`,
+  every `?` and the end of the body must prove it (`E4108`), and the caller
+  knows it after the call. Without it, a machine passed `mut` may be in any state
+  afterwards. The promise does not depend on the state on entry.
+* `E4109`: a clause that names a machine or a state twice, says nothing
+  (`m in _`), makes a promise about a parameter passed by value, or stands on a
+  `@task`, which the scheduler calls in whatever state its data is in.
+
+The clause has no effect on the generated code. On an `extern "C"` function the
+accepted states are checked at each call, but the promise is trusted: `tyc` does
+not see the C code. C code that calls a Tachyon function is not checked either;
+the generated header repeats the clause as a comment.
 
 ## 7. Real-time verification
 

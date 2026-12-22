@@ -56,22 +56,130 @@ struct Flow<'a> {
     f: &'a FnDef,
     diags: &'a mut Diags,
     report: bool,
-    reported: HashSet<Span>,
+    /// Where, and which clause (0 for a transition).
+    reported: HashSet<(Span, usize)>,
+    /// Number of argument values being held during calls.
+    held: usize,
     loops: Vec<LoopFlow>,
 }
 
 pub fn verify(prog: &Program, diags: &mut Diags) {
+    // a machine can also be passed on without ever being in a variable
+    let contracts = prog.fns.iter().any(|f| !f.contracts.is_empty());
     for f in &prog.fns {
         let Some(body) = &f.body else { continue };
-        if !f.locals.iter().any(|l| prog.contains_fsm(&l.ty)) {
+        if !contracts && !f.locals.iter().any(|l| prog.contains_fsm(&l.ty)) {
             continue;
         }
-        let mut fl = Flow { prog, f, diags, report: true, reported: HashSet::new(), loops: Vec::new() };
-        fl.block(body, Some(Env::new()));
+        let mut fl = Flow { prog, f, diags, report: true, reported: HashSet::new(), held: 0, loops: Vec::new() };
+        let entry = f.contracts.iter().map(|c| (contract_place(c, Root::Local(c.param), &[]), c.entry)).collect();
+        let end = fl.block(body, Some(entry));
+        fl.leave(&end, None);
     }
 }
 
+/// The machine that `c` describes, for an argument at `root` and `path`.
+fn contract_place(c: &Contract, root: Root, path: &[PathElem]) -> Place {
+    Place { root, path: path.iter().chain(&c.path).cloned().collect() }
+}
+
 impl<'a> Flow<'a> {
+    /// Control leaves the function, at `at` or at the end of its body: every
+    /// machine must be in a state that the `where` clause promises.
+    fn leave(&mut self, st: &St, at: Option<Span>) {
+        let Some(env) = st else { return };
+        for (i, c) in self.f.contracts.iter().enumerate() {
+            let Some(exit) = c.exit else { continue };
+            let cur = self.lookup(env, &contract_place(c, Root::Local(c.param), &[]), c.fsm);
+            if cur & !exit == 0 || !self.report || !self.reported.insert((at.unwrap_or(c.span), i + 1)) {
+                continue;
+            }
+            let def = &self.prog.fsms[c.fsm];
+            let place = &c.shown;
+            let msg = format!("`{}` may be left in state {}, not {}", place, def.show(cur & !exit), def.show(exit));
+            let d = match at {
+                Some(sp) => Diagnostic::error("E4108", sp, msg).secondary(c.span, "promised here"),
+                None => Diagnostic::error("E4108", c.span, msg).label("not true at the end of the function"),
+            };
+            self.diags.push(d.note(format!("at this point `{}` may be in: {}", place, def.show(cur))));
+        }
+    }
+
+    /// A call: evaluates the arguments, checks them against the callee's
+    /// `where` clause, and learns the states that it promises.
+    fn call(&mut self, callee: usize, args: &[Arg], mut st: St) -> St {
+        let prog = self.prog;
+        let contracts = &prog.fns[callee].contracts;
+        // A value argument is a copy, made when it is evaluated: hold it in a
+        // place of its own until the call.
+        let first = self.held;
+        let mut roots = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            if a.mutable || !contracts.iter().any(|c| c.param == i) {
+                st = self.expr(&a.expr, st);
+                roots.push(if a.mutable { place_of(&a.expr) } else { None });
+            } else {
+                let p = Place { root: Root::Local(self.f.locals.len() + self.held), path: Vec::new() };
+                self.held += 1;
+                if let Some(env) = &mut st {
+                    Self::kill(env, &p);
+                }
+                st = self.init(&p, &a.expr, st);
+                roots.push(Some(p));
+            }
+        }
+        let holds = self.held > first;
+        self.held = first;
+        let Some(env) = &mut st else { return None };
+        for (i, c) in contracts.iter().enumerate() {
+            let place = roots[c.param].as_ref().map(|p| contract_place(c, p.root, &p.path));
+            let cur = match &place {
+                Some(p) if Self::trackable(p) => self.lookup(env, p, c.fsm),
+                _ => self.all(c.fsm),
+            };
+            let sp = args[c.param].expr.span;
+            if cur & !c.entry == 0 || !self.report || !self.reported.insert((sp, i + 1)) {
+                continue;
+            }
+            let def = &prog.fsms[c.fsm];
+            let name = &prog.fns[callee].name;
+            self.diags.push(
+                Diagnostic::error(
+                    "E4107",
+                    sp,
+                    format!(
+                        "`{}` needs `{}` in state {}, but it may be in {}",
+                        name,
+                        c.shown,
+                        def.show(c.entry),
+                        def.show(cur & !c.entry)
+                    ),
+                )
+                .secondary(c.span, "required here")
+                .note(format!("at this point it may be in: {}", def.show(cur)))
+                .help("narrow the state before the call, with `match` or `if .. == ..`"),
+            );
+        }
+        for (a, p) in args.iter().zip(&roots) {
+            if let (true, Some(p)) = (a.mutable, p) {
+                Self::kill(env, p);
+            }
+        }
+        for c in contracts {
+            if let (Some(exit), Some(p)) = (c.exit, &roots[c.param]) {
+                let q = contract_place(c, p.root, &p.path);
+                if Self::trackable(&q) {
+                    env.insert(q, exit);
+                }
+            }
+        }
+        if holds {
+            let first = self.f.locals.len() + first;
+            env.retain(|k, _| !matches!(k.root, Root::Local(l) if l >= first));
+        }
+        st
+    }
+
     fn fsm_of(&self, t: &Type) -> Option<usize> {
         match t {
             Type::Fsm(i) => Some(*i),
@@ -271,7 +379,7 @@ impl<'a> Flow<'a> {
                 let illegal: u64 = (0..def.states.len())
                     .filter(|&s| cur & (1 << s) != 0 && !def.succ[s].contains(target))
                     .fold(0, |acc, s| acc | (1 << s));
-                if illegal != 0 && self.report && self.reported.insert(e.span) {
+                if illegal != 0 && self.report && self.reported.insert((e.span, 0)) {
                     let pname = self.place_str(place);
                     let bad = self.names(*fid, illegal);
                     let possible = self.names(*fid, cur);
@@ -317,20 +425,10 @@ impl<'a> Flow<'a> {
                 }
                 st
             }
-            ExprKind::Call(_, args) => {
-                let mut st = st;
-                for a in args {
-                    st = self.expr(&a.expr, st);
-                }
-                if let Some(env) = &mut st {
-                    for a in args {
-                        if a.mutable {
-                            if let Some(p) = place_of(&a.expr) {
-                                Self::kill(env, &p);
-                            }
-                        }
-                    }
-                }
+            ExprKind::Call(callee, args) => self.call(*callee, args, st),
+            ExprKind::Try(x) => {
+                let st = self.expr(x, st);
+                self.leave(&st, Some(e.span));
                 st
             }
             ExprKind::Method(m, recv, args) => {
@@ -391,9 +489,11 @@ impl<'a> Flow<'a> {
                 join(st, r_out)
             }
             ExprKind::Return(v) => {
-                if let Some(v) = v {
-                    self.expr(v, st);
-                }
+                let st = match v {
+                    Some(v) => self.expr(v, st),
+                    None => st,
+                };
+                self.leave(&st, Some(e.span));
                 None
             }
             ExprKind::Break => {

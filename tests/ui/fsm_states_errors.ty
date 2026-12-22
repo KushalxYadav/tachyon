@@ -1,0 +1,24 @@
+// Malformed `where` clauses.
+fsm M initial(A) { state A -> B; state B -> A; }
+fsm N initial(A) { state A -> C; state C -> A; }
+struct S { m: M, x: i32 }
+
+fn f1(m: M) where q in A {} //~ E1001
+fn f2(m: M) where m in C {} //~ E1001
+fn f3(m: M) where m in N::A {} //~ E2001
+fn f4(s: S) where s in A {} //~ E2001
+fn f5(s: S) where s.x in A {} //~ E2001
+fn f6(s: S) where s.y in A {} //~ E1004
+fn f7(m: M) where m.a in A {} //~ E1004
+fn f8(m: M) where m in A -> B {} //~ E4109
+fn f9(mut m: M) where m in A, m in B {} //~ E4109
+fn g1(mut m: M) where m in A | A {} //~ E4109
+fn g2(mut m: M) where m in _ {} //~ E4109
+@task(rate = 10[Hz]) fn g3(mut s: S) where s.m in A {} //~ E4109
+fn g4() where m in A {} //~ E1001
+extern "C" fn g5(mut m: M) where m in A -> Q; //~ E1001
+
+fn ok1(s: S, mut m: M,) where s.m in M::A | B, m in _ -> A, { if m == M::B { m -> A; } }
+impl M { fn ok2(mut self) where self in A -> B { self -> B; } }
+impl S { fn ok3(self) -> i32 where self.m in B { return self.x; } }
+fn where_is_a_name(where: i32) -> i32 { let state = where; return state; }

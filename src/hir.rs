@@ -206,6 +206,9 @@ pub struct EnumDef {
     pub span: Span,
 }
 
+/// The transition proof keeps sets of states in a `u64`.
+pub const MAX_STATES: usize = 64;
+
 #[derive(Clone, Debug)]
 pub struct FsmDef {
     pub name: String,
@@ -220,6 +223,13 @@ pub struct FsmDef {
 impl FsmDef {
     pub fn state_index(&self, name: &str) -> Option<usize> {
         self.states.iter().position(|s| s == name)
+    }
+
+    /// The states in `bits`, as `A | B`.
+    pub fn show(&self, bits: u64) -> String {
+        let names: Vec<&str> =
+            self.states.iter().enumerate().filter(|(i, _)| bits & (1 << i) != 0).map(|(_, s)| s.as_str()).collect();
+        names.join(" | ")
     }
 
     pub fn all_states(&self) -> u64 {
@@ -289,12 +299,34 @@ pub struct FnDef {
     pub name_span: Span,
     pub params: Vec<ParamSig>,
     pub ret: Type,
+    pub contracts: Vec<Contract>,
     pub attrs: FnAttrs,
     pub is_extern: bool,
     pub span: Span,
     /// Locals; the first `params.len()` entries are the parameters.
     pub locals: Vec<Local>,
     pub body: Option<Block>,
+}
+
+/// States that a function accepts and leaves behind (`where p.m in A -> B`).
+#[derive(Clone, Debug)]
+pub struct Contract {
+    pub param: usize,
+    /// Fields from the parameter to the fsm.
+    pub path: Vec<PathElem>,
+    pub fsm: usize,
+    /// Bitsets of states; `exit` is absent if nothing is promised.
+    pub entry: u64,
+    pub exit: Option<u64>,
+    /// The place as written.
+    pub shown: String,
+    pub span: Span,
+}
+
+impl Contract {
+    pub fn same(&self, o: &Contract) -> bool {
+        (self.param, &self.path, self.entry, self.exit) == (o.param, &o.path, o.entry, o.exit)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
