@@ -1022,7 +1022,10 @@ impl<'a> Gen<'a> {
                     Some(v) => {
                         let s = self.expr(v);
                         self.stmt_str(v, s);
-                        self.line("return;");
+                        // an operand of type `!` has left already, on every path
+                        if v.ty != Type::Never {
+                            self.line("return;");
+                        }
                     }
                     None => {
                         let is_main_void = self.p.fns[self.fid].ret == Type::Void;
