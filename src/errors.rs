@@ -32,12 +32,15 @@ catalog! {
     "E1001" => "undefined name":
         "A variable, constant, function or variant was referenced but never declared in scope.",
     "E1002" => "duplicate definition":
-        "Two items, fields, parameters, variants or fsm states share the same name.",
+        "Two items, fields, parameters, variants or fsm states share the same name. Also\n\
+         reported if a type implements the same trait twice, whatever its arguments.",
     "E1003" => "undefined type":
         "A type name does not refer to a primitive, struct, enum, fsm or built-in container, or\n\
          an `impl` block names a type that is not declared in the same module. Also reported\n\
          for the wrong number or kind of generic arguments (`Pid<f32, [m]>`), for an unknown\n\
-         bound, and for an `impl` that does not repeat the parameters of its generic type.",
+         bound or trait, for an `impl` that does not repeat the parameters of its generic\n\
+         type, and for a trait that is used as a type: `fn f<S: Sensor>(s: S)` takes any type\n\
+         that implements it. Only structs, enums and state machines implement traits.",
     "E1004" => "unknown, missing or duplicate field":
         "A struct literal or field access names a field the struct does not have, omits a\n\
          field, or initialises a field twice.",
@@ -45,7 +48,8 @@ catalog! {
         "A unit annotation names an unknown unit symbol. See SPEC.md section 3 for the table.",
     "E1006" => "unknown method":
         "The receiver type has no built-in or `impl` method of that name, or the function\n\
-         is an associated function (no `self`), which is called as `Type::f(..)`.",
+         is an associated function (no `self`), which is called as `Type::f(..)`. Also\n\
+         reported if two traits of the type have it: name one, as in `Sensor::read(mut x)`.",
     "E1007" => "wrong number of arguments":
         "A call passes a different number of arguments than the callee declares.",
     "E1008" => "reserved identifier":
@@ -115,13 +119,20 @@ catalog! {
     "E2019" => "generic argument breaks a bound":
         "A type parameter with a bound accepts only some types: `T: Num` any number, `Signed`\n\
          signed integers and floats, `Int` integers, `Float` f32 and f64. `T: Float[1]` also\n\
-         fixes the unit. In a generic function, the caller's own parameter needs a bound that\n\
-         is at least as strict. `()` and `str` are never generic arguments.",
+         fixes the unit. `S: Sensor` accepts the types with an `impl Sensor for ..`. In a\n\
+         generic function, the caller's own parameter needs a bound that is at least as strict.\n\
+         `()` and `str` are never generic arguments.",
     "E2020" => "endless generic instances":
         "Each use of a generic item with new arguments makes a new instance of it. An item that\n\
          uses itself with ever larger arguments (`f([x, x])` inside `f(x)`) would need\n\
          infinitely many.",
-    "E2021" => "recursion that can never return":
+    "E2021" => "implementation does not match the trait":
+        "An `impl Trait for Type` block defines every function of the trait that has no\n\
+         default, and no others. Each takes and returns what the trait says, with the same\n\
+         `mut`, and promises at least as much: `@realtime` if the trait has it, limits for\n\
+         `@stack_max` and `@wcet_max` that are no higher, and `where` clauses that accept every\n\
+         state the trait allows and leave none that it excludes.",
+    "E2022" => "recursion that can never return":
         "A function that calls itself, directly or through others, needs a path that returns\n\
          without doing so. Here every path leads to that call again, or to an endless loop or C's\n\
          `exit` or `abort`. Conditions that cannot be true, or cannot be false, are taken into\n\

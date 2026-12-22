@@ -19,8 +19,8 @@ pub struct Parser<'d> {
     no_struct: bool,
     depth: u32,
     depth_reported: bool,
-    /// The type of `self` while parsing an `impl` block.
-    self_ty: Option<(Ident, Vec<GenericArg>)>,
+    /// The type of `self` while parsing an `impl` block or a trait.
+    self_ty: Option<TypeExprKind>,
 }
 
 pub fn parse(toks: Vec<Token>, diags: &mut Diags) -> Program {
@@ -125,6 +125,11 @@ impl<'d> Parser<'d> {
         matches!(self.peek(), Tok::Ident(s) if s == word)
     }
 
+    /// `trait` is a word of its own only before the name of one.
+    fn at_trait(&self) -> bool {
+        self.at_contextual("trait") && matches!(self.peek_at(1), Tok::Ident(_))
+    }
+
     /// `>` that is immediately followed (no whitespace) by another `>`.
     fn adjacent(&self, n: usize) -> bool {
         let a = self.toks[(self.pos + n).min(self.toks.len() - 1)].span;
@@ -147,6 +152,7 @@ impl<'d> Parser<'d> {
                 | Tok::Import
                 | Tok::Impl
                 | Tok::Static => return,
+                _ if self.at_trait() => return,
                 _ => {
                     self.bump();
                 }
@@ -214,7 +220,7 @@ impl<'d> Parser<'d> {
         let lo = if attrs.is_empty() { lo } else { self.span() };
         let public = self.eat(&Tok::Pub);
         match self.peek() {
-            Tok::Fn => self.fn_decl(attrs, public, lo).map(Item::Fn),
+            Tok::Fn => self.fn_decl(attrs, public, lo, false).map(Item::Fn),
             Tok::Extern => self.extern_decl(attrs, public, lo).map(Item::Extern),
             Tok::Struct => self.struct_decl(attrs, public, lo).map(Item::Struct),
             Tok::Enum => self.enum_decl(attrs, public, lo).map(Item::Enum),
@@ -226,8 +232,9 @@ impl<'d> Parser<'d> {
                 self.diags.push(Diagnostic::error("E0101", sp, "`import` cannot take attributes or `pub`"));
                 Err(())
             }
+            _ if self.at_trait() => self.trait_decl(attrs, public, lo).map(Item::Trait),
             _ => {
-                self.err_expected("an item (`fn`, `struct`, `enum`, `const`, `fsm`, `extern` or `import`)");
+                self.err_expected("an item (`fn`, `struct`, `enum`, `const`, `fsm`, `trait`, `extern` or `import`)");
                 Err(())
             }
         }
@@ -243,22 +250,64 @@ impl<'d> Parser<'d> {
             );
             self.generic_params()?;
         }
-        let target = self.ident()?;
-        let args = if self.at(&Tok::Lt) { self.generic_args()? } else { Vec::new() };
+        let mut named = self.bound(false)?;
+        let mut of = None;
+        if self.eat(&Tok::For) {
+            of = Some(std::mem::replace(&mut named, self.bound(true)?));
+        }
+        let Bound { module, name: target, args, unit, .. } = named;
+        let unit = unit.map(|u| u.span);
+        let me = TypeExprKind::Named { module: module.clone(), name: target.clone(), args: args.clone(), unit: None };
+        let fns = self.members(me, if of.is_some() { "`impl` of a trait" } else { "`impl`" })?;
+        Ok(ImplDecl { of, module, target, args, unit, fns, span: lo.to(self.prev_span()) })
+    }
+
+    /// `trait` at this place is an ordinary identifier to the lexer.
+    fn trait_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<TraitDecl> {
+        self.bump();
+        let name = self.ident()?;
+        let generics = self.generic_params()?;
+        if self.at(&Tok::Colon) {
+            self.diags.push(
+                Diagnostic::error("E0101", self.span(), "a trait cannot require another one")
+                    .help("ask for both where they are needed: `fn f<T: A + B>(..)`"),
+            );
+            while matches!(self.peek(), Tok::Colon | Tok::Plus) {
+                self.bump();
+                self.bound(false)?;
+            }
+        }
+        let me = TypeExprKind::Named {
+            module: None,
+            name: Ident { name: "Self".into(), span: name.span },
+            args: Vec::new(),
+            unit: None,
+        };
+        let fns = self.members(me, "trait")?;
+        Ok(TraitDecl { attrs, public, name, generics, fns, span: lo.to(self.prev_span()) })
+    }
+
+    /// The functions in the braces of an `impl` block or a trait.
+    fn members(&mut self, me: TypeExprKind, what: &str) -> PResult<Vec<FnDecl>> {
         self.expect(Tok::LBrace)?;
-        let saved = self.self_ty.replace((target.clone(), args.clone()));
+        let saved = self.self_ty.replace(me);
         let mut fns = Vec::new();
         let mut result = Ok(());
         while !self.at(&Tok::RBrace) && !self.at(&Tok::Eof) {
             let flo = self.span();
             let r = self.attrs().and_then(|attrs| {
                 let flo = if attrs.is_empty() { flo } else { self.span() };
+                let sp = self.span();
                 let public = self.eat(&Tok::Pub);
                 if !self.at(&Tok::Fn) {
-                    self.err_expected("`fn` inside `impl`");
+                    self.err_expected(&format!("`fn` inside {}", what));
                     return Err(());
                 }
-                self.fn_decl(attrs, public, flo)
+                if public && what != "`impl`" {
+                    let msg = "the functions of a trait are as visible as the trait itself";
+                    self.diags.push(Diagnostic::error("E0101", sp, msg).help("remove `pub`"));
+                }
+                self.fn_decl(attrs, public, flo, what == "trait")
             });
             match r {
                 Ok(f) => fns.push(f),
@@ -271,7 +320,7 @@ impl<'d> Parser<'d> {
         self.self_ty = saved;
         result?;
         self.expect(Tok::RBrace)?;
-        Ok(ImplDecl { target, args, fns, span: lo.to(self.prev_span()) })
+        Ok(fns)
     }
 
     fn static_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<StaticDecl> {
@@ -314,19 +363,15 @@ impl<'d> Parser<'d> {
             // receiver: `self` / `mut self` as the first parameter of a method
             if name.name == "self" && !self.at(&Tok::Colon) {
                 match (&self.self_ty, params.is_empty()) {
-                    (Some((t, args)), true) => {
-                        let (target, args) = (t.clone(), args.clone());
-                        let ty = TypeExpr {
-                            kind: TypeExprKind::Named { module: None, name: target, args, unit: None },
-                            span: name.span,
-                        };
+                    (Some(t), true) => {
+                        let ty = TypeExpr { kind: t.clone(), span: name.span };
                         params.push(Param { mutable, name, ty, span: lo.to(self.prev_span()) });
                     }
                     _ => {
                         self.diags.push(Diagnostic::error(
                             "E0101",
                             name.span,
-                            "`self` is only allowed as the first parameter of a method in an `impl` block",
+                            "`self` is only allowed as the first parameter of a method in an `impl` block or a trait",
                         ));
                         return Err(());
                     }
@@ -398,7 +443,7 @@ impl<'d> Parser<'d> {
         }
     }
 
-    fn fn_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<FnDecl> {
+    fn fn_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span, in_trait: bool) -> PResult<FnDecl> {
         self.expect(Tok::Fn)?;
         let name = self.ident()?;
         let generics = self.generic_params()?;
@@ -406,7 +451,15 @@ impl<'d> Parser<'d> {
         let has_self = params.first().is_some_and(|p| p.name.name == "self" && p.ty.span == p.name.span);
         let ret = self.ret_type()?;
         let states = self.state_clauses()?;
-        let body = self.block()?;
+        let body = if in_trait && self.eat(&Tok::Semi) {
+            None
+        } else {
+            if in_trait && !self.at(&Tok::LBrace) {
+                self.err_expected("`;`, or a default body in `{ .. }`");
+                return Err(());
+            }
+            Some(self.block()?)
+        };
         Ok(FnDecl { attrs, public, has_self, name, generics, params, ret, states, body, span: lo.to(self.prev_span()) })
     }
 
@@ -551,6 +604,12 @@ impl<'d> Parser<'d> {
             self.expect(Tok::RParen)?;
             return Ok(TypeExpr { kind: TypeExprKind::Void, span: lo.to(self.prev_span()) });
         }
+        if self.eat(&Tok::Impl) {
+            self.diags.push(
+                Diagnostic::error("E0101", lo, "`impl` is not part of a type")
+                    .help("name the type and what it implements: `fn f<T: Trait>(x: T)`"),
+            );
+        }
         let mut name = self.ident()?;
         let mut module = None;
         if self.eat(&Tok::ColonColon) {
@@ -610,13 +669,14 @@ impl<'d> Parser<'d> {
                 GenericParam { name, kind: GenericParamKind::Const }
             } else {
                 let name = self.ident()?;
-                let mut bound = None;
+                let mut bounds = Vec::new();
                 if self.eat(&Tok::Colon) {
-                    let b = self.ident()?;
-                    let unit = if self.at(&Tok::LBracket) { Some(self.unit_brackets()?) } else { None };
-                    bound = Some((b, unit));
+                    bounds.push(self.bound(true)?);
+                    while self.eat(&Tok::Plus) {
+                        bounds.push(self.bound(true)?);
+                    }
                 }
-                GenericParam { name, kind: GenericParamKind::Type { bound } }
+                GenericParam { name, kind: GenericParamKind::Type { bounds } }
             };
             out.push(p);
             if !self.eat(&Tok::Comma) || self.at(&Tok::Gt) {
@@ -625,6 +685,19 @@ impl<'d> Parser<'d> {
         }
         self.expect(Tok::Gt)?;
         Ok(out)
+    }
+
+    /// `m::Name<..>`, and `[..]` if a unit may follow.
+    fn bound(&mut self, unit: bool) -> PResult<Bound> {
+        let lo = self.span();
+        let mut name = self.ident()?;
+        let mut module = None;
+        if self.eat(&Tok::ColonColon) {
+            module = Some(std::mem::replace(&mut name, self.ident()?));
+        }
+        let args = if self.at(&Tok::Lt) { self.generic_args()? } else { Vec::new() };
+        let unit = if unit && self.at(&Tok::LBracket) { Some(self.unit_brackets()?) } else { None };
+        Ok(Bound { module, name, args, unit, span: lo.to(self.prev_span()) })
     }
 
     fn unit_brackets(&mut self) -> PResult<UnitExpr> {
@@ -1447,7 +1520,7 @@ mod tests {
         assert!(matches!(&p.items[0], Item::Static(st) if st.public && st.name.name == "N"));
         let Item::Fn(f) = &p.items[1] else { panic!("expected fn") };
         assert_eq!(f.attrs[0].name.name, "isr");
-        assert!(matches!(f.body.stmts[0], Stmt::Critical { .. }));
+        assert!(matches!(f.body.as_ref().unwrap().stmts[0], Stmt::Critical { .. }));
         let mut d = Diags::new();
         let toks = lex("static X: i32 = 0;", &mut d);
         parse(toks, &mut d);

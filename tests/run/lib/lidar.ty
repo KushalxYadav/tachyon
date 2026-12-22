@@ -1,0 +1,8 @@
+// A driver that knows nothing of traits.
+pub struct Tf02 { ticks: i32 }
+pub struct Pair<T, [U]> { a: T, b: T, off: f32[U] }
+
+impl Tf02 {
+    pub fn new() -> Tf02 { return Tf02 { ticks: 0 }; }
+    @realtime pub fn read(mut self) -> i32 { self.ticks += 10; return self.ticks; }
+}

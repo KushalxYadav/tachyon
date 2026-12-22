@@ -46,6 +46,16 @@ fn step(n: i32) -> i32 { return n + 1; }
 fn run() { let mut n = 0; loop { n = step(n); } }
 fn start() { println("start"); run(); }
 
+// one type ends what the default body of the trait only passes on
+trait Walk {
+    fn there(self, n: i32) -> i32 { return self.back(n); }
+    fn back(self, n: i32) -> i32;
+}
+struct Leaf { n: i32 }
+struct Stem { leaf: Leaf }
+impl Walk for Leaf { fn back(self, n: i32) -> i32 { if n > self.n { return n; } return self.there(n + 1); } }
+impl Walk for Stem { fn back(self, n: i32) -> i32 { return self.leaf.there(n); } }
+
 fn main() {
     println("{} {}", fib(10), is_even(7));
     c(3);
@@ -58,5 +68,6 @@ fn main() {
     not_a_number(0.0);
     changed(1);
     a(2);
+    println("{}", Stem { leaf: Leaf { n: 3 } }.there(0));
     if fib(3) > 10 { start(); }
 }

@@ -1,0 +1,105 @@
+// One flight loop for any height sensor. A trait says what the loop needs from
+// a sensor; each type that has it can be used, and the real-time and stack
+// proofs are made for every one of them. Run: tyc run examples/sensors.ty
+
+/// What a loop needs from a sensor that measures something in `U`.
+trait Sensor<[U]> {
+    /// A raw value, straight from the device.
+    @realtime
+    fn read(mut self) -> f32[U];
+
+    /// How far a value can be off.
+    @realtime
+    fn error() -> f32[U];
+
+    /// The mean of two readings. A type may do better.
+    @realtime
+    fn sample(mut self) -> f32[U] { return (self.read() + self.read()) / 2.0; }
+}
+
+/// Something that can find out that it does not work.
+trait Check {
+    @realtime
+    fn healthy(self) -> bool;
+}
+
+/// A range finder: every other reading is a bit high.
+struct Lidar { truth: f32[m], count: i32 }
+
+impl Sensor<[m]> for Lidar {
+    @realtime
+    fn read(mut self) -> f32[m] {
+        self.count += 1;
+        return self.truth + if self.count % 2 == 0 { 0.1[m] } else { 0.0[m] };
+    }
+    @realtime
+    fn error() -> f32[m] { return 0.1[m]; }
+}
+
+impl Check for Lidar {
+    @realtime
+    fn healthy(self) -> bool { return self.truth < 40.0[m]; }
+}
+
+/// A barometer: height follows from the pressure.
+struct Baro { ground: f32[Pa], now: f32[Pa] }
+
+impl Sensor<[m]> for Baro {
+    @realtime
+    fn read(mut self) -> f32[m] { return (self.ground - self.now) / 12.0[Pa/m]; }
+    @realtime
+    fn error() -> f32[m] { return 0.5[m]; }
+    /// It has no noise to remove.
+    @realtime
+    fn sample(mut self) -> f32[m] { return self.read(); }
+}
+
+impl Check for Baro {
+    @realtime
+    fn healthy(self) -> bool { return self.now > 30000.0[Pa]; }
+}
+
+/// Any sensor with a filter behind it is a sensor again, for any unit.
+struct Smooth<S: Sensor<[U]>, [U]> { sensor: S, last: Option<f32[U]> }
+
+impl Sensor<[U]> for Smooth<S, [U]> {
+    @realtime
+    fn read(mut self) -> f32[U] {
+        let x = self.sensor.sample();
+        let y = (self.last.unwrap_or(x) + x) / 2.0;
+        self.last = Some(y);
+        return y;
+    }
+    @realtime
+    fn error() -> f32[U] { return S::error(); }
+}
+
+/// The loop: thrust towards `target`, and none if the sensor is broken.
+@realtime
+@stack_max(1024)
+fn hold<S: Sensor<[m]> + Check>(mut sensor: S, target: f32[m]) -> f32[N] {
+    if !sensor.healthy() { return 0.0[N]; }
+    let off = target - sensor.sample();
+    if abs(off) <= S::error() { return 14.7[N]; } // as good as it gets: hover
+    return clamp(14.7[N] + off * 2.0[N/m], 0.0[N], 25.0[N]);
+}
+
+/// The better of two sensors that measure the same.
+@realtime
+fn better<A: Sensor<[U]>, B: Sensor<[U]>, [U]>(mut a: A, mut b: B) -> f32[U] {
+    return if A::error() <= B::error() { a.sample() } else { b.sample() };
+}
+
+fn main() {
+    let mut lidar = Lidar { truth: 9.0[m], count: 0 };
+    let mut baro = Baro { ground: 101300.0[Pa], now: 101180.0[Pa] };
+    println("lidar: {}", hold(mut lidar, 10.0[m]));
+    println("baro:  {}", hold(mut baro, 10.0[m]));
+
+    let mut smooth = Smooth { sensor: lidar, last: None };
+    println("smooth: {}, then {}", smooth.read(), smooth.read());
+    println("better: {}", better(mut smooth, mut baro));
+
+    lidar.truth = 60.0[m];
+    println("out of range: {}", hold(mut lidar, 10.0[m]));
+}

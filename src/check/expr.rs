@@ -459,11 +459,12 @@ impl<'a> Checker<'a> {
                 }
                 mk(ExprKind::FsmState(i, s), Type::Fsm(i), sp)
             }
-            TypeName::Struct(_) | TypeName::Generic(_) => {
+            TypeName::Struct(_) | TypeName::Generic(_) | TypeName::Trait(_) => {
+                let what = if matches!(tn, TypeName::Trait(_)) { "trait" } else { "struct" };
                 self.err(Diagnostic::error(
                     "E1001",
                     sp,
-                    format!("cannot find `{}::{}`: `{}` is a struct, not an enum or fsm", tname, b.name, tname),
+                    format!("cannot find `{}::{}`: `{}` is a {}, not an enum or fsm", tname, b.name, tname, what),
                 ));
                 error_expr(sp)
             }
@@ -911,6 +912,14 @@ impl<'a> Checker<'a> {
         // the values of a generic struct are checked first, to find its arguments
         let mut early: Vec<Option<Expr>> = vec![None; fields.len()];
         let found = match self.type_prefix(path) {
+            Some(_) if self.param(&path[0].name).is_some() => {
+                // `Self { .. }`
+                self.no_generic_args(&shown, targs.first());
+                match self.param(&path[0].name) {
+                    Some(GArg::Type(Type::Struct(i))) if path.len() == 1 => Some(*i),
+                    _ => None,
+                }
+            }
             Some((TypeName::Struct(i), used)) if used == path.len() => {
                 self.no_generic_args(&shown, targs.first());
                 Some(i)

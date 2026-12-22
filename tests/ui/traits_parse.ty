@@ -1,0 +1,18 @@
+// Syntax of traits. `trait` is only a word of its own before a name.
+fn trait_ok(trait: i32) -> i32 { let x = trait; return x; }
+trait A { fn a(self); }
+trait B: A { fn b(self); } //~ E0101
+trait C { pub fn c(self); } //~ E0101
+trait D { fn d(self) } //~ E0101
+struct S { x: i32 }
+impl A for S { pub fn a(self) {} } //~ E0101
+trait E { x: i32 } //~ E0101
+impl A for S { fn a(self); } //~ E0101
+impl<T> A for S { } //~ E0101
+trait { } //~ E0101
+fn f<T: A + >(x: T) {} //~ E0101
+fn g<T: + A>(x: T) {} //~ E0101
+trait F { fn f(self) -> Self }  //~ E0101
+fn h(x: impl A) {} //~ E0101
+fn i() -> impl A {} //~ E0101
+fn main() {}

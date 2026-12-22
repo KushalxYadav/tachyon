@@ -1,4 +1,4 @@
-//! Recursion that can never return (E2021), tested from both sides with random
+//! Recursion that can never return (E2022), tested from both sides with random
 //! programs. A function that is refused must not return in an interpreter, for
 //! any of many arguments. A program that is accepted must give C code in which
 //! neither GCC nor Clang finds an infinite recursion.
@@ -292,11 +292,11 @@ impl Run<'_> {
     }
 }
 
-/// The functions that are refused, all with E2021.
+/// The functions that are refused, all with E2022.
 fn refused(src: &str) -> Vec<usize> {
     let a = analyze_here("r.ty", src, &Loader::None, &Options::default());
     let bad = a.diags.items.iter().map(|d| {
-        assert_eq!(d.code, "E2021", "{}", a.file.render_all(&a.diags));
+        assert_eq!(d.code, "E2022", "{}", a.file.render_all(&a.diags));
         src[d.span.lo as usize..d.span.hi as usize].rsplit('_').next().unwrap().parse().unwrap()
     });
     bad.collect()

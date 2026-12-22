@@ -1,0 +1,32 @@
+// Traits across modules: the glue between a driver and a library is here.
+import lib::sense;
+import lib::lidar as hw;
+
+struct sense_Sensor { x: i32 }
+
+impl sense::Sensor<[m]> for hw::Tf02 {
+    @realtime fn read(mut self) -> f32[m] { return (self.read() as f32) * 0.01[m]; } // the driver's
+}
+impl sense::Sensor<[U]> for hw::Pair<T, [U]> {
+    @realtime fn read(mut self) -> f32[U] { self.off += self.off; return self.off; }
+}
+
+// a trait of the root, for a type of a library
+trait Named { fn name(self) -> i32; }
+impl Named for sense::Probe { fn name(self) -> i32 { return sense::tag_of(self) * 100; } }
+impl Named for sense::Limit<S, [U]> { fn name(self) -> i32 { return 5; } }
+fn show<N: Named + sense::Sensor<[U]>, [U]>(mut n: N) { println("{} {}", n.name(), n.read()); }
+
+fn main() {
+    let mut t = hw::Tf02::new();
+    println("{} {} {}", t.read(), sense::Sensor::read(mut t), sense::average(mut t));
+    println("{}", t.best_of_2());
+    let mut l = sense::Limit::new(t, 0.65[m]);
+    println("{} {}", l.read(), l.best_of_2());
+    show(mut l);
+    let mut p = hw::Pair { a: 1, b: 2, off: 1.0[V] };
+    println("{} {}", p.read(), sense::average(mut p));
+    let mut q = sense::Probe { pub_id: 3 };
+    show(mut q);
+    show(mut q);
+}

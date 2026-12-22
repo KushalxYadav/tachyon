@@ -1,4 +1,4 @@
-//! Recursion that can never return (E2021).
+//! Recursion that can never return (E2022).
 //!
 //! A function on a cycle of calls must be able to return without going round
 //! it again. It is not enough to refuse functions in which every path leads
@@ -65,7 +65,7 @@ pub fn verify(prog: &Program, calls: &[Vec<CallSite>], diags: &mut Diags) {
         let site = calls[fid].iter().find(|c| c.callee == cycle[1]).unwrap();
         let from = diags.items.len();
         let mut d = Diagnostic::error(
-            "E2021",
+            "E2022",
             f.name_span,
             format!("`{}` calls itself{} and can never return", f.name, through),
         )

@@ -1,0 +1,70 @@
+// What depends on the function that is really called is proven for each type.
+fsm Door initial(Shut) { state Shut -> Open; state Open -> Shut; }
+
+trait Work {
+    fn work(mut self) -> i32;
+    fn at(self, i: i32) -> i32;
+    @realtime fn quick(self) -> i32;
+    fn twice(mut self) -> i32 { return self.work() + self.work(); }
+    @realtime fn hurry(mut self) -> i32 { return self.work(); } //~ E4002
+}
+struct Good { x: i32 }
+impl Work for Good {
+    @realtime fn work(mut self) -> i32 { self.x += 1; return self.x; }
+    fn at(self, i: i32) -> i32 { return i; }
+    @realtime fn quick(self) -> i32 { return 1; }
+}
+struct Slow { x: i32, b: Array<i32, 64> }
+impl Work for Slow {
+    fn work(mut self) -> i32 { println("slow"); return self.x; }
+    fn at(self, i: i32) -> i32 { return self.b.get(i).unwrap_or(0); }
+    @realtime fn quick(self) -> i32 { println("no"); return 1; } //~ E4004
+}
+struct Big { b: Array<i32, 64> }
+impl Work for Big {
+    @realtime fn work(mut self) -> i32 { let c = self.b; return c[0]; }
+    fn at(self, i: i32) -> i32 { return 0; }
+    @realtime fn quick(self) -> i32 { let mut s = 0; for i in 0..64 { s += self.b[i]; } return s; }
+}
+
+@realtime fn rt<W: Work>(mut w: W) -> i32 { return w.quick() + w.work(); } //~ E4002
+@stack_max(200) fn small<W: Work>(mut w: W) -> i32 { return w.quick() + 1; } //~ E4005
+@realtime @wcet_max(200) fn fast<W: Work>(mut w: W) -> i32 { return w.quick(); } //~ E4301
+fn plain<W: Work>(mut w: W) -> i32 { return w.work() + w.twice(); }
+fn ok_everywhere<W: Work>(w: W) -> i32 { return w.at(3); }
+
+// a machine's states: only what each `impl` promises is known
+trait Close { fn close(mut self); fn swing(mut self) { self.close(); } }
+impl Close for Door { fn close(mut self) where self in _ -> Shut { if self == Door::Open { self -> Shut; } } }
+struct Gate { d: Door }
+impl Close for Gate { fn close(mut self) { if self.d == Door::Open { self.d -> Shut; } } }
+trait Pass { fn pass(self, mut d: Door) where d in Open -> Shut; }
+impl Pass for Good { fn pass(self, mut d: Door) where d in Open -> Shut { d -> Shut; } }
+fn passes<P: Pass>(p: P, mut d: Door) where d in Open { p.pass(mut d); d -> Open; }
+fn passes_any<P: Pass>(p: P, mut d: Door) { p.pass(mut d); } //~ E4107
+fn never_used<P: Pass>(p: P, mut d: Door) { p.pass(mut d); }
+
+fn main() {
+    let mut g = Good { x: 1 };
+    let mut s = Slow { x: 1, b: [0; 64] };
+    let mut b = Big { b: [0; 64] };
+    rt(mut g);
+    rt(mut s);
+    g.hurry();
+    s.hurry();
+    small(mut g);
+    small(mut b);
+    fast(mut g);
+    fast(mut b);
+    plain(mut s);
+    ok_everywhere(g);
+    let mut d = Door::new();
+    d -> Open;
+    passes(g, mut d);
+    passes_any(g, mut d);
+    let mut e = Door::new();
+    e.close();
+    e -> Open;
+    e.swing();
+    e -> Open; //~ E4101
+}
