@@ -1921,11 +1921,13 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
     if g.uses_critical {
         out.push_str(
             "/* ---- critical sections: interrupt masking supplied by the platform port ---- */\n\
-             #if !defined(__STDC_NO_ATOMICS__)\n\
+             #if defined(TYRT_FENCE)\n\
+             /* supplied by the port */\n\
+             #elif !defined(__STDC_NO_ATOMICS__)\n\
              #include <stdatomic.h>\n\
              #define TYRT_FENCE() atomic_signal_fence(memory_order_seq_cst)\n\
              #else\n\
-             #define TYRT_FENCE() ((void)0)\n\
+             #error \"no <stdatomic.h>: define TYRT_FENCE() as a compiler memory barrier\"\n\
              #endif\n\
              #ifdef TY_HOST\n\
              static inline uint32_t tyrt_irq_save(void) { return 0u; }\n\
