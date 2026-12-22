@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::ast;
 use crate::diag::{Diagnostic, Diags, SourceMap};
 use crate::hir::{self, Target};
-use crate::{bounds, check, concurrency, exclusive, fsm, lexer, parser, realtime, wcet};
+use crate::{bounds, check, concurrency, exclusive, fsm, lexer, parser, realtime, recursion, wcet};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -167,7 +167,9 @@ pub fn analyze_here(name: &str, text: &str, loader: &Loader, opts: &Options) -> 
     let mut wcet = None;
     if !diags.has_errors() {
         rt = Some(realtime::verify(&program, &opts.target, opts.stack_size, &mut diags));
-        wcet = Some(wcet::analyze(&program, &opts.target, &rt.as_ref().unwrap().calls, opts.cpu_mhz, &mut diags));
+        let calls = &rt.as_ref().unwrap().calls;
+        recursion::verify(&program, calls, &mut diags);
+        wcet = Some(wcet::analyze(&program, &opts.target, calls, opts.cpu_mhz, &mut diags));
         fsm::verify(&program, &mut diags);
         concurrency::verify(&program, &mut diags);
     }

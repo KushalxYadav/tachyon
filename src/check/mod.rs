@@ -1477,8 +1477,15 @@ impl<'a> Checker<'a> {
     }
 
     /// Compile-time evaluation of an HIR expression.
-    pub(crate) fn const_eval(&mut self, e: &Expr) -> Option<ConstVal> {
-        let v = self.const_eval_exact(e)?;
+    pub(crate) fn const_eval(&self, e: &Expr) -> Option<ConstVal> {
+        Self::const_eval_in(&self.p, e, false)
+    }
+
+    /// The same for later passes. With `parts`, a field or an element of a
+    /// constant has a value too; the language does not count these as constant
+    /// expressions. A constant is evaluated before an expression mentions it.
+    pub(crate) fn const_eval_in(p: &Program, e: &Expr, parts: bool) -> Option<ConstVal> {
+        let v = Self::const_eval_exact(p, e, parts)?;
         // every f32 intermediate is rounded, exactly as at run time
         Some(match (v, &e.ty) {
             (ConstVal::Float(f), Type::Num(NumKind::F32, _)) => ConstVal::Float(f as f32 as f64),
@@ -1486,7 +1493,7 @@ impl<'a> Checker<'a> {
         })
     }
 
-    fn const_eval_exact(&mut self, e: &Expr) -> Option<ConstVal> {
+    fn const_eval_exact(p: &Program, e: &Expr, parts: bool) -> Option<ConstVal> {
         use crate::ast::{BinOp as B, UnOp as U};
         if matches!(e.ty, Type::Num(NumKind::Param(..), _)) {
             return None; // how it wraps and rounds depends on the instance
@@ -1501,8 +1508,8 @@ impl<'a> Checker<'a> {
             ExprKind::Int(v) => ConstVal::Int(*v),
             ExprKind::Float(v) => ConstVal::Float(*v),
             ExprKind::Bool(b) => ConstVal::Bool(*b),
-            ExprKind::Const(id) => self.const_value(*id),
-            ExprKind::Unary(op, x) => match (op, self.const_eval(x)?) {
+            ExprKind::Const(id) => p.consts[*id].value.clone(),
+            ExprKind::Unary(op, x) => match (op, Self::const_eval_in(p, x, parts)?) {
                 (U::Neg, ConstVal::Int(v)) => ConstVal::Int(wrap(-v, &e.ty)),
                 (U::Neg, ConstVal::Float(v)) => ConstVal::Float(-v),
                 (U::Not, ConstVal::Bool(b)) => ConstVal::Bool(!b),
@@ -1510,8 +1517,8 @@ impl<'a> Checker<'a> {
                 _ => return None,
             },
             ExprKind::Binary(op, l, r) => {
-                let a = self.const_eval(l)?;
-                let b = self.const_eval(r)?;
+                let a = Self::const_eval_in(p, l, parts)?;
+                let b = Self::const_eval_in(p, r, parts)?;
                 match (a, b) {
                     (ConstVal::Int(x), ConstVal::Int(y)) => match op {
                         B::Add => ConstVal::Int(wrap(x.wrapping_add(y), &e.ty)),
@@ -1565,7 +1572,7 @@ impl<'a> Checker<'a> {
                     _ => return None,
                 }
             }
-            ExprKind::Convert(x, f) => match self.const_eval(x)? {
+            ExprKind::Convert(x, f) => match Self::const_eval_in(p, x, parts)? {
                 ConstVal::Float(v) if matches!(e.ty, Type::Num(NumKind::F32, _)) => {
                     ConstVal::Float(v * (f.to_f64() as f32) as f64)
                 }
@@ -1573,9 +1580,9 @@ impl<'a> Checker<'a> {
                 ConstVal::Int(v) => ConstVal::Int(wrap(v.checked_mul(f.as_integer()?)?, &e.ty)),
                 _ => return None,
             },
-            ExprKind::Method(Method::Value, x, _) => self.const_eval(x)?,
+            ExprKind::Method(Method::Value, x, _) => Self::const_eval_in(p, x, parts)?,
             ExprKind::Cast(x) => {
-                let v = self.const_eval(x)?;
+                let v = Self::const_eval_in(p, x, parts)?;
                 match (&e.ty, v) {
                     (Type::Num(NumKind::F32, _), ConstVal::Int(i)) => ConstVal::Float(i as f32 as f64),
                     (Type::Num(k, _), ConstVal::Int(i)) if k.is_float() => ConstVal::Float(i as f64),
@@ -1589,7 +1596,7 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Builtin(b, args) => {
-                let vals: Option<Vec<ConstVal>> = args.iter().map(|a| self.const_eval(a)).collect();
+                let vals: Option<Vec<ConstVal>> = args.iter().map(|a| Self::const_eval_in(p, a, parts)).collect();
                 let vals = vals?;
                 let f = |v: &ConstVal| match v {
                     ConstVal::Float(x) => Some(*x),
@@ -1643,37 +1650,53 @@ impl<'a> Checker<'a> {
             ExprKind::StructLit(_, fs) => {
                 let mut vs = Vec::new();
                 for f in fs {
-                    vs.push(self.const_eval(f)?);
+                    vs.push(Self::const_eval_in(p, f, parts)?);
                 }
                 ConstVal::Struct(vs)
             }
             ExprKind::ArrayLit(xs) => {
                 let mut vs = Vec::new();
                 for x in xs {
-                    vs.push(self.const_eval(x)?);
+                    vs.push(Self::const_eval_in(p, x, parts)?);
                 }
                 ConstVal::Array(vs)
             }
-            ExprKind::ArrayRepeat(x, n) => ConstVal::Array(vec![self.const_eval(x)?; *n as usize]),
+            ExprKind::ArrayRepeat(x, n) => ConstVal::Array(vec![Self::const_eval_in(p, x, parts)?; *n as usize]),
             ExprKind::EnumVariant(_, v) => ConstVal::Enum(*v),
-            ExprKind::FsmNew(i) => ConstVal::Enum(self.p.fsms[*i].initial),
+            ExprKind::FsmNew(i) => ConstVal::Enum(p.fsms[*i].initial),
             ExprKind::None => ConstVal::None,
             ExprKind::RingNew => ConstVal::EmptyRing,
-            ExprKind::Some(x) => ConstVal::Some(Box::new(self.const_eval(x)?)),
+            ExprKind::Some(x) => ConstVal::Some(Box::new(Self::const_eval_in(p, x, parts)?)),
             ExprKind::If(c, t, els) => {
-                let c = self.const_eval(c)?;
+                let c = Self::const_eval_in(p, c, parts)?;
                 if c == ConstVal::Bool(true) {
                     if !t.stmts.is_empty() {
                         return None;
                     }
-                    self.const_eval(t.tail.as_ref()?)?
+                    Self::const_eval_in(p, t.tail.as_ref()?, parts)?
                 } else {
-                    self.const_eval(els.as_ref()?)?
+                    Self::const_eval_in(p, els.as_ref()?, parts)?
                 }
             }
-            ExprKind::Block(b) if b.stmts.is_empty() => self.const_eval(b.tail.as_ref()?)?,
+            ExprKind::Block(b) if b.stmts.is_empty() => Self::const_eval_in(p, b.tail.as_ref()?, parts)?,
+            ExprKind::Field(..) | ExprKind::Index(..) if parts => Self::const_part(p, e)?.clone(),
             _ => return None,
         })
+    }
+
+    fn const_part<'p>(p: &'p Program, e: &Expr) -> Option<&'p ConstVal> {
+        match &e.kind {
+            ExprKind::Const(id) => Some(&p.consts[*id].value),
+            ExprKind::Field(b, i) => match Self::const_part(p, b)? {
+                ConstVal::Struct(vs) => vs.get(*i),
+                _ => None,
+            },
+            ExprKind::Index(b, i) => match (Self::const_part(p, b)?, Self::const_eval_in(p, i, true)?) {
+                (ConstVal::Array(vs), ConstVal::Int(i)) => vs.get(usize::try_from(i).ok()?),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     // ================================================================ signatures

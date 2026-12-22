@@ -415,6 +415,7 @@ source ─▶ lexer ─▶ parser ─▶ AST ─▶ checker ─▶ typed HIR ─
 | `src/exclusive.rs` | exclusivity of statics passed `mut`, across calls |
 | `src/bounds.rs` | proof that every array index is in range |
 | `src/realtime.rs` | call graph, Tarjan SCC, loop/FFI rules, stack frame model and worst-case chains |
+| `src/recursion.rs` | refuses recursion that can never return, with the flow analysis of `bounds.rs` |
 | `src/fsm.rs` | state-set dataflow analysis for transition legality |
 | `src/codegen.rs` | C11 emission: monomorphised containers, defined-semantics integer helpers, ordered evaluation |
 | `src/diag.rs`, `src/errors.rs` | rustc-style diagnostics and the stable error catalog |
@@ -472,6 +473,9 @@ cargo test
   interpreter; every index that is ever out of range must have been refused.
   With those clamped, the compiled C must give the same results under the
   address and undefined-behaviour sanitizers. `BOUNDS_CASES=N`.
+* **Recursion** (`tests/recursion.rs`): in random programs, a function that is
+  refused must never return in an interpreter, and once each of those has a way
+  to return, GCC and Clang must find no infinite recursion. `RECURSION_CASES=N`.
 * **Deadlines** (`tests/timing.rs`): random tasks and handlers run on the
   emulated Cortex-M4F, each started by a timer of its own. No measured response
   may exceed the proven one, and many programs that the proof refuses must

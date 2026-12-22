@@ -121,6 +121,11 @@ catalog! {
         "Each use of a generic item with new arguments makes a new instance of it. An item that\n\
          uses itself with ever larger arguments (`f([x, x])` inside `f(x)`) would need\n\
          infinitely many.",
+    "E2021" => "recursion that can never return":
+        "A function that calls itself, directly or through others, needs a path that returns\n\
+         without doing so. Here every path leads to that call again, or to an endless loop or C's\n\
+         `exit` or `abort`. Conditions that cannot be true, or cannot be false, are taken into\n\
+         account. Return before the recursive call, or use `loop` for work that never ends.",
     // ---- memory safety ---------------------------------------------------
     "E3001" => "exclusivity violation":
         "Law of Exclusivity: while a place is passed as `mut`, no other argument of the same\n\

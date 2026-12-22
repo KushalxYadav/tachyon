@@ -149,6 +149,10 @@ A type parameter with a bound accepts only some types: `T: Num` any number, `Sig
 
 Each use of a generic item with new arguments makes a new instance of it. An item that uses itself with ever larger arguments (`f([x, x])` inside `f(x)`) would need infinitely many.
 
+### E2021 — recursion that can never return
+
+A function that calls itself, directly or through others, needs a path that returns without doing so. Here every path leads to that call again, or to an endless loop or C's `exit` or `abort`. Conditions that cannot be true, or cannot be false, are taken into account. Return before the recursive call, or use `loop` for work that never ends.
+
 ## Memory safety
 
 ### E3001 — exclusivity violation
