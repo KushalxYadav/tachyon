@@ -1440,10 +1440,13 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// The statements of `b`, assigning the value of its tail to `dest` if given.
     fn block_stmts(&mut self, b: &Block, dest: Option<&str>) {
         for s in &b.stmts {
             self.stmt(s);
         }
+        // a tail that is never reached can have any type, so it is no value
+        let dest = dest.filter(|_| b.ty != Type::Never);
         if let Some(t) = &b.tail {
             self.value_into(t, dest);
         }
@@ -1642,19 +1645,16 @@ impl<'a> Gen<'a> {
         for i in 0..f.params.len() {
             self.silence(i);
         }
-        let ret = f.ret.clone();
         for s in &body.stmts {
             self.stmt(s);
         }
         if let Some(t) = &body.tail {
-            if matches!(ret, Type::Void) || t.ty == Type::Never {
-                let v = self.expr(t);
+            let v = self.expr(t);
+            // in a body that has left already, the tail is not what it returns
+            if f.ret == Type::Void || body.ty == Type::Never || v.is_empty() {
                 self.stmt_str(t, v);
             } else {
-                let v = self.expr(t);
-                if !v.is_empty() {
-                    self.line(&format!("return {};", v));
-                }
+                self.line(&format!("return {};", v));
             }
         }
         self.indent -= 1;
