@@ -341,6 +341,9 @@ cargo test
   over modules that import each other, must print what a reference interpreter
   computes, under GCC, Clang and the sanitizers; untyped literals must take the
   type of their context. `PROGRAM_CASES=N` scales both.
+* **C interface** (`tests/ffi.rs`): random functions pass structs, enums, state
+  machines and containers to and from clients in C and C++ that are written from
+  the generated header alone. `FFI_CASES=N`.
 * **Arithmetic** (`tests/numeric.rs`): random expressions over all ten numeric
   types, casts, built-ins and unit conversions must match IEEE and
   two's-complement arithmetic bit for bit, on the host and on an emulated

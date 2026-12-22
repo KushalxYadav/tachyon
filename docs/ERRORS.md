@@ -57,7 +57,7 @@ A call passes a different number of arguments than the callee declares.
 
 ### E1008 — reserved identifier
 
-Identifiers containing `__` are reserved for the compiler's C name mangling, and `extern "C"` functions may not use the `ty` prefixes the compiler emits.
+Identifiers containing `__` are reserved for the compiler's C name mangling, and `extern "C"` functions may not use the `ty` prefixes the compiler emits, be called `main`, or have the name of a C keyword.
 
 ### E1009 — unresolved module
 

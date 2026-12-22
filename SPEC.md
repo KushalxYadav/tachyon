@@ -558,7 +558,15 @@ extern "C" fn log_blackbox(v: f32);
 Units are erased in the C signature. `mut` parameters become pointers.
 Tachyon functions are emitted as `ty_<name>` with external linkage, so C code
 (an ISR, an RTOS task, a HAL callback) can call them; `tyc emit-c --header`
-writes the matching prototypes.
+writes the matching prototypes and types, in a header that C (C99 or later)
+and C++ (C++11 or later) can include. Types are spelled `ty_<name>`, and
+containers `tyc_<..>`. A field or parameter keeps its name unless that is a
+keyword of C or C++, a common macro or library name, all upper case, or starts
+with `_` or `ty`; then it ends in `__` (`class__`, `KP__`).
+
+An `extern "C"` function has the same name in C, so it cannot be called `main`
+or have the name of a C keyword (`E1008`). Its C definition must match the
+declared types; `tyc` cannot check that.
 
 ## 9. Code generation (C11)
 

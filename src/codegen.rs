@@ -27,41 +27,15 @@ impl Default for CodegenOptions {
     }
 }
 
+/// C11 keywords, which cannot name anything in C.
+pub(crate) const C_KEYWORDS: &[&str] = &[
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float",
+    "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed", "sizeof",
+    "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while",
+];
+
+/// Names from the C library, used by the generated code or commonly macros.
 const RESERVED: &[&str] = &[
-    "auto",
-    "break",
-    "case",
-    "char",
-    "const",
-    "continue",
-    "default",
-    "do",
-    "double",
-    "else",
-    "enum",
-    "extern",
-    "float",
-    "for",
-    "goto",
-    "if",
-    "inline",
-    "int",
-    "long",
-    "register",
-    "restrict",
-    "return",
-    "short",
-    "signed",
-    "sizeof",
-    "static",
-    "struct",
-    "switch",
-    "typedef",
-    "union",
-    "unsigned",
-    "void",
-    "volatile",
-    "while",
     "bool",
     "true",
     "false",
@@ -132,6 +106,67 @@ const RESERVED: &[&str] = &[
     "imaginary",
 ];
 
+/// Keywords of C++ and C23, and names that GNU compilers predefine: a header
+/// that uses one as a field or parameter could not be included there.
+const HEADER_RESERVED: &[&str] = &[
+    "and",
+    "and_eq",
+    "bitand",
+    "bitor",
+    "catch",
+    "char8_t",
+    "char16_t",
+    "char32_t",
+    "class",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "compl",
+    "concept",
+    "const_cast",
+    "consteval",
+    "constexpr",
+    "constinit",
+    "decltype",
+    "delete",
+    "dynamic_cast",
+    "explicit",
+    "export",
+    "friend",
+    "mutable",
+    "namespace",
+    "new",
+    "noexcept",
+    "not",
+    "not_eq",
+    "nullptr",
+    "operator",
+    "or",
+    "or_eq",
+    "private",
+    "protected",
+    "public",
+    "reinterpret_cast",
+    "requires",
+    "static_cast",
+    "template",
+    "this",
+    "thread_local",
+    "throw",
+    "try",
+    "typeid",
+    "typename",
+    "typeof",
+    "typeof_unqual",
+    "using",
+    "virtual",
+    "wchar_t",
+    "xor",
+    "xor_eq",
+    "linux",
+    "unix",
+];
+
 const INT_KINDS: [NumKind; 8] =
     [NumKind::I8, NumKind::I16, NumKind::I32, NumKind::I64, NumKind::U8, NumKind::U16, NumKind::U32, NumKind::U64];
 
@@ -140,7 +175,8 @@ const INT_KINDS: [NumKind; 8] =
 /// `__` suffix, which no Tachyon identifier can contain (E1008).
 fn cident(name: &str) -> String {
     let macro_like = name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-    if RESERVED.contains(&name) || name.starts_with("ty") || name.starts_with('_') || macro_like {
+    let reserved = [C_KEYWORDS, RESERVED, HEADER_RESERVED].iter().any(|l| l.contains(&name));
+    if reserved || name.starts_with("ty") || name.starts_with('_') || macro_like {
         format!("{}__", name)
     } else {
         name.to_string()
@@ -1903,7 +1939,28 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
     out
 }
 
-/// A C header declaring the program's types and exported functions.
+/// The include guard of the header `file`: `API_H` for `api.h`.
+pub fn header_guard(file: &str) -> String {
+    let mut g = String::new();
+    for c in file.chars() {
+        match c {
+            _ if c.is_ascii_alphanumeric() => g.push(c.to_ascii_uppercase()),
+            _ if c.is_ascii() => g.push('_'),
+            // told apart, so that two such headers can be used together
+            _ => {
+                let _ = write!(g, "U{:X}", c as u32);
+            }
+        }
+    }
+    if g.starts_with(|c: char| c.is_ascii_uppercase()) {
+        g
+    } else {
+        format!("TY_{}", g)
+    }
+}
+
+/// A C header, usable from C++, declaring the program's types and exported
+/// functions.
 pub fn header(p: &Program, guard: &str) -> String {
     let mut g = Gen {
         cn: CNames::new(p),
@@ -1943,11 +2000,13 @@ pub fn header(p: &Program, guard: &str) -> String {
         let _ = writeln!(out, "#define TY_TASK_{}_RATE_HZ {}", up, float_lit(hz, NumKind::F64));
         let _ = writeln!(out, "#define TY_TASK_{}_PERIOD_US {}u", up, (1e6 / hz).round() as u64);
     }
+    out.push_str("\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
     for (fid, f) in p.fns.iter().enumerate() {
         if !f.is_extern {
             let _ = writeln!(out, "{};", g.signature(fid, None));
         }
     }
+    out.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
     let _ = writeln!(out, "\n#endif /* {} */", guard);
     out
 }
