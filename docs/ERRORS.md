@@ -37,7 +37,7 @@ Two items, fields, parameters, variants or fsm states share the same name.
 
 ### E1003 — undefined type
 
-A type name does not refer to a primitive, struct, enum, fsm or built-in container, or an `impl` block names a type that is not declared in the same module.
+A type name does not refer to a primitive, struct, enum, fsm or built-in container, or an `impl` block names a type that is not declared in the same module. Also reported for the wrong number or kind of generic arguments (`Pid<f32, [m]>`), for an unknown bound, and for an `impl` that does not repeat the parameters of its generic type.
 
 ### E1004 — unknown, missing or duplicate field
 
@@ -99,7 +99,7 @@ A unit's exponents are limited to -127..=127 and its scale factor to an exact ra
 
 ### E2008 — cannot infer type
 
-`None`, `Ok(..)`, `Err(..)`, `RingBuf::new()` and empty arrays need an expected type from an annotation, parameter or return type.
+`None`, `Ok(..)`, `Err(..)`, `RingBuf::new()` and empty arrays need an expected type from an annotation, parameter or return type. The arguments of a generic function or struct are found from the values passed to it and then from the expected type; write them out (`f::<f32[m], 8>(..)`) if those do not settle all of them.
 
 ### E2009 — non-exhaustive match
 
@@ -140,6 +140,14 @@ A struct contains itself by value (directly or through containers).
 ### E2018 — operand never produces a value
 
 An expression that always leaves the function or loop (`return`, `break`, `continue`) is used where a value is needed. Write it as a statement of its own.
+
+### E2019 — generic argument breaks a bound
+
+A type parameter with a bound accepts only some types: `T: Num` any number, `Signed` signed integers and floats, `Int` integers, `Float` f32 and f64. `T: Float[1]` also fixes the unit. In a generic function, the caller's own parameter needs a bound that is at least as strict. `()` and `str` are never generic arguments.
+
+### E2020 — endless generic instances
+
+Each use of a generic item with new arguments makes a new instance of it. An item that uses itself with ever larger arguments (`f([x, x])` inside `f(x)`) would need infinitely many.
 
 ## Memory safety
 

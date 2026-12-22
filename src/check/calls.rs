@@ -6,6 +6,7 @@ use crate::ast;
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
 use crate::order;
+use crate::symbols;
 use crate::units::Unit;
 
 impl<'a> Checker<'a> {
@@ -117,14 +118,18 @@ impl<'a> Checker<'a> {
         sp: Span,
         expected: Option<&Type>,
     ) -> Expr {
-        let path = match &callee.kind {
-            ast::ExprKind::Path(p) => p,
+        let (path, targs) = match &callee.kind {
+            ast::ExprKind::Path(p) => (p, &[][..]),
+            ast::ExprKind::GenericPath(p, a) => (p, &a[..]),
             _ => {
                 self.err(Diagnostic::error("E2011", callee.span, "only named functions can be called"));
                 return error_expr(sp);
             }
         };
+        let given = |seg: usize| targs.iter().find(|a| a.seg == seg);
+        let last_seg = path.len() - 1;
         if path.len() == 2 && path[0].name == "RingBuf" && path[1].name == "new" {
+            self.no_generic_args("RingBuf::new", targs.first());
             self.reject_mut_markers(args, "`RingBuf::new`");
             if !self.arity("RingBuf::new", args, 0, sp) {
                 return error_expr(sp);
@@ -152,6 +157,12 @@ impl<'a> Checker<'a> {
             let last = &path[path.len() - 1];
             if let Some((tn, used)) = self.type_prefix(prefix) {
                 if used == prefix.len() {
+                    if let Some(gf) = self.generic_method_in(tn, last) {
+                        self.no_generic_args(&path[0].name, targs.iter().find(|a| a.seg + 1 < used));
+                        let given = (given(used - 1), given(last_seg));
+                        return self.call_generic(gf, &shown, given, None, args, sp, expected);
+                    }
+                    self.no_generic_args(&shown, targs.first());
                     if let (TypeName::Fsm(i), "new") = (tn, last.name.as_str()) {
                         self.reject_mut_markers(args, "an fsm constructor");
                         if !self.arity(&shown, args, 0, sp) {
@@ -160,7 +171,7 @@ impl<'a> Checker<'a> {
                         return mk(ExprKind::FsmNew(i), Type::Fsm(i), sp);
                     }
                     if let Some(fid) = self.method_in(tn, last) {
-                        return self.call_user(fid, &shown, None, args, sp);
+                        return self.call_checked(fid, &shown, None, args, None, sp);
                     }
                     let tname = prefix.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("::");
                     let mut d = Diagnostic::error(
@@ -196,6 +207,18 @@ impl<'a> Checker<'a> {
             }
         };
         let name = shown.as_str();
+        if let Some(gf) = self.g.fn_names.get(&(fn_mod, fn_ident.name.clone())).copied() {
+            self.fn_in(fn_mod, fn_ident); // for its visibility
+            self.no_generic_args(&path[0].name, targs.iter().find(|a| a.seg < last_seg));
+            if gf != usize::MAX {
+                return self.call_generic(gf, name, (None, given(last_seg)), None, args, sp, expected);
+            }
+            return error_expr(sp);
+        }
+        let declared = self.fn_names.contains_key(&(fn_mod, fn_ident.name.clone()));
+        if declared || path.len() == 1 && super::RESERVED_VALUES.contains(&name) {
+            self.no_generic_args(name, targs.first());
+        }
         match if path.len() == 1 { name } else { "" } {
             "Some" | "Ok" | "Err" => return self.ctor(name, args, sp, expected),
             "print" | "println" => return self.print(name == "println", args, sp),
@@ -226,17 +249,36 @@ impl<'a> Checker<'a> {
         if fid == usize::MAX {
             return error_expr(sp);
         }
-        self.call_user(fid, name, None, args, sp)
+        self.call_checked(fid, name, None, args, None, sp)
+    }
+
+    /// Report a wrong number of arguments.
+    pub(crate) fn arg_count(&mut self, method: bool, name: &str, have: usize, want: usize, at: Span, sp: Span) -> bool {
+        if have != want {
+            let msg = format!(
+                "{} `{}` takes {} argument{} but {} {} supplied",
+                if method { "method" } else { "function" },
+                name,
+                want,
+                if want == 1 { "" } else { "s" },
+                have,
+                if have == 1 { "was" } else { "were" }
+            );
+            self.err(Diagnostic::error("E1007", sp, msg).secondary(at, "defined here"));
+        }
+        have == want
     }
 
     /// Check a call of user function `fid`. For method-call syntax the
-    /// already-checked receiver is passed as `recv` (it fills `self`).
-    pub(crate) fn call_user(
+    /// already-checked receiver is passed as `recv` (it fills `self`). `early`
+    /// holds the arguments if they are checked already.
+    pub(crate) fn call_checked(
         &mut self,
         fid: usize,
         name: &str,
         recv: Option<Arg>,
         args: &[ast::CallArg],
+        early: Option<Vec<Expr>>,
         sp: Span,
     ) -> Expr {
         let all_params = self.p.fns[fid].params.clone();
@@ -244,31 +286,16 @@ impl<'a> Checker<'a> {
         let params = &all_params[skip..];
         let ret = self.p.fns[fid].ret.clone();
         let fname_span = self.p.fns[fid].name_span;
-        if args.len() != params.len() {
-            self.err(
-                Diagnostic::error(
-                    "E1007",
-                    sp,
-                    format!(
-                        "{} `{}` takes {} argument{} but {} {} supplied",
-                        if recv.is_some() { "method" } else { "function" },
-                        name,
-                        params.len(),
-                        if params.len() == 1 { "" } else { "s" },
-                        args.len(),
-                        if args.len() == 1 { "was" } else { "were" }
-                    ),
-                )
-                .secondary(fname_span, "defined here"),
-            );
+        if !self.arg_count(recv.is_some(), name, args.len(), params.len(), fname_span, sp) {
             for a in args {
                 self.expr(&a.expr, None);
             }
             return mk(ExprKind::Error, ret, sp);
         }
         let mut hargs: Vec<Arg> = recv.into_iter().collect();
+        let mut early = early.into_iter().flatten();
         for (a, p) in args.iter().zip(params.iter()) {
-            let mut e = self.expr(&a.expr, Some(&p.ty));
+            let mut e = early.next().unwrap_or_else(|| self.expr(&a.expr, Some(&p.ty)));
             if p.mutable {
                 if !a.mutable {
                     self.err(
@@ -626,15 +653,20 @@ impl<'a> Checker<'a> {
         mk(ExprKind::Builtin(b, xs), ty, sp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn method(
         &mut self,
         recv: &ast::Expr,
         name: &ast::Ident,
+        targs: Option<&ast::PathArgs>,
         unit: Option<&ast::UnitExpr>,
         args: &[ast::CallArg],
         sp: Span,
+        expected: Option<&Type>,
     ) -> Expr {
         let mut r = self.expr(recv, None);
+        // a method of a generic type, or one that is generic itself
+        let origin = if let Type::Struct(i) = &r.ty { self.origin(*i) } else { None };
         // user-defined methods (`impl` blocks) on structs, enums and fsms
         let tn = match &r.ty {
             Type::Struct(i) => Some(TypeName::Struct(*i)),
@@ -642,6 +674,30 @@ impl<'a> Checker<'a> {
             Type::Fsm(i) => Some(TypeName::Fsm(*i)),
             _ => None,
         };
+        let gtn = origin.map(TypeName::Generic).or(tn);
+        if let Some(gf) = gtn.and_then(|tn| self.generic_method_in(tn, name)) {
+            let display = format!("{}::{}", self.ts(&r.ty), name.name);
+            if !self.generic_has_self(gf) {
+                self.err(
+                    Diagnostic::error(
+                        "E1006",
+                        name.span,
+                        format!("`{}` is an associated function, not a method", display),
+                    )
+                    .help("call it with `::`, after the name of the type"),
+                );
+                for a in args {
+                    self.expr(&a.expr, None);
+                }
+                return error_expr(sp);
+            }
+            let mutable = self.generic_self_mut(gf);
+            if mutable {
+                self.mut_receiver(&r, &format!(".{}()", name.name));
+            }
+            return self.call_generic(gf, &display, (None, targs), Some(Arg { mutable, expr: r }), args, sp, expected);
+        }
+        self.no_generic_args(&name.name, targs);
         if let Some(tn) = tn {
             if let Some(fid) = self.method_in(tn, name) {
                 let display = self.p.fns[fid].name.clone();
@@ -665,7 +721,7 @@ impl<'a> Checker<'a> {
                 }
                 let self_ty = self.p.fns[fid].params[0].ty.clone();
                 self.coerce(&mut r, &self_ty, Site::Arg);
-                return self.call_user(fid, &display, Some(Arg { mutable: self_mut, expr: r }), args, sp);
+                return self.call_checked(fid, &display, Some(Arg { mutable: self_mut, expr: r }), args, None, sp);
             }
         }
         self.reject_mut_markers(args, &format!("method `.{}()`", name.name));
@@ -705,7 +761,7 @@ impl<'a> Checker<'a> {
                 return error_expr(sp);
             };
             let mut k = k;
-            if k.is_int() && factor.as_integer().is_none() {
+            if !k.is_float() && factor.as_integer().is_none() {
                 if k == NumKind::IntLit {
                     k = NumKind::FloatLit;
                     self.retype(&mut r, &Type::Num(k, from));
@@ -723,7 +779,7 @@ impl<'a> Checker<'a> {
                     return error_expr(sp);
                 }
             }
-            if k.is_int() && !k.is_soft() && !self.int_factor_fits(factor, k, sp) {
+            if !k.is_float() && !k.is_soft() && !self.int_factor_fits(factor, k, sp) {
                 return error_expr(sp);
             }
             return mk(ExprKind::Convert(Box::new(r), factor), Type::Num(k, target), sp);
@@ -771,7 +827,11 @@ impl<'a> Checker<'a> {
                 if !self.arity(m, args, 0, sp) {
                     return error_expr(sp);
                 }
-                let len = mk(ExprKind::Int(*n as i128), Type::num(NumKind::I32), sp);
+                let kind = match symbols::length_param(*n) {
+                    Some(_) => ExprKind::Length(*n),
+                    None => ExprKind::Int(*n as i128),
+                };
+                let len = mk(kind, Type::num(NumKind::I32), sp);
                 self.finish(&mut r);
                 if !crate::order::has_effects(&r) {
                     return len;

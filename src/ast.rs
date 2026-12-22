@@ -37,6 +37,8 @@ pub struct StaticDecl {
 #[derive(Debug, Clone)]
 pub struct ImplDecl {
     pub target: Ident,
+    /// The parameters of a generic target, repeated: `impl Filter<T, [U]>`.
+    pub args: Vec<GenericArg>,
     pub fns: Vec<FnDecl>,
     pub span: Span,
 }
@@ -103,6 +105,7 @@ pub struct FnDecl {
     /// The first parameter is the receiver `self` / `mut self`.
     pub has_self: bool,
     pub name: Ident,
+    pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub states: Vec<StateClause>,
@@ -133,6 +136,7 @@ pub struct StructDecl {
     pub attrs: Vec<Attr>,
     pub public: bool,
     pub name: Ident,
+    pub generics: Vec<GenericParam>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
 }
@@ -192,6 +196,40 @@ pub enum TypeExprKind {
 pub enum GenericArg {
     Type(TypeExpr),
     Int(u128, Span),
+    /// `[m/s]`
+    Unit(UnitExpr),
+}
+
+impl GenericArg {
+    pub fn span(&self) -> Span {
+        match self {
+            GenericArg::Type(t) => t.span,
+            GenericArg::Int(_, sp) => *sp,
+            GenericArg::Unit(u) => u.span,
+        }
+    }
+}
+
+/// One parameter of a generic item: `T`, `T: Float[1]`, `[U]` or `const N`.
+#[derive(Debug, Clone)]
+pub struct GenericParam {
+    pub name: Ident,
+    pub kind: GenericParamKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum GenericParamKind {
+    Type { bound: Option<(Ident, Option<UnitExpr>)> },
+    Unit,
+    Const,
+}
+
+/// `::<..>` after segment `seg` of a path.
+#[derive(Debug, Clone)]
+pub struct PathArgs {
+    pub seg: usize,
+    pub args: Vec<GenericArg>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +372,8 @@ pub enum ExprKind {
     Bool(bool),
     Str(String),
     Path(Vec<Ident>),
+    /// A path with explicit generic arguments: `f::<f32>`, `Type::<f32>::f`.
+    GenericPath(Vec<Ident>, Vec<PathArgs>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Assign(Option<BinOp>, Box<Expr>, Box<Expr>),
@@ -342,13 +382,15 @@ pub enum ExprKind {
     Method {
         recv: Box<Expr>,
         name: Ident,
+        /// `x.f::<..>(..)`
+        targs: Option<PathArgs>,
         unit: Option<UnitExpr>,
         args: Vec<CallArg>,
     },
     Field(Box<Expr>, Ident),
     Index(Box<Expr>, Box<Expr>),
-    /// `Name { .. }` or `module::Name { .. }`
-    StructLit(Vec<Ident>, Vec<(Ident, Expr)>),
+    /// `Name { .. }`, `module::Name { .. }` or `Name::<f32> { .. }`
+    StructLit(Vec<Ident>, Vec<PathArgs>, Vec<(Ident, Expr)>),
     ArrayLit(Vec<Expr>),
     ArrayRepeat(Box<Expr>, Box<Expr>),
     If(Box<Expr>, Block, Option<Box<Expr>>),

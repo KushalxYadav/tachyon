@@ -39,6 +39,8 @@ pub struct Diagnostic {
     pub secondary: Vec<(Span, String)>,
     pub notes: Vec<String>,
     pub help: Vec<String>,
+    /// Found in an instance of a generic item, not in its definition.
+    pub in_instance: bool,
 }
 
 impl Diagnostic {
@@ -52,6 +54,7 @@ impl Diagnostic {
             secondary: Vec::new(),
             notes: Vec::new(),
             help: Vec::new(),
+            in_instance: false,
         }
     }
 
@@ -95,6 +98,19 @@ impl Diags {
 
     pub fn push(&mut self, d: Diagnostic) {
         self.items.push(d);
+    }
+
+    /// The diagnostics from `from` on are about `name`. If that is an instance
+    /// of a generic item, first used at `at`, say so, and drop what an earlier
+    /// instance has already reported.
+    pub fn in_instance(&mut self, from: usize, name: &str, at: Option<Span>) {
+        let Some(at) = at else { return };
+        for mut d in self.items.split_off(from) {
+            d.in_instance = true;
+            if !self.items.iter().any(|e| e.code == d.code && e.span == d.span) {
+                self.items.push(d.secondary(at, format!("`{}` is needed here", name)));
+            }
+        }
     }
 
     pub fn has_errors(&self) -> bool {

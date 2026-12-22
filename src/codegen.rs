@@ -290,19 +290,37 @@ fn user_mangle(cname: &str) -> String {
     }
 }
 
+/// `m::f` as `m__f`, and the instance `f<f32[m/s], 4>` as `f__f32_m_s__4`,
+/// shortened if need be: `claim` tells names apart.
 fn flat(name: &str) -> String {
-    name.replace("::", "__")
+    let plain = name.replace("::", "__");
+    if !name.contains('<') {
+        return plain;
+    }
+    let mut out = String::new();
+    for c in plain.chars() {
+        match c {
+            '<' | ',' => out.push_str("__"),
+            c if c.is_ascii_alphanumeric() || c == '_' => out.push(c),
+            '>' | ']' | ' ' => {}
+            _ if out.ends_with('_') => {}
+            _ => out.push('_'),
+        }
+    }
+    out.truncate(100);
+    out
 }
 
 impl CNames {
     pub fn new(p: &Program) -> CNames {
         let mut taken: HashSet<String> = p.fns.iter().filter(|f| f.is_extern).map(|f| f.name.clone()).collect();
+        let mut next: HashMap<String, usize> = HashMap::new();
         let mut claim = |base: String| -> String {
             let mut n = base.clone();
-            let mut k = 2;
+            let k = next.entry(base.clone()).or_insert(2);
             while taken.contains(&n) {
                 n = format!("{}_{}", base, k);
-                k += 1;
+                *k += 1;
             }
             taken.insert(n.clone());
             n
@@ -439,7 +457,7 @@ impl<'a> Gen<'a> {
             Type::Num(k, _) => kind_name(*k).to_string(),
             Type::Bool => "bool".into(),
             Type::Str => "str".into(),
-            Type::Void | Type::Never | Type::Error => "unit".into(),
+            Type::Void | Type::Never | Type::Error | Type::Param(_) => "unit".into(),
             // qualified names are length-prefixed so that `__` inside them
             // can't be confused with the component separator
             Type::Struct(i) => user_mangle(&self.cn.structs[*i]),
@@ -509,7 +527,7 @@ impl<'a> Gen<'a> {
     }
 
     fn collect_types(&mut self) {
-        for s in 0..self.p.structs.len() {
+        for s in (0..self.p.structs.len()).filter(|s| !self.p.structs[*s].generic) {
             self.need(&Type::Struct(s));
         }
         for e in 0..self.p.enums.len() {
@@ -1021,7 +1039,7 @@ impl<'a> Gen<'a> {
                 self.line("continue;");
                 String::new()
             }
-            ExprKind::Error => "0".into(),
+            ExprKind::Error | ExprKind::Length(_) => "0".into(),
         }
     }
 

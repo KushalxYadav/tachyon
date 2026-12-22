@@ -301,6 +301,7 @@ pub fn verify(prog: &Program, target: &Target, stack_size: Option<u64>, diags: &
     // Interrupt handlers are invoked by hardware only (E4204): a call from
     // code would hide the handler's real execution context from the race proof.
     for f in prog.fns.iter() {
+        let from = diags.items.len();
         for cs in calls_of(&per_fn, prog, f) {
             let g = &prog.fns[cs.callee];
             if g.attrs.isr_priority.is_some() {
@@ -315,6 +316,7 @@ pub fn verify(prog: &Program, target: &Target, stack_size: Option<u64>, diags: &
                 );
             }
         }
+        diags.in_instance(from, &f.name, f.instance_of);
     }
 
     // Rules 2-4: callee trust and loop bounds, per real-time function.
@@ -322,6 +324,7 @@ pub fn verify(prog: &Program, target: &Target, stack_size: Option<u64>, diags: &
         if !is_rt(f) {
             continue;
         }
+        let from = diags.items.len();
         let c = per_fn[fid].as_ref().unwrap();
         for cs in &c.calls {
             let g = &prog.fns[cs.callee];
@@ -365,6 +368,7 @@ pub fn verify(prog: &Program, target: &Target, stack_size: Option<u64>, diags: &
                     .help("use `for i in 0..N` with constant bounds, or `loop(max = N) { .. }`"),
             );
         }
+        diags.in_instance(from, &f.name, f.instance_of);
     }
 
     // Rule 1: recursion (Tarjan SCC over user functions).
@@ -391,12 +395,14 @@ pub fn verify(prog: &Program, target: &Target, stack_size: Option<u64>, diags: &
         let site = calls[fid].iter().find(|c| comp[c.callee] == comp[fid]).copied();
         let names: Vec<&str> = cycle.iter().map(|&i| prog.fns[i].name.as_str()).collect();
         let span = site.map(|s| s.span).unwrap_or(f.name_span);
+        let from = diags.items.len();
         diags.push(
             Diagnostic::error("E4001", span, format!("recursion in real-time function `{}`", f.name))
                 .label("this call closes a cycle in the call graph")
                 .note(format!("cycle: {}", names.join(" -> ")))
                 .help("rewrite the recursion as a bounded `for` loop or `loop(max = N)`"),
         );
+        diags.in_instance(from, &f.name, f.instance_of);
     }
 
     // Rule 5: worst-case stack depth.
@@ -420,6 +426,7 @@ pub fn verify(prog: &Program, target: &Target, stack_size: Option<u64>, diags: &
         if cyclic(e.func) {
             continue; // already reported as E4001
         }
+        let from = diags.items.len();
         match e.worst {
             Some(w) if w > max => {
                 let mut chain = String::new();
@@ -474,6 +481,7 @@ pub fn verify(prog: &Program, target: &Target, stack_size: Option<u64>, diags: &
             }
             _ => {}
         }
+        diags.in_instance(from, &f.name, f.instance_of);
     }
 
     // Rule 6: every level of preemption at once.

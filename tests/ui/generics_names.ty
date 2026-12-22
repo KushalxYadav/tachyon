@@ -1,0 +1,67 @@
+// Names, kinds and numbers of generic parameters.
+import mods::filt as f;
+
+struct Plain { v: i32 }
+const SIZE: i32 = 4;
+enum Side { L, R }
+
+fn bound<T: Number>(x: T) -> T { return x; } //~ E1003
+fn twice<T, T>(x: T) -> T { return x; } //~ E1002
+fn unit_name<[m]>(x: f32[m]) -> f32[m] { return x; } //~ E1002
+fn type_name<Plain>(x: i32) {} //~ E1002
+fn built_in<f32>(x: i32) {} //~ E1002
+fn module_name<f>(x: i32) {} //~ E1002
+fn const_name<const SIZE>(x: i32) {} //~ E1002
+fn unit_as_type<[U]>(x: U) {} //~ E1003
+fn const_as_type<const N>(x: N) {} //~ E1003
+fn const_as_unit<const LEN>(x: f32[LEN]) {} //~ E1005
+fn type_as_size<T>(x: Array<i32, T>) {} //~ E2014
+fn args_of_type<T>(x: T<i32>) {} //~ E1003
+fn unit_of_any<T>(x: T[m]) {} //~ E2006
+fn unit_value<[U]>() -> i32 { return U; } //~ E1001
+fn const_ok<const N>(x: Array<f32, N>) -> i32 { return N + SIZE; }
+
+struct G<T, [U]> { x: T }
+impl G<T> { fn a(self) {} } //~ E1003
+impl G { fn a(self) {} } //~ E1003
+impl G<[U], T> { fn a(self) {} } //~ E1003
+impl G<A, [U]> { fn a(self) {} } //~ E1003
+impl G<f32, [U]> { fn a(self) {} } //~ E1003
+impl Plain<T> { fn a(self) {} } //~ E1003
+impl G<T, [U]> {
+    fn b(self) {}
+    fn b(self) {} //~ E1002
+    fn c<T>(self, t: T) {} //~ E1002
+    fn no() {}
+    fn unused(self) -> T { return self.y; } //~ E1004
+}
+struct Dup<T> { x: T }
+struct Dup { x: i32 } //~ E1002
+fn dup<T>(x: T) {}
+fn dup(x: i32) {} //~ E1002
+
+@task(rate = 5[Hz]) fn t<T>(x: T) {} //~ E4006
+
+fn uses() {
+    let a = f::LowPass::<f32, [m]>::new(0.5, 0.0[m]).secret(); //~ E1010
+    let b = f::helper(3); //~ E1010
+    let c: f::Hidden<i32> = 5; //~ E1010 //~ E2001
+    let d: G<i32> = G { x: 1 }; //~ E1003
+    let e: G = G { x: 1 }; //~ E1003
+    let g: G<[m], i32> = 1; //~ E1003 //~ E1003
+    let h = Plain::<i32> { v: 1 }; //~ E1003
+    let i = Side::<i32>::L; //~ E1003
+    let j = dup::<i32, i32>(1); //~ E1003
+    let k = dup; //~ E2011
+    let l = dup::<i32>; //~ E2011
+    let m1 = max::<i32>(1, 2); //~ E1003
+    let n: f32<i32> = 1.0; //~ E1003
+    let o: G<i32, [m]> = G { x: 1 };
+    o.no(); //~ E1006
+    o.zip(); //~ E1006
+    o.b::<i32>(); //~ E1003
+    let p = G::<i32, [m]> { x: 1, z: 2 }; //~ E1004
+    let q = G::<i32, [m]> {}; //~ E1004
+}
+
+fn main<T>() {} //~ E2017

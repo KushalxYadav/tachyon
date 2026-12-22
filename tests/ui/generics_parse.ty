@@ -1,0 +1,15 @@
+fn a<const N: u32>(x: Array<f32, N>) {} //~ E0101
+fn b<>(x: i32) {} //~ E0101
+fn c<T: >(x: T) {} //~ E0101
+fn d<T: Num[]>(x: T) {} //~ E0101
+fn e<f32[m]>(x: i32) {} //~ E0101
+impl<T> S<T> { fn f(self) {} } //~ E0101
+struct S<T { x: T } //~ E0101
+enum E<T> { A } //~ E0101
+fsm F<T> initial(A) { state A; } //~ E0101
+extern "C" fn g<T>(x: T); //~ E0101
+fn h() { let x = S<f32> { x: 1.0 }; } //~ E0101
+fn l() { let x = f<f32>(1.0); } //~ E0101
+fn m(a: i32, b: i32) { let x = max<i32>::new(); } //~ E0101
+fn i() { let x = k::<f32; } //~ E0101
+fn j(s: S) { s.go::<f32>; } //~ E0101

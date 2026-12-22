@@ -705,6 +705,7 @@ fn computes_index(e: &Expr) -> bool {
 pub fn verify(prog: &Program, diags: &mut Diags) {
     for f in &prog.fns {
         let Some(body) = &f.body else { continue };
+        let from = diags.items.len();
         let mut any = false;
         visit_block(body, &mut |e| any = any || computes_index(e));
         if !any {
@@ -728,6 +729,7 @@ pub fn verify(prog: &Program, diags: &mut Diags) {
             flow.st = Some(Env::new());
             flow.block(body);
         }
+        diags.in_instance(from, &f.name, f.instance_of);
     }
 }
 

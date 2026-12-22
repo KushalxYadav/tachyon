@@ -2,11 +2,13 @@
 
 use std::collections::HashMap;
 
+use super::generics::GArg;
 use super::{join_kind, no_value, num_unit, suggest, Checker, Compat, LoopCtx, Site, TypeName};
 use crate::ast::{self, BinOp, UnOp};
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
 use crate::order;
+use crate::symbols;
 use crate::units::Unit;
 
 pub(crate) fn mk(kind: ExprKind, ty: Type, span: Span) -> Expr {
@@ -181,6 +183,7 @@ impl<'a> Checker<'a> {
                         self.finish(&mut e);
                         match self.const_int(&e) {
                             Some(v) if v >= 0 && e.ty.int_kind().is_some() => Some(v as u64),
+                            None if matches!(e.kind, ExprKind::Length(_)) => Some(0),
                             _ => {
                                 if !e.ty.is_error() {
                                     self.err(Diagnostic::error(
@@ -245,10 +248,21 @@ impl<'a> Checker<'a> {
             ast::ExprKind::Assign(op, l, r) => self.assign(*op, l, r, sp),
             ast::ExprKind::Transition(t, state) => self.transition(t, state, sp),
             ast::ExprKind::Call(callee, args) => self.call(callee, args, sp, expected),
-            ast::ExprKind::Method { recv, name, unit, args } => self.method(recv, name, unit.as_ref(), args, sp),
+            ast::ExprKind::Method { recv, name, targs, unit, args } => {
+                self.method(recv, name, targs.as_ref(), unit.as_ref(), args, sp, expected)
+            }
             ast::ExprKind::Field(base, name) => self.field(base, name, sp),
             ast::ExprKind::Index(base, idx) => self.index(base, idx, sp),
-            ast::ExprKind::StructLit(name, fields) => self.struct_lit(name, fields, sp),
+            ast::ExprKind::GenericPath(p, targs) => {
+                let errors = self.d.items.len();
+                self.path(p, sp, expected, false);
+                if self.d.items.len() == errors {
+                    let shown = p.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("::");
+                    self.no_generic_args(&shown, targs.first());
+                }
+                error_expr(sp)
+            }
+            ast::ExprKind::StructLit(name, targs, fields) => self.struct_lit(name, targs, fields, sp, expected),
             ast::ExprKind::ArrayLit(xs) => self.array_lit(xs, sp, expected),
             ast::ExprKind::ArrayRepeat(v, n) => self.array_repeat(v, n, sp, expected),
             ast::ExprKind::If(c, t, els) => self.if_expr(c, t, els.as_deref(), sp, expected),
@@ -302,6 +316,22 @@ impl<'a> Checker<'a> {
                     return error_expr(sp);
                 }
                 return mk(ExprKind::Local(id), ty, sp);
+            }
+            if let Some(p) = self.param(name).cloned() {
+                return match p {
+                    GArg::Len(n) => {
+                        let e = match symbols::length_param(n) {
+                            Some(_) => ExprKind::Length(n),
+                            None => ExprKind::Int(n as i128),
+                        };
+                        mk(e, Type::num(NumKind::IntLit), sp)
+                    }
+                    _ => {
+                        let msg = format!("`{}` is a generic parameter, not a value", name);
+                        self.err(Diagnostic::error("E1001", sp, msg));
+                        error_expr(sp)
+                    }
+                };
             }
             if let Some(id) = self.const_in(self.cur, &path[0]) {
                 self.const_value(id);
@@ -429,7 +459,7 @@ impl<'a> Checker<'a> {
                 }
                 mk(ExprKind::FsmState(i, s), Type::Fsm(i), sp)
             }
-            TypeName::Struct(_) => {
+            TypeName::Struct(_) | TypeName::Generic(_) => {
                 self.err(Diagnostic::error(
                     "E1001",
                     sp,
@@ -463,7 +493,14 @@ impl<'a> Checker<'a> {
             }
             (UnOp::Neg, Type::Num(k, _)) => {
                 if !k.is_signed() && !k.is_float() {
-                    self.err(Diagnostic::error("E2011", sp, format!("cannot negate unsigned type `{}`", self.ts(&ty))));
+                    let mut d =
+                        Diagnostic::error("E2011", sp, format!("cannot negate unsigned type `{}`", self.ts(&ty)));
+                    if let NumKind::Param(id, _) = k {
+                        let n = symbols::name(*id);
+                        d.message = format!("cannot negate `{}`, which may be an unsigned type", self.ts(&ty));
+                        d = d.help(format!("allow only signed types with `{}: Signed` or `{}: Float`", n, n));
+                    }
+                    self.err(d);
                 }
                 mk(ExprKind::Unary(op, Box::new(e)), ty, sp)
             }
@@ -845,10 +882,64 @@ impl<'a> Checker<'a> {
         mk(ExprKind::Index(Box::new(b), Box::new(i)), elem, sp)
     }
 
-    fn struct_lit(&mut self, path: &[ast::Ident], fields: &[(ast::Ident, ast::Expr)], sp: Span) -> Expr {
+    fn unknown_field(&mut self, name: &str, fname: &ast::Ident, decl: &[(String, Type)]) {
+        let mut d = Diagnostic::error("E1004", fname.span, format!("struct `{}` has no field `{}`", name, fname.name));
+        if let Some(s) = suggest(&fname.name, decl.iter().map(|(n, _)| n.as_str())) {
+            d = d.help(format!("did you mean `{}`?", s));
+        }
+        self.err(d);
+    }
+
+    fn missing_fields(&mut self, name: &str, missing: &[String], sp: Span) {
+        if missing.is_empty() {
+            return;
+        }
+        let s = if missing.len() > 1 { "s" } else { "" };
+        let msg = format!("missing field{} {} in initializer of `{}`", s, missing.join(", "), name);
+        self.err(Diagnostic::error("E1004", sp, msg));
+    }
+
+    fn struct_lit(
+        &mut self,
+        path: &[ast::Ident],
+        targs: &[ast::PathArgs],
+        fields: &[(ast::Ident, ast::Expr)],
+        sp: Span,
+        expected: Option<&Type>,
+    ) -> Expr {
         let shown = path.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("::");
+        // the values of a generic struct are checked first, to find its arguments
+        let mut early: Vec<Option<Expr>> = vec![None; fields.len()];
         let found = match self.type_prefix(path) {
-            Some((TypeName::Struct(i), used)) if used == path.len() => Some(i),
+            Some((TypeName::Struct(i), used)) if used == path.len() => {
+                self.no_generic_args(&shown, targs.first());
+                Some(i)
+            }
+            Some((TypeName::Generic(g), used)) if used == path.len() => {
+                let given = targs.iter().find(|a| a.seg == used - 1);
+                self.no_generic_args(&path[0].name, targs.iter().find(|a| a.seg != used - 1));
+                let (i, values) = self.infer_struct(g, &shown, given, fields, expected, sp);
+                early = values;
+                if i.is_none() {
+                    let decl = self.generic_fields(g);
+                    for ((n, f), v) in fields.iter().zip(&early) {
+                        if v.is_none() {
+                            self.expr(f, None);
+                        }
+                        if !decl.is_empty() && !decl.iter().any(|(m, _)| *m == n.name) {
+                            self.unknown_field(&shown, n, &decl);
+                        }
+                    }
+                    let missing: Vec<String> = decl
+                        .iter()
+                        .filter(|(n, _)| !fields.iter().any(|(f, _)| f.name == *n))
+                        .map(|(n, _)| format!("`{}`", n))
+                        .collect();
+                    self.missing_fields(&shown, &missing, sp);
+                    return error_expr(sp);
+                }
+                i
+            }
             _ => None,
         };
         let name = &ast::Ident { name: shown.clone(), span: path[0].span.to(path[path.len() - 1].span) };
@@ -865,11 +956,11 @@ impl<'a> Checker<'a> {
         let decl = self.p.structs[si].fields.clone();
         let mut vals: Vec<Option<Expr>> = vec![None; decl.len()];
         let mut written = Vec::new();
-        for (fname, fexpr) in fields {
+        for ((fname, fexpr), early) in fields.iter().zip(early) {
             match decl.iter().position(|(n, _)| *n == fname.name) {
                 Some(fi) => {
                     let fty = decl[fi].1.clone();
-                    let mut v = self.expr(fexpr, Some(&fty));
+                    let mut v = early.unwrap_or_else(|| self.expr(fexpr, Some(&fty)));
                     self.coerce(&mut v, &fty, Site::Field);
                     if vals[fi].is_some() {
                         self.err(Diagnostic::error(
@@ -883,32 +974,13 @@ impl<'a> Checker<'a> {
                 }
                 None => {
                     self.expr(fexpr, None);
-                    let mut d = Diagnostic::error(
-                        "E1004",
-                        fname.span,
-                        format!("struct `{}` has no field `{}`", name.name, fname.name),
-                    );
-                    if let Some(s) = suggest(&fname.name, decl.iter().map(|(n, _)| n.as_str())) {
-                        d = d.help(format!("did you mean `{}`?", s));
-                    }
-                    self.err(d);
+                    self.unknown_field(&name.name, fname, &decl);
                 }
             }
         }
         let missing: Vec<String> =
             decl.iter().zip(&vals).filter(|(_, v)| v.is_none()).map(|((n, _), _)| format!("`{}`", n)).collect();
-        if !missing.is_empty() {
-            self.err(Diagnostic::error(
-                "E1004",
-                sp,
-                format!(
-                    "missing field{} {} in initializer of `{}`",
-                    if missing.len() > 1 { "s" } else { "" },
-                    missing.join(", "),
-                    name.name
-                ),
-            ));
-        }
+        self.missing_fields(&name.name, &missing, sp);
         let mut vals: Vec<Expr> = vals.into_iter().map(|v| v.unwrap_or_else(|| error_expr(sp))).collect();
         let ty = Type::Struct(si);
         if written.is_sorted() || !vals.iter().any(crate::order::has_effects) {
@@ -982,8 +1054,9 @@ impl<'a> Checker<'a> {
     fn array_repeat(&mut self, v: &ast::Expr, n: &ast::Expr, sp: Span, expected: Option<&Type>) -> Expr {
         let mut ne = self.expr(n, None);
         self.finish(&mut ne);
-        let count = match self.const_int(&ne) {
-            Some(c) if c >= 1 && ne.ty.int_kind().is_some() => c as u64,
+        let count = match (&ne.kind, self.const_int(&ne)) {
+            (ExprKind::Length(n), _) => *n,
+            (_, Some(c)) if c >= 1 && ne.ty.int_kind().is_some() => c as u64,
             _ => {
                 if !ne.ty.is_error() {
                     self.err(Diagnostic::error(
@@ -1140,7 +1213,7 @@ impl<'a> Checker<'a> {
             self.err(Diagnostic::error("E2011", scrut.span, msg));
         }
         if let Type::Num(k, _) = sty {
-            if k.is_float() {
+            if !k.is_int() {
                 self.err(Diagnostic::error("E2011", scrut.span, "cannot `match` on floating-point values"));
             }
         }

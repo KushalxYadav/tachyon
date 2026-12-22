@@ -2,9 +2,14 @@
 //!
 //! A unit is an integer exponent vector over the base dimensions
 //! `[M, L, T, I, Theta, Angle]` plus an exact scale factor
-//! `num/den * pi^pi_exp`.
+//! `num/den * pi^pi_exp`. In the body of a generic function, a unit parameter
+//! `[U]` is one more base dimension, so what holds for `U` holds for any unit.
 
+use crate::symbols;
 use std::fmt;
+
+/// How many different unit parameters one unit can mention.
+const NSYMS: usize = 6;
 
 pub const NDIMS: usize = 6;
 pub const BASE_SYMBOLS: [&str; NDIMS] = ["kg", "m", "s", "A", "K", "rad"];
@@ -97,6 +102,8 @@ impl Scale {
 pub struct Unit {
     pub dims: [i8; NDIMS],
     pub scale: Scale,
+    /// Exponents of generic parameters, by ascending id; id 0 is no parameter.
+    syms: [(u32, i8); NSYMS],
 }
 
 impl Default for Unit {
@@ -143,13 +150,35 @@ const NAMED: &[(&str, [i8; NDIMS], i128, i128, i8, bool)] = &[
 ];
 
 impl Unit {
-    pub const DIMENSIONLESS: Unit = Unit { dims: [0; NDIMS], scale: Scale::ONE };
+    pub const DIMENSIONLESS: Unit = Unit { dims: [0; NDIMS], scale: Scale::ONE, syms: [(0, 0); NSYMS] };
+
+    /// The unit a generic parameter stands for.
+    pub fn param(id: u32) -> Unit {
+        let mut u = Unit::DIMENSIONLESS;
+        u.syms[0] = (id, 1);
+        u
+    }
+
+    /// The generic parameters in this unit, with their exponents.
+    pub fn params(&self) -> impl Iterator<Item = (u32, i8)> + '_ {
+        self.syms.iter().copied().take_while(|s| s.0 != 0)
+    }
+
+    pub fn has_params(&self) -> bool {
+        self.syms[0].0 != 0
+    }
+
+    /// This unit with every generic parameter left out.
+    pub fn without_params(&self) -> Unit {
+        Unit { syms: [(0, 0); NSYMS], ..*self }
+    }
 
     pub fn named(sym: &str) -> Option<Unit> {
-        NAMED
-            .iter()
-            .find(|(s, ..)| *s == sym)
-            .map(|&(_, dims, n, dn, pi, _)| Unit { dims, scale: Scale::new(n, dn, pi) })
+        NAMED.iter().find(|(s, ..)| *s == sym).map(|&(_, dims, n, dn, pi, _)| Unit {
+            dims,
+            scale: Scale::new(n, dn, pi),
+            ..Unit::DIMENSIONLESS
+        })
     }
 
     pub fn known_symbols() -> impl Iterator<Item = &'static str> {
@@ -157,11 +186,11 @@ impl Unit {
     }
 
     pub fn is_dimensionless(&self) -> bool {
-        self.dims == [0; NDIMS] && self.scale.is_one()
+        self.dims == [0; NDIMS] && self.scale.is_one() && !self.has_params()
     }
 
     pub fn same_dims(&self, o: &Unit) -> bool {
-        self.dims == o.dims
+        self.dims == o.dims && self.syms == o.syms
     }
 
     fn map_dims(f: impl Fn(usize) -> Option<i8>) -> Option<[i8; NDIMS]> {
@@ -173,20 +202,45 @@ impl Unit {
         Some(dims)
     }
 
+    /// Combines the exponents of generic parameters; `None` if one is out of
+    /// range or there are too many parameters.
+    fn map_syms(&self, o: &Unit, f: impl Fn(i8, i8) -> Option<i8>) -> Option<[(u32, i8); NSYMS]> {
+        let mut out = [(0, 0); NSYMS];
+        if !self.has_params() && !o.has_params() {
+            return Some(out);
+        }
+        let of = |u: &Unit, id: u32| u.params().find(|s| s.0 == id).map_or(0, |s| s.1);
+        let mut ids: Vec<u32> = self.params().chain(o.params()).map(|s| s.0).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut n = 0;
+        for id in ids {
+            let e = f(of(self, id), of(o, id)).filter(|e| *e != i8::MIN)?;
+            if e != 0 {
+                *out.get_mut(n)? = (id, e);
+                n += 1;
+            }
+        }
+        Some(out)
+    }
+
     /// Product of units; `None` if an exponent or the scale is out of range.
     pub fn try_mul(&self, o: &Unit) -> Option<Unit> {
         let dims = Unit::map_dims(|i| self.dims[i].checked_add(o.dims[i]))?;
-        Some(Unit { dims, scale: self.scale.try_mul(o.scale)? })
+        let syms = self.map_syms(o, |a, b| a.checked_add(b))?;
+        Some(Unit { dims, scale: self.scale.try_mul(o.scale)?, syms })
     }
 
     pub fn try_div(&self, o: &Unit) -> Option<Unit> {
         let dims = Unit::map_dims(|i| self.dims[i].checked_sub(o.dims[i]))?;
-        Some(Unit { dims, scale: self.scale.try_div(o.scale)? })
+        let syms = self.map_syms(o, |a, b| a.checked_sub(b))?;
+        Some(Unit { dims, scale: self.scale.try_div(o.scale)?, syms })
     }
 
     pub fn try_pow(&self, e: i32) -> Option<Unit> {
         let dims = Unit::map_dims(|i| i8::try_from((self.dims[i] as i32).checked_mul(e)?).ok())?;
-        Some(Unit { dims, scale: self.scale.try_pow(e)? })
+        let syms = self.map_syms(self, |a, _| i8::try_from((a as i32).checked_mul(e)?).ok())?;
+        Some(Unit { dims, scale: self.scale.try_pow(e)?, syms })
     }
 
     pub fn sqrt(&self) -> Option<Unit> {
@@ -197,7 +251,8 @@ impl Unit {
             }
             *d = self.dims[i] / 2;
         }
-        Some(Unit { dims, scale: self.scale.sqrt()? })
+        let syms = self.map_syms(self, |a, _| (a % 2 == 0).then_some(a / 2))?;
+        Some(Unit { dims, scale: self.scale.sqrt()?, syms })
     }
 
     /// Exact factor `k` such that `value_in_self * k == value_in_target`.
@@ -213,15 +268,16 @@ impl Unit {
     }
 
     pub fn is_frequency(&self) -> bool {
-        self.dims == d(0, 0, -1, 0, 0, 0)
+        self.dims == d(0, 0, -1, 0, 0, 0) && !self.has_params()
     }
 
     /// Human-readable base-dimension formula, e.g. `M·L·T^-2`.
     pub fn dimension_formula(&self) -> String {
         const DN: [&str; NDIMS] = ["M", "L", "T", "I", "Θ", "Angle"];
-        let parts: Vec<String> = (0..NDIMS)
-            .filter(|&i| self.dims[i] != 0)
-            .map(|i| if self.dims[i] == 1 { DN[i].to_string() } else { format!("{}^{}", DN[i], self.dims[i]) })
+        let syms = self.params().map(|(id, e)| (symbols::unit_name(id), e));
+        let parts: Vec<String> = syms
+            .chain((0..NDIMS).filter(|&i| self.dims[i] != 0).map(|i| (DN[i].to_string(), self.dims[i])))
+            .map(|(n, e)| if e == 1 { n } else { format!("{}^{}", n, e) })
             .collect();
         if parts.is_empty() {
             "dimensionless".into()
@@ -265,6 +321,11 @@ impl fmt::Display for Unit {
         if self.is_dimensionless() {
             return write!(f, "1");
         }
+        let mut num = Vec::new();
+        let mut den = Vec::new();
+        for (id, e) in self.params() {
+            if e > 0 { &mut num } else { &mut den }.push((symbols::unit_name(id), e.abs()));
+        }
         // 1. exact named unit (excluding base symbols, which the formula handles)
         for &(sym, dims, n, dn, pi, pref) in NAMED {
             if pref
@@ -272,11 +333,10 @@ impl fmt::Display for Unit {
                 && Scale::new(n, dn, pi) == self.scale
                 && dims.iter().filter(|e| **e != 0).count() > 1
             {
-                return write!(f, "{}", sym);
+                num.push((sym.to_string(), 1));
+                return write!(f, "{}", fmt_terms(&num, &den));
             }
         }
-        let mut num = Vec::new();
-        let mut den = Vec::new();
         if self.scale.is_one() {
             base_terms(&self.dims, &mut num, &mut den);
             return write!(f, "{}", fmt_terms(&num, &den));
@@ -286,7 +346,7 @@ impl fmt::Display for Unit {
         let complexity = |d: &[i8; NDIMS]| d.iter().map(|e| e.unsigned_abs() as u32).sum::<u32>();
         let mut best: Option<(u32, &str, i32, [i8; NDIMS])> = None;
         for &(sym, dims, n, dn, pi, pref) in NAMED {
-            let u = Unit { dims, scale: Scale::new(n, dn, pi) };
+            let u = Unit { dims, scale: Scale::new(n, dn, pi), ..Unit::DIMENSIONLESS };
             if !pref || u.scale.is_one() {
                 continue;
             }

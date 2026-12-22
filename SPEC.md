@@ -44,6 +44,7 @@ struct Name { field: Type, ... }
 enum Name { A, B, C }
 fsm Name initial(S0) { state S0 -> S1 | S2; ...; terminal state Done; }
 @attrs fn name(mut p: T, q: U) -> R { ... }      // `where` clause: §6.1
+fn larger<T: Num>(a: T, b: T) -> T { ... }       // generic items: §2.4
 @realtime extern "C" fn hal_read() -> f32[Pa];
 import sensors::imu;          // see §2.2
 pub fn exported() { ... }     // `pub` makes an item visible to other modules
@@ -143,6 +144,107 @@ let b = Pid::update(mut p, 2.0[m]); // the same call, with an explicit receiver
   in "any state" for the transition proof, a call with a `mut self` receiver
   resets what is known about it, and in C a method is the function
   `ty_<Type>__<method>` taking `self` first (a pointer for `mut self`).
+
+### 2.4 Generics
+
+Functions, methods and structs can take types, units and sizes as parameters:
+
+```tachyon
+fn larger<T: Num>(a: T, b: T) -> T { return if a > b { a } else { b }; }
+
+struct Pid<T: Float[1], [E], [O]> {          // a number type, two units
+    kp: T[O/E],
+    ki: T[O/(E*s)],
+    sum: T[E*s],
+}
+
+impl Pid<T, [E], [O]> {                      // repeats the parameters of the struct
+    fn new(kp: T[O/E], ki: T[O/(E*s)]) -> Pid<T, [E], [O]> {
+        return Pid { kp: kp, ki: ki, sum: 0.0[E*s] };
+    }
+    @realtime
+    fn step(mut self, err: T[E], dt: T[s]) -> T[O] {
+        self.sum += err * dt;
+        return self.kp * err + self.ki * self.sum;
+    }
+}
+
+fn mean<T: Float[1], const N>(xs: Array<T, N>) -> T {
+    let mut sum = xs[0];
+    for i in 1..N { sum += xs[i]; }
+    return sum / N;
+}
+
+let a = larger(2.5[m], 1.0[m]);
+let mut heading = Pid::<f32, [deg], [V]>::new(2.0[V/deg], 0.5[V/(deg*s)]);
+let mut altitude: Pid<f32, [m], [N]> = Pid::new(1.0[N/m], 0.0[N/(m*s)]);
+```
+
+| Parameter | Stands for |
+|---|---|
+| `T` | any type that can be stored. Its values can only be copied, assigned, passed and returned |
+| `T: Num` | any number type, with any unit |
+| `T: Signed`, `T: Int`, `T: Float` | the same for signed integers and floats, for integers, for `f32` and `f64` |
+| `T: Num[u]` (also `Signed`, `Int`, `Float`) | a number with the unit `u`; `T: Float[1]` is a plain `f32` or `f64` |
+| `[U]` | a unit |
+| `const N` | a size, 1 to 2³¹ |
+
+* Units are always in brackets, where they are declared, given and used.
+  `T[U]` is `T` **times** `U`: with `T: Float[1]` it is a number with the unit
+  `U`, and with `T: Float` the type `T[1/s]` is a rate of `T`.
+* `a * a` has the unit of `T` squared, so it is not a `T` unless the bound fixes
+  the unit as 1. Messages write the unit of `T` as `unit(T)`.
+* In an expression, `N` acts like an integer literal of that value: it takes the
+  number type of its context.
+* A parameter may not be named like a type, constant, static, imported module or
+  another parameter of the item, nor a `[U]` like a unit (`E1002`); `V`, `N` and
+  `W` are units, so `[V]` cannot be a parameter. `const N` is no unit, and
+  `f32[N]` is still a force.
+* An `impl` block of a generic struct repeats its parameters, with their names,
+  and declares none of its own (`E1003`). Its methods may have more:
+  `fn with<C>(self, c: C) -> Pair<A, C>`.
+* Enums, state machines, `extern "C"` functions and `main` (`E2017`) cannot be
+  generic, nor can tasks and interrupt handlers (`E4006`).
+
+**Arguments** are written `f::<f32[m], 8>(..)`, `Type::<..>::f(..)`,
+`x.method::<..>(..)` and `Type::<..> { .. }` in expressions, and `Type<..>` in
+types. All of the list is given, or none of it. If none is, they are found from
+the values passed, then from the type that is expected of the result. A literal
+takes the number type that the other values settle, or its default. A unit is
+found if it is the only unknown of a parameter's type and has the exponent ±1 or
+±2. What remains open is `E2008`. An argument that breaks a bound is `E2019`.
+
+**Checking.** The body is checked once with the parameters left open, so an error
+in it is reported there, whether or not the item is used, and holds for every
+argument: a definition that is accepted does not fail for some type because it
+lacks an operator. Then each distinct list of arguments makes one *instance*, an
+ordinary function or struct, and everything that depends on sizes and types is
+proven for that instance: that literals fit (`x + 300` for `u8`), that narrow
+integers get no unit, array indices (§5.1), states (§6), stack, time and calls
+of `@realtime` functions (§7). Such a message names the use that asked for the
+instance:
+
+```
+error[E3005]: index may be out of bounds: its range [0, 3] exceeds 0..3
+  --> demo.ty:2:35
+   |
+ 2 |     if i >= 0 && i < 4 { return a[i]; }
+   |                                   ^
+  ::: demo.ty:7:5
+   |
+ 7 |     small([1, 2, 3], i);
+   |     ------------------- `small<i32, 3>` is needed here
+```
+
+A generic function that is never used has no instance, so its attributes are not
+verified.
+
+A function may call itself with the same arguments. One that needs an instance
+for ever larger arguments is `E2020`: instances may lead to one another at most
+128 levels deep, and a program have 10 000 of functions and as many of structs.
+
+In C, an instance is named after its arguments, `ty_larger__f32_m`; a number is
+added if two of them would have the same name.
 
 ## 3. Types and physical units
 
@@ -250,10 +352,10 @@ zero yields `0` (no traps, no exceptions).
 
 | Type | Description |
 |---|---|
-| `struct S { .. }` | product type, value semantics |
+| `struct S { .. }` | product type, value semantics; can be generic (§2.4) |
 | `enum E { A, B }` | C-like enumeration |
 | `fsm F initial(S) {..}` | verified state machine value (§6) |
-| `Array<T, N>` | fixed array, `N` = integer literal or integer `const` |
+| `Array<T, N>` | fixed array, `N` = integer literal, integer `const` or `const` parameter |
 | `RingBuf<T, N>` | O(1) fixed-capacity circular buffer |
 | `Option<T>` | `Some(v)` / `None` |
 | `Result<T, E>` | `Ok(v)` / `Err(e)` |
@@ -741,7 +843,8 @@ proofs rely on C code to keep the Law of Exclusivity too:
 ## 9. Code generation (C11)
 
 * All types map to fixed-width C types (`<stdint.h>`, `<stdbool.h>`);
-  containers and Option/Result monomorphise to `typedef struct`s.
+  containers and Option/Result monomorphise to `typedef struct`s, and each
+  instance of a generic item is a C function or struct of its own.
 * No `malloc`, no VLAs, no GNU extensions; the output builds warning-free with
   `-std=c11 -pedantic -Wall -Wextra -Werror` under GCC and Clang
   (`-Wno-type-limits -Wno-tautological-compare` are passed so that comparisons
