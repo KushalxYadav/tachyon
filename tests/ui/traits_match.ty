@@ -1,0 +1,138 @@
+// An `impl` block has to do what the trait says.
+fsm Door initial(Shut) { state Shut -> Open; state Open -> Shut | Broken; terminal state Broken; }
+struct X { v: i32, d: Door }
+
+trait Whole { fn a(self); fn b(self); fn c(self) {} }
+impl Whole for X { fn a(self) {} } //~ E2021
+trait Extra { fn a(self); }
+impl Extra for X {
+    fn a(self) {}
+    fn z(self) {} //~ E2021
+    fn a(self) {} //~ E1002
+}
+
+trait Sig<T, [U], const N> {
+    fn me(self);
+    fn me_mut(mut self);
+    fn none();
+    fn has(self);
+    fn two(self, a: i32, b: i32);
+    fn ty(self, a: T);
+    fn unit(self, a: f32[U]);
+    fn len(self, a: Array<T, N>);
+    fn mutable(self, mut a: T);
+    fn ret(self) -> f32[U^2];
+    fn void(self) -> T;
+    fn me_too(self, o: Self) -> Self;
+    fn fine(mut self, mut a: Array<T, N>, b: Self) -> f32[U^2];
+}
+impl Sig<u8, [m], 4> for X {
+    fn me(mut self) {} //~ E2021
+    fn me_mut(self) {} //~ E2021
+    fn none(self) {} //~ E2021
+    fn has() {} //~ E2021
+    fn two(self, a: i32) {} //~ E2021
+    fn ty(self, a: i32) {} //~ E2021
+    fn unit(self, a: f32[cm]) {} //~ E2021
+    fn len(self, a: Array<u8, 5>) {} //~ E2021
+    fn mutable(self, a: u8) {} //~ E2021
+    fn ret(self) -> f32[m] { return 1.0[m]; } //~ E2021
+    fn void(self) {} //~ E2021
+    fn me_too(self, o: Self) -> i32 { return 1; } //~ E2021
+    fn fine(mut self, mut other_name: Array<u8, 4>, b: X) -> f32[m*m] { return 1.0[m^2]; }
+}
+
+trait Own<[U]> {
+    fn count<A>(self, a: A);
+    fn kind<A>(self, a: A);
+    fn class<A: Num>(self, a: A);
+    fn unit<A: Num[U]>(self, a: A);
+    fn bound<A: Extra>(self, a: A);
+    fn more<A>(self, a: A);
+    fn fine<A: Num[U], B: Extra + Whole, [P], const N>(self, a: A, b: Array<B, N>, c: A[P]) -> A;
+}
+impl Own<[s]> for X {
+    fn count(self, a: i32) {} //~ E2021
+    fn kind<[Q]>(self, a: f32[Q]) {} //~ E2021
+    fn class<A: Int>(self, a: A) {} //~ E2021
+    fn unit<A: Num[m]>(self, a: A) {} //~ E2021
+    fn bound<A: Whole>(self, a: A) {} //~ E2021
+    fn more<A: Extra>(self, a: A) {} //~ E2021
+    fn fine<I: Num[s], J: Whole + Extra, [R], const M>(self, a: I, b: Array<J, M>, c: I[R]) -> I { return a; }
+}
+
+trait Hard {
+    @realtime fn rt(self);
+    @stack_max(200) fn stack(self);
+    @stack_max(200) fn stack2(self);
+    @realtime @wcet_max(1000) fn time(self);
+    @realtime @wcet_max(1000) fn time2(self);
+    @realtime @stack_max(200) @wcet_max(1000) fn fine(self);
+    fn free(self);
+}
+impl Hard for X {
+    fn rt(self) {} //~ E2021
+    fn stack(self) {} //~ E2021
+    @stack_max(201) fn stack2(self) {} //~ E2021
+    @realtime fn time(self) {} //~ E2021
+    @realtime @wcet_max(1001) fn time2(self) {} //~ E2021
+    @realtime @stack_max(100) @wcet_max(1000) fn fine(self) {}
+    @realtime @stack_max(100) fn free(self) {}
+}
+
+trait States {
+    fn demands(self, d: Door);
+    fn demands_self(mut self);
+    fn more(self, d: Door) where d in Shut | Open;
+    fn less(self, d: Door) where d in Shut;
+    fn promise(self, mut d: Door) where d in Shut -> Open;
+    fn promise2(self, mut d: Door) where d in Shut -> Open;
+    fn fine(self, mut d: Door) where d in Shut -> Open | Broken;
+    fn extra(mut self, mut d: Door);
+}
+impl States for X {
+    fn demands(self, d: Door) where d in Open {} //~ E2021
+    fn demands_self(mut self) where self.d in Open {} //~ E2021
+    fn more(self, d: Door) where d in Shut {} //~ E2021
+    fn less(self, d: Door) where d in Shut | Open {}
+    fn promise(self, mut d: Door) where d in Shut { d -> Open; } //~ E2021
+    fn promise2(self, mut d: Door) where d in Shut -> Open | Shut {} //~ E2021
+    fn fine(self, mut door: Door) where door in Shut | Broken -> Broken { if door == Door::Shut { door -> Open; door -> Broken; } }
+    fn extra(mut self, mut d: Door) where self.d in _ -> Shut | Open | Broken, d in _ -> Shut | Open | Broken {}
+}
+
+struct G<T, [U]> { x: T, y: f32[U] }
+trait Of<A, [B]> { fn get(self) -> A; fn y(self) -> f32[B/s]; fn all(self) -> G<A, [B]>; }
+impl Of<Option<T>, [U*s]> for G<T, [U]> {
+    fn get(self) -> T { return self.x; } //~ E2021
+    fn y(self) -> f32[U] { return self.y; }
+    fn all(self) -> G<Option<T>, [U*s]> { return G { x: Some(self.x), y: self.y * 1.0[s] }; }
+}
+trait Swap { fn swap(self) -> Self; }
+impl Swap for G<T, [U]> { fn swap(self) -> G<T, [1/U]> { return G { x: self.x, y: 1.0[1/U] }; } } //~ E2021
+
+fn main() {}
+
+// bounds of own parameters, with the arguments that the `impl` gives
+trait Meter<[U]> { fn meter(self) -> f32[U]; }
+trait Bounds<[U]> {
+    fn unit<A: Num[U]>(self, a: A);
+    fn unit2<A: Num[U*m]>(self, a: A);
+    fn unit3<A: Num[U]>(self) -> i32;
+    fn arg<M: Meter<[U]>>(self, m: M);
+    fn arg2<M: Meter<[1/U]>>(self, m: M);
+}
+struct Bd { x: i32 }
+impl Bounds<[s]> for Bd {
+    fn unit<A: Num[m]>(self, a: A) {} //~ E2021
+    fn unit2<B: Num[m*s]>(self, a: B) {}
+    fn unit3<A: Num[m]>(self) -> i32 { return 1; } //~ E2021
+    fn arg<M: Meter<[m]>>(self, m: M) {} //~ E2021
+    fn arg2<N1: Meter<[Hz]>>(self, m: N1) {}
+}
+
+// a call follows the trait, even if the `impl` is wrong
+trait Build { fn build() -> Self; }
+struct Built<T> { t: Option<T> }
+impl Build for Built<T> { fn build(n: i32) -> Built<T> { return Built { t: None }; } } //~ E2021
+fn build() { let b = Built::<i32>::build(); }

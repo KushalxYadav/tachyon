@@ -1,0 +1,41 @@
+// Bounds that depend on one another.
+
+// the argument of a bound mentions the generic item itself
+trait Link<N> { fn next(self) -> Option<i32>; }
+struct Node<L: Link<Node<L>>> { l: L }
+struct End { x: i32 }
+impl Link<Node<End>> for End { fn next(self) -> Option<i32> { return Some(self.x); } }
+impl Node<L> { fn go(self) -> i32 { return self.l.next().unwrap_or(0); } }
+
+// each of two parameters needs the other
+trait A<T> { fn a(self, t: T); }
+trait B<T> { fn b(self, t: T); }
+struct S { x: i32 }
+impl A<S> for S { fn a(self, t: S) { println("a {}", t.x); t.b(self); } }
+impl B<S> for S { fn b(self, t: S) { println("b {}", self.x); } }
+fn cross<X: A<Y>, Y: B<X>>(x: X, y: Y) { x.a(y); y.b(x); }
+fn same<X: A<X> + B<X>>(x: X) { x.a(x); cross(x, x); }
+
+// one leads to the next
+trait Up<X> { fn up(self) -> X; }
+struct Box<T> { t: T }
+impl Up<Box<Box<T>>> for Box<T> { fn up(self) -> Box<Box<T>> { return Box { t: self }; } }
+fn deep<P: Up<Q>, Q: Up<R>, R: Up<Z>, Z>(p: P) -> Z { return p.up().up().up(); }
+
+fn deep2<Z, R: Up<Z>, Q: Up<R>, P: Up<Q>>(p: P) -> Z { return p.up().up().up(); }
+
+// a unit under a power, and a size
+trait Vals<[U], const N> { fn vals(self) -> Array<f32[U], N>; }
+impl Vals<[m^2], 3> for S { fn vals(self) -> Array<f32[m^2], 3> { return [4.0[m^2]; 3]; } }
+fn root<T: Vals<[X*X], N>, [X], const N>(t: T) -> f32[X] { return sqrt(t.vals()[0]); }
+fn size<T: Vals<[X], N>, const N, [X]>(t: T) -> i32 { return N; }
+
+fn main() {
+    println("{}", Node { l: End { x: 4 } }.go());
+    let s = S { x: 1 };
+    cross(s, S { x: 2 });
+    same(s);
+    println("{}", deep(Box { t: 1.5[V] }).t.t.t.t);
+    println("{}", deep2(Box { t: 2.5[A] }).t.t.t.t);
+    println("{} {}", root(s), size(s));
+}

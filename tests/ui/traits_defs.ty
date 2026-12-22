@@ -1,0 +1,118 @@
+// Declarations of traits, bounds and `impl` blocks.
+import mods::sense;
+
+struct Plain { v: i32 }
+struct Boxed<T> { x: T }
+enum Side { L, R }
+
+trait Sensor<[U]> { fn read(mut self) -> f32[U]; }
+trait Sensor {} //~ E1002
+trait Plain {} //~ E1002
+trait Num {} //~ E1002
+trait sense {} //~ E1002
+trait Array {} //~ E1002
+trait Self {} //~ E1002
+struct Self { x: i32 } //~ E1002
+trait Marker {}
+trait Twice {
+    fn a(self);
+    fn a(self); //~ E1002
+}
+trait Params<T, T> {} //~ E1002
+trait Hides<Plain> {} //~ E1002
+trait Named<Self> {} //~ E1002
+trait UnitName<[m]> {} //~ E1002
+trait Bad {
+    fn unknown(self, x: Zip); //~ E1003
+    fn void_param(x: ()); //~ E2001
+    fn same(self, a: i32, a: i32); //~ E1002
+    fn unit(self, x: Self[m]); //~ E2006
+    fn args(self) -> Self<i32>; //~ E1003
+    @task(rate = 1[Hz]) fn t(); //~ E4006
+    @isr(priority = 1) fn i(); //~ E4006
+    @nope fn n(); //~ E0102
+    fn states(self) where self in A; //~ E2001
+    fn own<Self>(x: i32); //~ E1002
+}
+@realtime trait Attr {} //~ E0102
+
+fn no_self(x: Self) {} //~ E1003
+fn as_type(x: Sensor) {} //~ E1003
+fn as_arg(x: Boxed<Sensor>) {} //~ E1003
+fn as_type_m(x: sense::Sensor) {} //~ E1003
+
+fn b1<T: Sensors>(x: T) {} //~ E1003
+fn b2<T: Plain>(x: T) {} //~ E1003
+fn b3<T: Num + Marker>(x: T) {} //~ E1003
+fn b4<T: Marker + Int>(x: T) {} //~ E1003
+fn b5<T: Marker + Marker>(x: T) {} //~ E1002
+fn b6<T: Sensor>(x: T) {} //~ E1003
+fn b7<T: Sensor<i32>>(x: T) {} //~ E1003
+fn b8<T: Sensor<[m], [m]>>(x: T) {} //~ E1003
+fn b9<T: Marker[m]>(x: T) {} //~ E2006
+fn b10<T: sense::Secret>(x: T) {} //~ E1010
+fn b11<T: sense::Nope>(x: T) {} //~ E1003
+fn b12<T: nowhere::Marker>(x: T) {} //~ E1009
+fn b13<T: Marker<i32>>(x: T) {} //~ E1003
+fn b14<T: Num<i32>>(x: T) {} //~ E1003
+struct S1<T: Sensors> { x: T } //~ E1003
+trait T1<T: Sensors> {} //~ E1003
+
+impl Marker for Plain {}
+impl Marker for Plain {} //~ E1002
+impl Marker for Side {}
+impl Marker for Boxed<T> {}
+impl Marker for Boxed<T> {} //~ E1002
+impl Sensor<[m]> for Plain { fn read(mut self) -> f32[m] { return 1.0[m]; } }
+impl Sensor<[s]> for Plain { fn read(mut self) -> f32[s] { return 1.0[s]; } } //~ E1002
+impl Sensor for Side { fn read(mut self) -> f32[m] { return 1.0[m]; } } //~ E1003
+impl Marker for i32 {} //~ E1003
+impl Marker for f32[m] {} //~ E1003
+impl Marker for Array<i32, 3> {} //~ E1003
+impl Marker for Option<Plain> {} //~ E1003
+impl Marker for Sensor {} //~ E1003
+impl Marker for Nothing {} //~ E1003
+impl Marker for Side<i32> {} //~ E1003
+impl Marker for Side[m] {} //~ E1003
+impl Marker for Boxed {} //~ E1003
+impl Marker for Boxed<U> {} //~ E1003
+impl Marker for sense::Inner {} //~ E1010
+impl Marker for sense::Nope {} //~ E1003
+impl Marker for sense::Wrap<Plain> {} //~ E1002
+impl Markers for Plain {} //~ E1003
+impl Num for Plain {} //~ E1003
+impl Plain for Side {} //~ E1003
+impl sense::Secret for Plain { fn code(self) -> i32 { return 1; } } //~ E1010
+impl sense::Probe { fn more(self) {} } //~ E1003
+impl Marker { fn more(self) {} } //~ E1003
+impl Side { fn is_left(self) -> bool { return self == Self::L; } fn m(self) -> Self { return Self::M; } } //~ E1001
+
+fn main() {}
+
+// bounds in declarations are checked when all of them are known
+trait Holds<T: One> { fn held(self) -> i32; }
+struct With<T: Holds<One1>> { t: T }
+struct Without<T: Holds<None1>> { t: T } //~ E2019
+struct Inner { w: With<None1> } //~ E2019
+impl Holds<One1> for One1 { fn held(self) -> i32 { return 1; } }
+impl Holds<None1> for None1 { fn held(self) -> i32 { return 1; } } //~ E2019
+trait Uses<T: Holds<None1>> { fn uses(self); } //~ E2019
+trait One { fn one(self); }
+struct One1 { x: i32 }
+struct None1 { x: i32 }
+impl One for One1 { fn one(self) {} }
+
+// one mistake in the head of a trait is one message
+trait Dup<Q, Q> { fn f(self, q: Q); } //~ E1002
+impl Dup<i32, u8> for One1 { fn f(self, q: i32) {} }
+trait NoBound<Q: Nope> { fn f(self, q: Q) -> i32 { return q.go(); } } //~ E1003
+impl NoBound<i32> for None1 {}
+trait StillRead { fn f(self) -> i32 { return self.zip(); } } //~ E1006
+struct NoBounds<Q: Nope> { q: Q } //~ E1003
+impl NoBounds<Q> { fn go(self) -> i32 { return self.q.zip(); } }
+fn unit_self<[Self]>(x: f32) {} //~ E1002
+
+// what is wrong with a definition is not reported again for its uses
+struct Covers<T> { w: With<T> } //~ E2019
+struct InGeneric<T> { c: Covers<None1>, t: T }
+struct UsesCovers { a: Covers<None1>, b: Covers<i32> }

@@ -1,0 +1,28 @@
+// Knows no sensor, only what one can do.
+pub trait Sensor<[U]> {
+    @realtime fn read(mut self) -> f32[U];
+    @realtime fn best_of_2(mut self) -> f32[U] { return larger(self.read(), self.read()); }
+}
+trait Hidden { fn tag(self) -> i32; }
+
+// private, but used by the default above in other modules
+@realtime fn larger<T: Num>(a: T, b: T) -> T { return if a > b { a } else { b }; }
+
+pub struct Probe { pub_id: i32 }
+impl Hidden for Probe { fn tag(self) -> i32 { return self.pub_id; } }
+impl Sensor<[K]> for Probe {
+    @realtime fn read(mut self) -> f32[K] { self.pub_id += 1; return 300.0[K]; }
+}
+
+pub struct Limit<S: Sensor<[U]>, [U]> { inner: S, max: f32[U] }
+impl Limit<S, [U]> {
+    pub fn new(inner: S, max: f32[U]) -> Self { return Limit { inner: inner, max: max }; }
+}
+impl Sensor<[U]> for Limit<S, [U]> {
+    @realtime fn read(mut self) -> f32[U] { return min(self.inner.read(), self.max); }
+}
+
+@realtime
+pub fn average<S: Sensor<[U]>, [U]>(mut s: S) -> f32[U] { return (s.read() + s.read()) / 2.0; }
+pub fn tag_of(p: Probe) -> i32 { return p.tag() + tagged(p); }
+fn tagged<H: Hidden>(h: H) -> i32 { return h.tag(); }

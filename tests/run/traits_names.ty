@@ -1,0 +1,21 @@
+// C names: similar names, nested types, own parameters
+trait R { fn r(self) -> i32; fn d<T>(self, t: T) -> i32 { return self.r(); } }
+struct A { x: i32 }
+struct A_R { x: i32 }
+struct B<T> { x: T }
+enum E { V }
+impl A { fn r(self) -> i32 { return 1; } fn R_r(self) -> i32 { return 2; } }
+impl R for A { fn r(self) -> i32 { return 3; } }
+impl A_R { fn r(self) -> i32 { return 4; } }
+impl R for A_R { fn r(self) -> i32 { return 5; } }
+impl R for B<T> { fn r(self) -> i32 { return 6; } fn d<U>(self, t: U) -> i32 { return 60; } }
+impl R for E { fn r(self) -> i32 { return 7; } }
+fn A_r(a: A) -> i32 { return 8; }
+fn R_d(a: A) -> i32 { return 9; }
+fn all<T: R>(t: T) -> i32 { return t.r() * 100 + t.d(1.5[m/s]) + t.d(true); }
+fn main() {
+    let a = A { x: 1 }; let b = A_R { x: 1 };
+    println("{} {} {} {} {}", a.r(), a.R_r(), R::r(a), b.r(), R::r(b));
+    println("{} {} {} {} {}", all(a), all(b), all(B { x: 1 }), all(B { x: 1[m] }), all(E::V));
+    println("{} {} {}", A_r(a), R_d(a), all(B { x: Some([a, a]) }));
+}

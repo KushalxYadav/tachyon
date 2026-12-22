@@ -1,0 +1,25 @@
+// what the name means is settled at the definition, not in the instance
+trait Read { fn read(self) -> i32; fn zero() -> i32 { return 0; } }
+trait Other { fn read(self) -> i32; fn zero() -> i32; }
+struct A { x: i32 }
+impl A { fn read(self) -> i32 { return 1000; } fn zero() -> i32 { return 1000; } fn go(self) -> i32 { return self.read() + Self::zero(); } }
+impl Read for A { fn read(self) -> i32 { return self.x; } }
+impl Other for A { fn read(self) -> i32 { return -self.x; } fn zero() -> i32 { return -1; } }
+struct G<T> { t: T }
+impl G<T> { fn read(self) -> i32 { return 2000; } fn zero() -> i32 { return 2000; } }
+impl Read for G<T> { fn read(self) -> i32 { return 7; } fn zero() -> i32 { return 8; } }
+fn f<T: Read>(t: T) -> i32 { return t.read() * 10 + T::zero(); }
+fn g<T: Other>(t: T) -> i32 { return t.read() * 10 + T::zero(); }
+fn h<T: Read + Other>(t: T) -> i32 { return Read::read(t) * 100 + Other::read(t); }
+fn both<T: Read>(t: T) -> i32 { let a = A { x: 3 }; return t.read() + a.read() + A::zero(); }
+struct Hold<T: Read> { t: T }
+impl Hold<T> { fn read(self) -> i32 { return self.t.read() + T::zero(); } }
+fn main() {
+    let a = A { x: 5 };
+    println("{} {} {} {}", a.read(), A::zero(), a.go(), f(a));
+    println("{} {} {}", g(a), h(a), both(a));
+    let q = G { t: 1 };
+    println("{} {} {} {}", q.read(), G::<i32>::zero(), f(q), both(q));
+    println("{} {}", Hold { t: a }.read(), Hold { t: q }.read());
+    println("{} {}", Read::read(q), Other::read(a));
+}

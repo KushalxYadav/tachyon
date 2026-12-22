@@ -1,0 +1,29 @@
+// Indices are proven in each function that is really called.
+trait Table { fn at(self, i: i32) -> i32; fn size() -> i32; fn second(self) -> i32 { return self.at(1); } }
+struct Wide { b: Array<i32, 64> }
+impl Table for Wide {
+    fn at(self, i: i32) -> i32 { return self.b[i]; } //~ E3005
+    fn size() -> i32 { return 64; }
+}
+struct Safe { b: Array<i32, 4> }
+impl Table for Safe {
+    fn at(self, i: i32) -> i32 { return if i >= 0 && i < 4 { self.b[i] } else { 0 }; }
+    fn size() -> i32 { return 4; }
+}
+struct Row<const N> { b: Array<i32, N> }
+impl Table for Row<N> {
+    fn at(self, i: i32) -> i32 { return if i >= 0 && i < 4 { self.b[i] } else { 0 }; } //~ E3005
+    fn size() -> i32 { return N; }
+}
+fn all<T: Table, const N>(t: T, xs: Array<i32, N>) -> i32 {
+    let n = T::size();
+    let mut sum = 0;
+    for i in 0..4 { sum += xs[i] + t.at(i); } //~ E3005
+    return sum + n;
+}
+fn main() {
+    all(Safe { b: [0; 4] }, [1, 2, 3, 4]);
+    all(Wide { b: [0; 64] }, [1, 2, 3, 4]);
+    all(Row { b: [0; 4] }, [1, 2, 3, 4]);
+    all(Row { b: [0; 2] }, [1, 2, 3]);
+}

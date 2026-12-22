@@ -1,0 +1,9 @@
+pub trait Sensor<[U]> { fn read(mut self) -> f32[U]; }
+trait Secret { fn code(self) -> i32; }
+pub trait Open { fn open(self) -> i32; }
+pub struct Probe { x: i32 }
+impl Secret for Probe { fn code(self) -> i32 { return self.x; } }
+impl Open for Probe { fn open(self) -> i32 { return self.code(); } }
+pub struct Wrap<Plain> { x: Plain }
+pub fn coded<S: Secret>(s: S) -> i32 { return s.code(); }
+struct Inner { x: i32 }

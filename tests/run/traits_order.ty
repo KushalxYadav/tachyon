@@ -1,0 +1,19 @@
+// order of evaluation, `mut` places and exclusivity through traits
+trait Count { fn next(mut self) -> i32; fn add(mut self, mut o: Self) -> i32; fn sum(self, a: i32, b: i32) -> i32 { return a * 10 + b; } }
+struct C { n: i32 }
+impl Count for C {
+    fn next(mut self) -> i32 { self.n += 1; return self.n; }
+    fn add(mut self, mut o: C) -> i32 { self.n += o.n; o.n = 0; return self.n; }
+}
+struct Two<T: Count> { a: T, b: T, xs: Array<T, 3> }
+fn go<T: Count>(mut t: Two<T>, i: i32) -> i32 {
+    let r = t.a.add(mut t.b) * 1000 + t.a.sum(t.b.next(), t.b.next());
+    if i >= 0 && i < 3 { t.xs[i].next(); t.xs[i].next(); }
+    return r;
+}
+static mut S: C = C { n: 40 };
+fn main() {
+    let mut t = Two { a: C { n: 2 }, b: C { n: 5 }, xs: [C { n: 0 }; 3] };
+    println("{} {} {}", go(mut t, 1), t.xs[1].n, t.b.n);
+    println("{} {}", S.next(), Count::next(mut S));
+}
