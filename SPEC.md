@@ -566,7 +566,21 @@ with `_` or `ty`; then it ends in `__` (`class__`, `KP__`).
 
 An `extern "C"` function has the same name in C, so it cannot be called `main`
 or have the name of a C keyword (`E1008`). Its C definition must match the
-declared types; `tyc` cannot check that.
+declared types. `tyc` does not see that definition, but the C compiler can check
+it against the generated header, in the file that defines the function:
+
+```c
+#define TY_DECLARE_EXTERNS
+#include "fc.h"
+
+float hal_baro_read_pa(void) { .. }     // an error if the types differ
+```
+
+This also declares the `critical` hooks of section 7.2 if the program needs
+them. The types must be the same, not just the same size: where `int32_t` is
+`long`, as with `arm-none-eabi-gcc`, a function declared to return `i32` must be
+defined with `int32_t`, not `int`. Without the macro the header does not mention
+these functions.
 
 ## 9. Code generation (C11)
 

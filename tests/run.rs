@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use tachyon::codegen::{generate, CodegenOptions};
+use tachyon::codegen::{generate, header, CodegenOptions};
 use tachyon::driver::{analyze_with, Loader, Options};
 
 const CFLAGS: &[&str] = &[
@@ -41,6 +41,17 @@ fn build(path: &Path, extra_c: &[PathBuf]) -> Result<PathBuf, String> {
     let c_path = scratch(&format!("{}.c", name));
     std::fs::write(&c_path, &c).unwrap();
     let exe = scratch(&name);
+    // the stubs must define what the program declares
+    let h_path = scratch(&format!("{}.h", name));
+    std::fs::write(&h_path, header(prog, "STUB_H")).unwrap();
+    for stub in extra_c {
+        let mut check = Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".into()));
+        check.args(CFLAGS).args(["-DTY_DECLARE_EXTERNS", "-fsyntax-only", "-include"]).arg(&h_path).arg(stub);
+        let out = check.output().unwrap();
+        if !out.status.success() {
+            return Err(format!("{}: {}", stub.display(), String::from_utf8_lossy(&out.stderr)));
+        }
+    }
     let mut cmd = Command::new(std::env::var("CC").unwrap_or_else(|_| "cc".into()));
     cmd.args(CFLAGS).arg(&c_path);
     for e in extra_c {

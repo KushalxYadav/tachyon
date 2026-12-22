@@ -376,6 +376,31 @@ struct Gen<'a> {
     used_helpers: HashSet<String>,
 }
 
+/// Whether `b` contains a `critical` block.
+fn has_critical(b: &Block) -> bool {
+    fn expr(e: &Expr) -> bool {
+        if let ExprKind::Block(b) = &e.kind {
+            return has_critical(b);
+        }
+        if let ExprKind::If(_, t, _) = &e.kind {
+            if has_critical(t) {
+                return true;
+            }
+        }
+        let mut any = false;
+        visit_children(e, &mut |c| any |= expr(c));
+        any
+    }
+    b.tail.as_deref().is_some_and(expr)
+        || b.stmts.iter().any(|s| match s {
+            Stmt::Critical { .. } => true,
+            Stmt::Let(_, e) | Stmt::Expr(e) => expr(e),
+            Stmt::While { cond, body, .. } => expr(cond) || has_critical(body),
+            Stmt::For { start, end, body, .. } => expr(start) || expr(end) || has_critical(body),
+            Stmt::Loop { body, .. } => has_critical(body),
+        })
+}
+
 fn reads(e: &Expr, locals: &[Local], out: &mut HashSet<usize>) {
     fn place_reads(p: &Expr, locals: &[Local], out: &mut HashSet<usize>) {
         match &p.kind {
@@ -1481,6 +1506,41 @@ impl<'a> Gen<'a> {
     }
 
     // ================================================================ functions
+    /// The functions that C has to define, for the C compiler to compare with
+    /// their definitions. Opt-in, since it refuses types that merely have the
+    /// same size (`int` for an `int32_t` that is `long`), and outside the
+    /// include guard, so that an earlier plain inclusion cannot disable it.
+    fn expected_from_c(&self, guard: &str, out: &mut String) {
+        let mut decls = String::new();
+        let mut seen = HashSet::new();
+        for (fid, f) in self.p.fns.iter().enumerate() {
+            if !f.is_extern || !seen.insert(&f.name) {
+                continue;
+            }
+            let proto = self.signature(fid, None);
+            if HEADER_RESERVED.contains(&f.name.as_str()) {
+                // a name that C++ code cannot define
+                let _ = writeln!(decls, "#ifndef __cplusplus\n{};\n#endif", proto);
+            } else {
+                let _ = writeln!(decls, "{};", proto);
+            }
+        }
+        if self.p.fns.iter().filter_map(|f| f.body.as_ref()).any(has_critical) {
+            decls.push_str("uint32_t tyrt_irq_save(void);\nvoid tyrt_irq_restore(uint32_t state);\n");
+        }
+        if decls.is_empty() {
+            return;
+        }
+        let _ = write!(
+            out,
+            "\n/* Functions this program expects from C. Define TY_DECLARE_EXTERNS before\n   \
+             including this file where they are defined, and the compiler checks them. */\n\
+             #if defined(TY_DECLARE_EXTERNS) && !defined({guard}_EXTERNS)\n#define {guard}_EXTERNS\n\n\
+             #ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n{decls}\n\
+             #ifdef __cplusplus\n}}\n#endif\n\n#endif /* {guard}_EXTERNS */\n"
+        );
+    }
+
     fn signature(&self, fid: usize, names: Option<&[String]>) -> String {
         let f = &self.p.fns[fid];
         let name = self.cn.fns[fid].clone();
@@ -2008,5 +2068,6 @@ pub fn header(p: &Program, guard: &str) -> String {
     }
     out.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
     let _ = writeln!(out, "\n#endif /* {} */", guard);
+    g.expected_from_c(guard, &mut out);
     out
 }

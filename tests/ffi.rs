@@ -198,6 +198,8 @@ fn split(decl: &str) -> (String, String) {
 
 fn read_header(h: &str) -> (HashMap<String, C>, Vec<Proto>) {
     let (mut types, mut protos) = (HashMap::new(), Vec::new());
+    // the client works out its own functions from the ones it calls
+    let h = h.split("/* Functions this program expects").next().unwrap();
     let code: String = h.lines().filter(|l| !l.starts_with('#') && !l.starts_with("/*")).collect::<Vec<_>>().join(" ");
     let code = code.replace("extern \"C\" {", "");
     let mut rest = code.trim();
@@ -295,7 +297,7 @@ fn value(r: &mut Rng, types: &HashMap<String, C>, t: &str, at: &str, checks: &mu
 fn client(r: &mut Rng, h: &str) -> String {
     let (types, protos) = read_header(h);
     let mut out = String::from(
-        "#include \"p.h\"\n#include \"p.h\"\n#include <stdint.h>\n#include <stdio.h>\n
+        "#include \"p.h\"\n#define TY_DECLARE_EXTERNS\n#include \"p.h\"\n#include \"p.h\"\n#include <stdint.h>\n#include <stdio.h>\n
 static const char text_a[] = \"a\", text_b[] = \"b\";
 static int failed = 0;
 static void check(int ok, const char *what) { if (!ok) { failed = 1; printf(\"%s\\n\", what); } }
@@ -396,6 +398,71 @@ fn c_and_cpp_clients_exchange_every_value() {
         };
         if let Err(e) = check() {
             panic!("seed {}: {}\n{}\n{}\n{}", seed, e, src, h, c);
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// With `TY_DECLARE_EXTERNS`, a definition that differs from the declaration in
+/// Tachyon does not compile; without it, nothing notices.
+#[test]
+fn mismatched_definitions_are_refused() {
+    let src = "struct V { x: f32[m], n: i32 }
+        struct W { x: f32[m], n: i32 }
+        extern \"C\" fn read(ch: u8, gain: f32) -> f32[m];
+        extern \"C\" fn write(mut v: V) -> bool;
+        extern \"C\" fn stop();
+        extern \"C\" fn new(x: i32) -> i32;
+        static mut N: i32 = 0;
+        fn f() { for i in 0..2 { if i > 0 { critical { N += 1; } } } }";
+    let a = analyze_here("p.ty", src, &Loader::None, &Options::default());
+    assert!(a.ok(), "{}", a.file.render_all(&a.diags));
+    let dir = std::env::temp_dir().join(format!("tachyon-ffi-mismatch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("p.h"), header(a.program.as_ref().unwrap(), "P_H")).unwrap();
+    let right = [
+        "float read(uint8_t ch, float gain) { return gain + (float)ch; }",
+        "bool write(ty_V *v) { return v->n > 0; }",
+        "void stop(void) { }",
+        "uint32_t tyrt_irq_save(void) { return 0u; }",
+        "void tyrt_irq_restore(uint32_t state) { (void)state; }",
+    ];
+    let wrong = [
+        "double read(uint8_t ch, float gain) { return gain + (float)ch; }",
+        "float read(uint8_t ch, double gain) { return (float)gain + (float)ch; }",
+        "float read(uint8_t ch, int32_t gain) { return (float)gain + (float)ch; }",
+        "float read(uint8_t ch) { return (float)ch; }",
+        "float read(float gain, uint8_t ch) { return gain + (float)ch; }",
+        "bool write(ty_V v) { return v.n > 0; }",
+        "bool write(ty_W *v) { return v->n > 0; }",
+        "bool write(const ty_V *v) { return v->n > 0; }",
+        "int32_t write(ty_V *v) { return v->n; }",
+        "int32_t stop(void) { return 0; }",
+        "void stop(int32_t x) { (void)x; }",
+        "void tyrt_irq_save(void) { }",
+        "void tyrt_irq_restore(uint8_t state) { (void)state; }",
+    ];
+    let mut builds = vec![("cc", "-std=c11", "c.c")];
+    for tool in ["g++", "clang++"] {
+        if have(tool) {
+            builds.push((tool, "-std=c++11", "c.cpp"));
+        }
+    }
+    let compiles = |(tool, std, file): (&str, &str, &str), def: &str, check: bool| {
+        let on = if check { "#define TY_DECLARE_EXTERNS\n" } else { "" };
+        // the header may already have been included by another one
+        let text = format!("#include \"p.h\"\n{}#include \"p.h\"\nextern \"C\" {{\n{}\n}}\n", on, def);
+        let text = if file == "c.c" { text.replace("extern \"C\" {", "").replace("\n}\n", "\n") } else { text };
+        std::fs::write(dir.join(file), text).unwrap();
+        cc(&dir, &[&[tool, std, "-c", file, "-o", "c.o"], &STRICT[..]].concat())
+    };
+    for b in builds {
+        for def in right {
+            compiles(b, def, true).unwrap();
+        }
+        for def in wrong {
+            assert!(compiles(b, def, true).is_err(), "{} accepts {}", b.0, def);
+            compiles(b, def, false).unwrap();
         }
     }
     std::fs::remove_dir_all(&dir).ok();
