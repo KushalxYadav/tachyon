@@ -503,19 +503,11 @@ pub fn verify(prog: &Program, target: &Target, stack_size: Option<u64>, diags: &
             (None, Some(w)) => Ok(w),
             (why, _) => Err(why.unwrap_or_default()),
         };
-        let mut roots: Vec<(u8, f64, usize)> = prog.main.iter().map(|&m| (0, 0.0, m)).collect();
-        for (f, d) in prog.fns.iter().enumerate() {
-            if let Some(p) = d.attrs.isr_priority {
-                roots.push((2, p as f64, f));
-            } else if d.attrs.is_task {
-                roots.push((1, d.attrs.task_rate_hz.unwrap_or(0.0), f));
-            }
-        }
-        roots.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        let levels: Vec<Level> = roots
-            .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
+        let levels: Vec<Level> = prog
+            .contexts()
+            .chunk_by(|a, b| a.priority == b.priority)
             .map(|same| {
-                let all = same.iter().map(|r| Level { func: r.2, worst: depth(r.2) });
+                let all = same.iter().map(|r| Level { func: r.func, worst: depth(r.func) });
                 all.max_by_key(|l| l.worst.clone().unwrap_or(u64::MAX)).unwrap()
             })
             .collect();
@@ -559,12 +551,7 @@ impl ProgramStack {
             if i > 0 {
                 let _ = writeln!(out, "  {:<44} {:>6} B", "interrupt entry", self.entry);
             }
-            let f = &prog.fns[l.func];
-            let what = match (f.attrs.isr_priority, f.attrs.task_rate_hz) {
-                (Some(p), _) => format!("handler `{}` (priority {})", f.name, p),
-                (_, Some(hz)) if f.attrs.is_task => format!("task `{}` ({} Hz)", f.name, hz),
-                _ => format!("`{}`", f.name),
-            };
+            let what = prog.describe_context(l.func);
             let _ = match &l.worst {
                 Ok(w) => writeln!(out, "  {:<44} {:>6} B", what, w),
                 Err(why) => writeln!(out, "  {:<44} unknown: {}", what, why),

@@ -1,5 +1,5 @@
 //! Worst-case execution time (WCET) estimation, `@wcet_max` budgets (E4301)
-//! and task-set schedulability (E4302).
+//! and response times (E4302).
 //!
 //! The estimate is an *abstract cycle count* from a documented per-target
 //! cost table (SPEC.md §7.3), computed over the structured HIR:
@@ -19,6 +19,7 @@ use std::fmt::Write as _;
 use crate::ast::{BinOp, UnOp};
 use crate::diag::{Diagnostic, Diags, Span};
 use crate::hir::*;
+use crate::realtime::CallSite;
 
 /// Abstract cycle costs of the operations the C back end emits.
 #[derive(Clone, Debug)]
@@ -58,6 +59,8 @@ pub struct CostModel {
     pub word: u64,
     pub loop_overhead: u64,
     pub critical: u64,
+    /// Taking an interrupt and returning from it.
+    pub interrupt: u64,
 }
 
 impl CostModel {
@@ -98,6 +101,8 @@ impl CostModel {
         word: 4,
         loop_overhead: 3,
         critical: 6,
+        // 29 + 27 cycles with floating-point registers
+        interrupt: 60,
     };
 
     /// A generic out-of-order 64-bit host with worst-case branch mispredicts.
@@ -133,6 +138,7 @@ impl CostModel {
         word: 8,
         loop_overhead: 2,
         critical: 30,
+        interrupt: 200,
     };
 
     pub fn for_target(t: &Target) -> CostModel {
@@ -192,12 +198,50 @@ pub struct FnWcet {
     pub calls: BTreeMap<usize, u64>,
     /// Why the estimate is unbounded (first cause found).
     pub unbounded: Option<(Span, String)>,
+    /// The longest `critical` section in the function's own code.
+    pub masked: Option<Masked>,
+}
+
+/// A `critical` section, which holds up everything else.
+#[derive(Clone, Debug)]
+pub struct Masked {
+    pub span: Span,
+    /// Worst case, including callees, or why there is none.
+    pub cycles: Result<u64, (Span, String)>,
+}
+
+impl Masked {
+    fn longer(a: Option<Masked>, b: Option<Masked>) -> Option<Masked> {
+        let key = |m: &Option<Masked>| m.as_ref().map(|m| m.cycles.clone().unwrap_or(u64::MAX));
+        if key(&b) > key(&a) {
+            b
+        } else {
+            a
+        }
+    }
+}
+
+/// Worst-case response of a task or handler.
+#[derive(Clone, Debug)]
+pub struct Response {
+    pub func: usize,
+    /// Cycles between two starts, which is also the deadline.
+    pub period: f64,
+    /// Cycles from the start being due to the end. If this is above `period`
+    /// the deadline is missed, and the true worst case may be longer.
+    pub cycles: u64,
+    /// The longest lower-priority critical section: cycles, and where.
+    pub blocked: Option<(u64, usize)>,
+    /// Higher or equal priority: function, times it runs, cycles in total.
+    pub preempted: Vec<(usize, u64, u64)>,
 }
 
 pub struct WcetAnalysis {
     pub model: CostModel,
     pub fns: Vec<FnWcet>,
     pub cpu_mhz: Option<f64>,
+    /// With a clock: one per task and rated handler, highest priority first.
+    pub responses: Vec<Response>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -225,6 +269,9 @@ struct Walk<'e, 'a> {
     mult: u64,
     calls: BTreeMap<usize, u64>,
     unbounded: Option<(Span, String)>,
+    masked: Option<Masked>,
+    /// Inside a `critical` section.
+    critical: bool,
 }
 
 impl<'e, 'a> Walk<'e, 'a> {
@@ -486,7 +533,13 @@ impl<'e, 'a> Walk<'e, 'a> {
             let sc = match s {
                 Stmt::Let(_, e) => add(self.value(e), Some(m.store)),
                 Stmt::Expr(e) => self.expr(e),
-                Stmt::While { span, .. } => self.unbounded(*span, "`while` loop has no compile-time iteration bound"),
+                // the body can still contain critical sections
+                Stmt::While { cond, body, span } => {
+                    self.unbounded(*span, "`while` loop has no compile-time iteration bound");
+                    self.expr(cond);
+                    self.block(body);
+                    None
+                }
                 Stmt::For { start, end, body, const_bounds, span, .. } => {
                     let se = add(self.expr(start), self.expr(end));
                     match const_bounds {
@@ -498,7 +551,11 @@ impl<'e, 'a> Walk<'e, 'a> {
                             self.mult = saved;
                             add(se, add(mul(add(bc, Some(m.loop_overhead)), n), Some(2 * m.int_op)))
                         }
-                        None => self.unbounded(*span, "`for` loop bounds are not compile-time constants"),
+                        None => {
+                            self.unbounded(*span, "`for` loop bounds are not compile-time constants");
+                            self.block(body);
+                            None
+                        }
                     }
                 }
                 Stmt::Loop { max: Some(n), body, .. } => {
@@ -508,8 +565,23 @@ impl<'e, 'a> Walk<'e, 'a> {
                     self.mult = saved;
                     add(mul(add(bc, Some(m.loop_overhead)), *n), Some(2 * m.int_op))
                 }
-                Stmt::Loop { max: None, span, .. } => self.unbounded(*span, "unbounded `loop`"),
-                Stmt::Critical { body, .. } => add(self.block(body), Some(m.critical)),
+                Stmt::Loop { max: None, body, span } => {
+                    self.unbounded(*span, "unbounded `loop`");
+                    self.block(body);
+                    None
+                }
+                Stmt::Critical { body, .. } if self.critical => add(self.block(body), Some(m.critical)),
+                Stmt::Critical { body, span } => {
+                    let before = self.unbounded.take();
+                    self.critical = true;
+                    let cost = add(self.block(body), Some(m.critical));
+                    self.critical = false;
+                    let cause = self.unbounded.take();
+                    let cycles = cost.ok_or_else(|| cause.clone().unwrap_or((*span, "recursion".into())));
+                    self.masked = Masked::longer(self.masked.take(), Some(Masked { span: *span, cycles }));
+                    self.unbounded = before.or(cause);
+                    cost
+                }
             };
             c = add(c, sc);
         }
@@ -540,7 +612,7 @@ impl<'a> Est<'a> {
             return c;
         }
         self.state[fid] = State::Busy;
-        let (cycles, own, calls, unbounded) = match &f.body {
+        let (cycles, own, calls, unbounded, masked) = match &f.body {
             Some(b) => {
                 let mut w = Walk {
                     est: self,
@@ -550,9 +622,11 @@ impl<'a> Est<'a> {
                     mult: 1,
                     calls: BTreeMap::new(),
                     unbounded: None,
+                    masked: None,
+                    critical: false,
                 };
                 let cycles = w.block(b);
-                let (calls, unbounded) = (std::mem::take(&mut w.calls), w.unbounded.take());
+                let (calls, unbounded, masked) = (std::mem::take(&mut w.calls), w.unbounded.take(), w.masked.take());
                 let mut w2 = Walk {
                     est: self,
                     callees: false,
@@ -561,20 +635,28 @@ impl<'a> Est<'a> {
                     mult: 1,
                     calls: BTreeMap::new(),
                     unbounded: None,
+                    masked: None,
+                    critical: false,
                 };
                 let own = w2.block(b);
-                (cycles, own, calls, unbounded)
+                (cycles, own, calls, unbounded, masked)
             }
-            None => (Some(0), Some(0), BTreeMap::new(), None),
+            None => (Some(0), Some(0), BTreeMap::new(), None, None),
         };
         let entry = add(cycles, Some(self.m.call));
-        self.out[fid] = FnWcet { cycles: entry, own: add(own, Some(self.m.call)), calls, unbounded };
+        self.out[fid] = FnWcet { cycles: entry, own: add(own, Some(self.m.call)), calls, unbounded, masked };
         self.state[fid] = State::Done;
         entry
     }
 }
 
-pub fn analyze(prog: &Program, target: &Target, cpu_mhz: Option<f64>, diags: &mut Diags) -> WcetAnalysis {
+pub fn analyze(
+    prog: &Program,
+    target: &Target,
+    calls: &[Vec<CallSite>],
+    cpu_mhz: Option<f64>,
+    diags: &mut Diags,
+) -> WcetAnalysis {
     let n = prog.fns.len();
     let mut est = Est {
         prog,
@@ -586,7 +668,7 @@ pub fn analyze(prog: &Program, target: &Target, cpu_mhz: Option<f64>, diags: &mu
     for fid in 0..n {
         est.wcet(fid);
     }
-    let wa = WcetAnalysis { model: est.m.clone(), fns: est.out, cpu_mhz };
+    let mut wa = WcetAnalysis { model: est.m.clone(), fns: est.out, cpu_mhz, responses: Vec::new() };
 
     // E4301: @wcet_max budgets
     for (fid, f) in prog.fns.iter().enumerate() {
@@ -636,69 +718,203 @@ pub fn analyze(prog: &Program, target: &Target, cpu_mhz: Option<f64>, diags: &mu
         }
     }
 
-    // E4302: rate-monotonic task set utilization
     if let Some(mhz) = cpu_mhz {
-        let hz = mhz * 1e6;
-        let tasks: Vec<usize> = (0..prog.fns.len()).filter(|&i| prog.fns[i].attrs.is_task).collect();
-        let mut total = 0.0;
-        let mut lines = Vec::new();
-        let mut known = true;
-        for &t in &tasks {
-            let f = &prog.fns[t];
-            let rate = f.attrs.task_rate_hz.unwrap_or(0.0);
-            match wa.fns[t].cycles {
-                Some(c) => {
-                    let u = c as f64 * rate / hz;
-                    total += u;
-                    lines.push(format!(
-                        "  {:<24} {:>8} cycles every {:.1} us = {:.2}%",
-                        f.name,
-                        c,
-                        1e6 / rate,
-                        u * 100.0
-                    ));
-                }
-                None => {
-                    known = false;
-                    let mut d = Diagnostic::error(
-                        "E4302",
-                        f.name_span,
-                        format!("cannot bound the CPU load of task `{}`", f.name),
-                    );
-                    if let Some((sp, why)) = &wa.fns[t].unbounded {
-                        d = d.secondary(*sp, why.clone());
-                    }
-                    diags.push(d.help("declare `@wcet_max(N)` on the externs it calls"));
-                }
-            }
-        }
-        if known && total > 1.0 {
-            let f = &prog.fns[tasks[0]];
-            diags.push(
-                Diagnostic::error(
-                    "E4302",
-                    f.name_span,
-                    format!(
-                        "task set is not schedulable: total utilization {:.1}% > 100% at {} MHz",
-                        total * 100.0,
-                        mhz
-                    ),
-                )
-                .note(format!("per-task load (cost model `{}`):\n{}", wa.model.name, lines.join("\n")))
-                .help("lower task rates, shorten the worst-case paths, or use a faster clock"),
-            );
-        }
+        wa.responses = schedule(prog, &wa, calls, mhz * 1e6, diags);
     }
     wa
 }
 
-/// Liu & Layland rate-monotonic utilization bound for `n` tasks.
-pub fn rms_bound(n: usize) -> f64 {
-    if n == 0 {
-        return 1.0;
+/// Runs of something with this `period` that can start in `time` cycles. The
+/// margin keeps rounding from losing one.
+fn starts(time: u64, period: f64) -> u64 {
+    (time as f64 / period * (1.0 + 1e-12)).ceil() as u64
+}
+
+/// E4302: every task and rated handler must end before it is due again.
+///
+/// This is the classic response-time analysis. A context waits for the longest
+/// `critical` section of lower priority, which may just have begun, and for
+/// everything of higher priority. Contexts of equal priority do not preempt
+/// each other, but either may go first, so they count like higher ones. If the
+/// result is within the period, then all this work is done before the next
+/// start, so no earlier run is left to wait for.
+fn schedule(prog: &Program, wa: &WcetAnalysis, calls: &[Vec<CallSite>], hz: f64, diags: &mut Diags) -> Vec<Response> {
+    let contexts = prog.contexts();
+    if contexts.iter().all(|c| c.rate_hz.is_none()) {
+        return Vec::new();
     }
-    let n = n as f64;
-    n * (2f64.powf(1.0 / n) - 1.0)
+    let mut ok = true;
+    let mut unbounded = |sp: Span, msg: String, why: &Option<(Span, String)>, help: &str| {
+        ok = false;
+        let mut d = Diagnostic::error("E4302", sp, msg);
+        if let Some((sp, why)) = why {
+            d = d.secondary(*sp, why.clone());
+        }
+        diags.push(d.help(help));
+    };
+
+    // cycles per run, with the interrupt that starts it
+    let mut cost = vec![0u64; prog.fns.len()];
+    for c in contexts.iter().filter(|c| c.rate_hz.is_some()) {
+        let (f, w) = (&prog.fns[c.func], &wa.fns[c.func]);
+        match w.cycles {
+            Some(n) => cost[c.func] = n.saturating_add(wa.model.interrupt),
+            None => {
+                let what = if f.attrs.is_task { "task" } else { "interrupt handler" };
+                let msg = format!("cannot bound the CPU load of {} `{}`", what, f.name);
+                unbounded(f.name_span, msg, &w.unbounded, "declare `@wcet_max(N)` on the externs it calls");
+            }
+        }
+    }
+
+    // the longest critical section of each context, and where it is
+    let reach = |roots: &[usize]| {
+        let mut seen = vec![false; prog.fns.len()];
+        let mut todo = roots.to_vec();
+        while let Some(f) = todo.pop() {
+            if !std::mem::replace(&mut seen[f], true) {
+                todo.extend(calls[f].iter().map(|c| c.callee));
+            }
+        }
+        seen
+    };
+    let longest = |seen: &[bool]| -> Option<(Masked, usize)> {
+        let all = (0..seen.len()).filter(|&f| seen[f]).filter_map(|f| Some((wa.fns[f].masked.clone()?, f)));
+        all.max_by_key(|(m, _)| m.cycles.clone().unwrap_or(u64::MAX))
+    };
+    let mut masked: Vec<((u8, f64), Masked, usize)> = Vec::new();
+    for c in &contexts {
+        masked.extend(longest(&reach(&[c.func])).map(|(m, f)| (c.priority, m, f)));
+    }
+    // what no context reaches can only be called from C, at worst in the background
+    let covered = reach(&contexts.iter().map(|c| c.func).collect::<Vec<_>>());
+    let rest: Vec<bool> = covered.iter().map(|c| !c).collect();
+    masked.extend(longest(&rest).map(|(m, f)| ((0, 0.0), m, f)));
+    let top = contexts.iter().filter(|c| c.rate_hz.is_some()).map(|c| c.priority).next_back().unwrap();
+    let mut seen = Vec::new();
+    for (p, m, f) in &masked {
+        if let (Err(why), true) = (&m.cycles, *p < top && !seen.contains(&m.span)) {
+            seen.push(m.span);
+            let msg = format!("cannot bound how long `{}` masks interrupts", prog.fns[*f].name);
+            let why = Some(why.clone()).filter(|w| w.0 != m.span);
+            unbounded(
+                m.span,
+                msg,
+                &why,
+                "keep `critical` sections short: no unbounded loops, printing or unknown externs",
+            );
+        }
+    }
+    if !ok {
+        return Vec::new();
+    }
+
+    for c in contexts.iter().filter(|c| c.priority.0 == 2 && c.rate_hz.is_none()) {
+        let f = &prog.fns[c.func];
+        diags.push(
+            Diagnostic::warning(
+                "E4303",
+                f.name_span,
+                format!("interrupt handler `{}` is left out of the timing proof", f.name),
+            )
+            .help("say how often the interrupt can come, e.g. `@isr(priority = 3, rate = 1[kHz])`"),
+        );
+    }
+
+    let load: f64 = contexts.iter().filter_map(|c| Some(cost[c.func] as f64 * c.rate_hz? / hz)).sum();
+    let mut out = Vec::new();
+    for c in contexts.iter().rev() {
+        let Some(rate) = c.rate_hz else { continue };
+        let period = hz / rate;
+        let lower = masked.iter().filter(|(p, ..)| *p < c.priority);
+        let blocked = lower.filter_map(|(_, m, f)| Some((*m.cycles.as_ref().ok()?, *f))).max_by_key(|b| b.0);
+        let fixed = cost[c.func].saturating_add(blocked.map_or(0, |b| b.0));
+        let others: Vec<(usize, f64)> = contexts
+            .iter()
+            .filter(|o| o.func != c.func && o.priority >= c.priority)
+            .filter_map(|o| Some((o.func, hz / o.rate_hz?)))
+            .collect();
+        let mut time = fixed;
+        let preempted = loop {
+            let runs: Vec<(usize, u64, u64)> = others
+                .iter()
+                .map(|&(f, p)| {
+                    let n = starts(time, p).max(1);
+                    (f, n, n.saturating_mul(cost[f]))
+                })
+                .collect();
+            let next = runs.iter().fold(fixed, |t, r| t.saturating_add(r.2));
+            if next == time || time as f64 > period {
+                break runs;
+            }
+            time = next;
+        };
+        out.push(Response { func: c.func, period, cycles: time, blocked, preempted });
+    }
+
+    if load > 1.0 {
+        let f = &prog.fns[out[0].func];
+        let lines: Vec<String> = out
+            .iter()
+            .map(|r| {
+                format!(
+                    "  {:<40} {:>9} cycles every {:>10} = {:.2}%",
+                    prog.describe_context(r.func),
+                    cost[r.func],
+                    duration(r.period / hz),
+                    cost[r.func] as f64 / r.period * 100.0
+                )
+            })
+            .collect();
+        diags.push(
+            Diagnostic::error(
+                "E4302",
+                f.name_span,
+                format!("not schedulable: tasks and handlers need {:.1}% of the CPU at {} MHz", load * 100.0, hz / 1e6),
+            )
+            .note(format!("load (cost model `{}`):\n{}", wa.model.name, lines.join("\n")))
+            .help("lower the rates, shorten the worst-case paths, or use a faster clock"),
+        );
+        return out;
+    }
+    for r in out.iter().filter(|r| r.cycles as f64 > r.period) {
+        let f = &prog.fns[r.func];
+        let mut note = String::from("in the worst case, by then it has waited for:\n");
+        let mut line = |what: String, cycles: u64| {
+            let _ = writeln!(note, "  {:<52} {:>10}", what, duration(cycles as f64 / hz));
+        };
+        if let Some((n, g)) = r.blocked {
+            line(format!("a `critical` section in `{}`", prog.fns[g].name), n);
+        }
+        for (g, n, total) in &r.preempted {
+            line(format!("{} run{} of {}", n, if *n == 1 { "" } else { "s" }, prog.describe_context(*g)), *total);
+        }
+        line("its own code".into(), cost[r.func]);
+        diags.push(
+            Diagnostic::error(
+                "E4302",
+                f.name_span,
+                format!(
+                    "`{}` can miss its deadline: it is due again after {}, but may take {} or more at {} MHz",
+                    f.name,
+                    duration(r.period / hz),
+                    duration(r.cycles as f64 / hz),
+                    hz / 1e6
+                ),
+            )
+            .note(note.trim_end().to_string())
+            .help("shorten what it waits for, lower a rate, or use a faster clock"),
+        );
+    }
+    out
+}
+
+fn duration(seconds: f64) -> String {
+    if seconds < 1e-3 {
+        format!("{:.2} us", seconds * 1e6)
+    } else {
+        format!("{:.2} ms", seconds * 1e3)
+    }
 }
 
 /// Human-readable table for `tyc check --wcet-report`.
@@ -713,7 +929,6 @@ pub fn report(prog: &Program, wa: &WcetAnalysis) -> String {
     let w = prog.fns.iter().map(|f| f.name.len()).max().unwrap_or(0).max(24);
     let _ = writeln!(out, "{:<w$} {:>12} {:>10} {:>10} {:>9}", "function", "worst case", "budget", "time", "load");
     let mut total = 0.0;
-    let mut ntasks = 0;
     for (fid, f) in prog.fns.iter().enumerate() {
         if f.is_extern || !f.attrs.realtime {
             continue;
@@ -724,11 +939,10 @@ pub fn report(prog: &Program, wa: &WcetAnalysis) -> String {
         let (time, load) = match (wa.cpu_mhz, e.cycles) {
             (Some(mhz), Some(c)) => {
                 let us = c as f64 / mhz;
-                let load = match f.attrs.task_rate_hz {
-                    Some(rate) if f.attrs.is_task => {
-                        let u = us * rate / 1e6;
+                let load = match f.attrs.task_rate_hz.or(f.attrs.isr_rate_hz) {
+                    Some(rate) => {
+                        let u = (c + wa.model.interrupt) as f64 / mhz * rate / 1e6;
                         total += u;
-                        ntasks += 1;
                         format!("{:.2}%", u * 100.0)
                     }
                     _ => "-".into(),
@@ -739,23 +953,22 @@ pub fn report(prog: &Program, wa: &WcetAnalysis) -> String {
         };
         let _ = writeln!(out, "{:<w$} {:>12} {:>10} {:>10} {:>9}", f.name, cyc, budget, time, load);
     }
-    if wa.cpu_mhz.is_some() && ntasks > 0 {
-        let bound = rms_bound(ntasks);
-        let _ = writeln!(
-            out,
-            "task utilization {:.2}% (rate-monotonic Liu-Layland bound for {} task{}: {:.2}%{})",
-            total * 100.0,
-            ntasks,
-            if ntasks == 1 { "" } else { "s" },
-            bound * 100.0,
-            if total <= bound {
-                ": schedulable"
-            } else if total <= 1.0 {
-                ": above the bound, needs exact response-time analysis"
-            } else {
-                ": overloaded"
-            }
-        );
+    if let (Some(mhz), false) = (wa.cpu_mhz, wa.responses.is_empty()) {
+        let _ = writeln!(out, "worst-case response, from being due to being done");
+        let _ = writeln!(out, "  {:<44} {:>12} {:>12}  longest wait for `critical`", "", "due every", "done within");
+        let us = |cycles: f64| duration(cycles / mhz / 1e6);
+        for r in &wa.responses {
+            let blocked = r.blocked.map(|(n, f)| format!("{} in `{}`", us(n as f64), prog.fns[f].name));
+            let _ = writeln!(
+                out,
+                "  {:<44} {:>12} {:>12}  {}",
+                prog.describe_context(r.func),
+                us(r.period),
+                us(r.cycles as f64),
+                blocked.unwrap_or_else(|| "-".into())
+            );
+        }
+        let _ = writeln!(out, "total load {:.2}%", total * 100.0);
     }
     out
 }

@@ -1736,6 +1736,33 @@ impl<'a> Checker<'a> {
         Some(bits)
     }
 
+    /// The constant frequency of a `rate = ..` argument, in Hz.
+    fn rate(&mut self, rate: &ast::Expr, what: &str) -> Option<f64> {
+        let saved = std::mem::take(&mut self.fx);
+        self.fx.in_const = true;
+        let mut e = self.expr(rate, None);
+        self.finish(&mut e);
+        self.fx = saved;
+        let val = match self.const_eval(&e) {
+            Some(ConstVal::Float(f)) => Some(f),
+            Some(ConstVal::Int(i)) => Some(i as f64),
+            _ => None,
+        };
+        match (&e.ty, val) {
+            (Type::Num(_, u), Some(v)) if u.is_frequency() && v > 0.0 => return Some(v * u.scale.to_f64()),
+            (Type::Num(_, u), Some(_)) if !u.is_frequency() => {
+                let msg = format!("{} rate must be a frequency, found `{}`", what, self.ts(&e.ty));
+                self.err(Diagnostic::error("E4006", rate.span, msg).help("use `Hz` or `kHz`, e.g. `rate = 400[Hz]`"));
+            }
+            (Type::Error, _) => {}
+            _ => {
+                let msg = format!("{} rate must be a positive compile-time constant frequency", what);
+                self.err(Diagnostic::error("E4006", rate.span, msg));
+            }
+        }
+        None
+    }
+
     fn fn_attrs(&mut self, attrs: &[ast::Attr], is_extern: bool) -> FnAttrs {
         let mut out = FnAttrs::default();
         let mut seen: Vec<String> = Vec::new();
@@ -1796,19 +1823,24 @@ impl<'a> Checker<'a> {
                         self.err(Diagnostic::error("E0102", a.span, "`@isr` cannot be applied to extern functions"));
                         continue;
                     }
-                    let prio = match a.args.as_slice() {
-                        [ast::AttrArg { key: Some(k), value }] if k.name == "priority" => match &value.kind {
-                            ast::ExprKind::Int(v, None) if (1..=255).contains(v) => Some(*v as u32),
-                            _ => None,
-                        },
-                        _ => None,
+                    let get = |name: &str| {
+                        let mut found = a.args.iter().filter(|x| x.key.as_ref().is_some_and(|k| k.name == name));
+                        found.next().map(|x| &x.value)
                     };
-                    match prio {
-                        Some(p) => out.isr_priority = Some(p),
-                        None => self.err(
+                    let (prio, rate) = (get("priority"), get("rate"));
+                    let known = usize::from(prio.is_some()) + usize::from(rate.is_some());
+                    match prio.map(|v| &v.kind) {
+                        Some(ast::ExprKind::Int(v, None)) if (1..=255).contains(v) && a.args.len() == known => {
+                            out.isr_priority = Some(*v as u32)
+                        }
+                        _ => self.err(
                             Diagnostic::error("E4006", a.span, "`@isr` requires `priority = N` with N in 1..=255")
-                                .help("higher numbers preempt lower ones, e.g. `@isr(priority = 3)`"),
+                                .help("higher numbers preempt lower ones, e.g. `@isr(priority = 3)`")
+                                .help("`rate = X[Hz]` can say how often the interrupt comes at most"),
                         ),
+                    }
+                    if let Some(rate) = rate {
+                        out.isr_rate_hz = self.rate(rate, "interrupt");
                     }
                     out.realtime = true;
                 }
@@ -1830,35 +1862,7 @@ impl<'a> Checker<'a> {
                         );
                         continue;
                     };
-                    let saved = std::mem::take(&mut self.fx);
-                    self.fx.in_const = true;
-                    let mut e = self.expr(rate, None);
-                    self.finish(&mut e);
-                    self.fx = saved;
-                    let val = match self.const_eval(&e) {
-                        Some(ConstVal::Float(f)) => Some(f),
-                        Some(ConstVal::Int(i)) => Some(i as f64),
-                        _ => None,
-                    };
-                    match (&e.ty, val) {
-                        (Type::Num(_, u), Some(v)) if u.is_frequency() && v > 0.0 => {
-                            out.task_rate_hz = Some(v * u.scale.to_f64());
-                        }
-                        (Type::Num(_, u), Some(_)) if !u.is_frequency() => self.err(
-                            Diagnostic::error(
-                                "E4006",
-                                rate.span,
-                                format!("task rate must be a frequency, found `{}`", self.ts(&e.ty)),
-                            )
-                            .help("use `Hz` or `kHz`, e.g. `rate = 400[Hz]`"),
-                        ),
-                        (Type::Error, _) => {}
-                        _ => self.err(Diagnostic::error(
-                            "E4006",
-                            rate.span,
-                            "task rate must be a positive compile-time constant frequency",
-                        )),
-                    }
+                    out.task_rate_hz = self.rate(rate, "task");
                 }
                 _ => {
                     let mut d = Diagnostic::error("E0102", a.name.span, format!("unknown attribute `@{}`", n));

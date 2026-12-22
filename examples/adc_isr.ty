@@ -11,7 +11,7 @@ static mut TICKS: i32 = 0;
 extern "C" fn sim_irq(times: i32);
 extern "C" fn sim_task();
 
-@isr(priority = 3)
+@isr(priority = 3, rate = 1[kHz]) // at most this often
 fn adc_isr() {
     // highest-priority accessor: no masking needed here
     if SAMPLES.is_full() { OVERRUNS = OVERRUNS + 1; }

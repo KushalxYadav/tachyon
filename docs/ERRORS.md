@@ -261,4 +261,8 @@ The worst-case execution time of a `@wcet_max(N)` function, under the target's a
 
 ### E4302 — task set not schedulable
 
-With `--cpu-mhz`, every `@task`'s worst case is divided by its period. A total above 100% cannot be scheduled; a task whose worst case cannot be bounded is rejected too. The report also shows the rate-monotonic Liu-Layland bound.
+With `--cpu-mhz`, every `@task`, and every `@isr` with a `rate`, must be done before it is due again. Its worst case counts everything that can preempt it and the longest `critical` section of lower priority. Also reported if one of these has no bound, or if the total load is above 100%.
+
+### E4303 — interrupt left out of the timing proof
+
+A warning. With `--cpu-mhz`, an `@isr` without a `rate` is assumed never to come. Say how often it can come at most: `@isr(priority = 3, rate = 1[kHz])`.

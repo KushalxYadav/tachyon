@@ -200,7 +200,7 @@ only through transitions; `match` must be exhaustive (`E4104`).
 
 Every function with bounded control flow gets a worst-case cycle estimate
 from a documented cost model (Cortex-M4F-like by default). `@wcet_max(N)`
-turns it into a checked budget, and `--cpu-mhz` checks that the tasks fit:
+turns it into a checked budget:
 
 ```
 error[E4301]: execution time budget exceeded: worst case 3611 cycles > @wcet_max(3000)
@@ -223,6 +223,26 @@ error[E4301]: execution time budget exceeded: worst case 3611 cycles > @wcet_max
 
 ```bash
 ./target/release/tyc check examples/drone/main.ty --wcet-report --cpu-mhz 168
+```
+
+With a clock, `tyc` also proves that every task and interrupt handler is done
+before it is due again, even if everything that can get in its way does so at
+the worst moment: tasks and handlers of higher or equal priority, and
+`critical` sections of lower priority. Interrupts say how often they come at
+most, e.g. `@isr(priority = 3, rate = 8[kHz])`. Here the CPU load is below 3%,
+and a deadline can still be missed:
+
+```
+error[E4302]: `adc` can miss its deadline: it is due again after 125.00 us, but may take 181.51 us or more at 168 MHz
+ --> rt.ty:4:38
+  |
+4 | @isr(priority = 3, rate = 8[kHz]) fn adc() { SUM = SUM + adc_read(); }
+  |                                      ^^^
+  |
+  = note: in the worst case, by then it has waited for:
+            a `critical` section in `telemetry`                   178.64 us
+            its own code                                            2.86 us
+  = help: shorten what it waits for, lower a rate, or use a faster clock
 ```
 
 ## Interrupts and shared state
@@ -392,6 +412,10 @@ cargo test
   and handlers nest. No update of shared data may be lost or seen half done, the
   stack must stay within the bound for the whole program, and the same programs
   must corrupt data once masking is off. `INTERRUPT_CASES=N`.
+* **Deadlines** (`tests/timing.rs`): random tasks and handlers run on the
+  emulated Cortex-M4F, each started by a timer of its own. No measured response
+  may exceed the proven one, and many programs that the proof refuses must
+  really miss a deadline. `TIMING_CASES=N`.
 * **Stack and time bounds on target** (`tests/target.rs`): random programs run
   on an emulated Cortex-M4F; the deepest stack write and the instructions
   executed must stay within the proven bounds. Stack depth is also measured on
@@ -418,7 +442,7 @@ toolchain. Known limits, by design or not yet done:
 * Shared state is `static mut` with interrupt masking as the only lock, on a
   single core (SPEC §7.2). Hardware access is via `extern "C"`.
 * Execution time is estimated with an abstract per-target cycle model (no
-  caches, wait states or preemption): budgets are design-time checks, not a
+  caches or wait states): budgets and deadlines are design-time checks, not a
   certified WCET (SPEC §7.3).
 * The stack frame model is an abstract, conservative model (cross-checked
   against `-fstack-usage` on the host); certify target binaries with the

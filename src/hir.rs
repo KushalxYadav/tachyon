@@ -271,9 +271,50 @@ pub struct FnAttrs {
     pub is_task: bool,
     /// `@isr(priority = N)`: an interrupt handler at priority `N` (higher preempts lower).
     pub isr_priority: Option<u32>,
+    /// `@isr(.., rate = X)`: the interrupt comes at most this often.
+    pub isr_rate_hz: Option<f64>,
     /// `@wcet_max(N)`: fn — verified worst-case execution time budget in
     /// cycles; extern — its declared worst case.
     pub wcet_max: Option<(u64, Span)>,
+}
+
+/// Code that something other than Tachyon code starts: `main`, a task or an
+/// interrupt handler. Those of equal `priority` do not preempt each other.
+#[derive(Clone, Copy, Debug)]
+pub struct Context {
+    pub func: usize,
+    /// 0 = `main`, 1 = task, 2 = handler; then the rate or priority number.
+    pub priority: (u8, f64),
+    /// How often it runs, at most, if known.
+    pub rate_hz: Option<f64>,
+}
+
+impl Program {
+    /// `main` and every task and handler, lowest priority first.
+    pub fn contexts(&self) -> Vec<Context> {
+        let mut out: Vec<Context> =
+            self.main.iter().map(|&func| Context { func, priority: (0, 0.0), rate_hz: None }).collect();
+        for (func, d) in self.fns.iter().enumerate() {
+            if let Some(p) = d.attrs.isr_priority {
+                out.push(Context { func, priority: (2, p as f64), rate_hz: d.attrs.isr_rate_hz });
+            } else if d.attrs.is_task {
+                let rate = d.attrs.task_rate_hz;
+                out.push(Context { func, priority: (1, rate.unwrap_or(0.0)), rate_hz: rate });
+            }
+        }
+        out.sort_by(|a, b| a.priority.0.cmp(&b.priority.0).then(a.priority.1.total_cmp(&b.priority.1)));
+        out
+    }
+
+    /// `` task `f` (100 Hz) ``
+    pub fn describe_context(&self, func: usize) -> String {
+        let f = &self.fns[func];
+        match (f.attrs.isr_priority, f.attrs.task_rate_hz) {
+            (Some(p), _) => format!("handler `{}` (priority {})", f.name, p),
+            (_, Some(hz)) if f.attrs.is_task => format!("task `{}` ({} Hz)", f.name, hz),
+            _ => format!("`{}`", f.name),
+        }
+    }
 }
 
 /// `static mut` global state.

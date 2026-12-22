@@ -197,9 +197,13 @@ catalog! {
          (`while`/unbounded `loop`, recursion, `print`, or an extern without `@wcet_max`).\n\
          The diagnostic breaks the worst case down into own code and callees.",
     "E4302" => "task set not schedulable":
-        "With `--cpu-mhz`, every `@task`'s worst case is divided by its period. A total above\n\
-         100% cannot be scheduled; a task whose worst case cannot be bounded is rejected too.\n\
-         The report also shows the rate-monotonic Liu-Layland bound.",
+        "With `--cpu-mhz`, every `@task`, and every `@isr` with a `rate`, must be done before it\n\
+         is due again. Its worst case counts everything that can preempt it and the longest\n\
+         `critical` section of lower priority. Also reported if one of these has no bound, or\n\
+         if the total load is above 100%.",
+    "E4303" => "interrupt left out of the timing proof":
+        "A warning. With `--cpu-mhz`, an `@isr` without a `rate` is assumed never to come. Say how\n\
+         often it can come at most: `@isr(priority = 3, rate = 1[kHz])`."
 }
 
 /// The catalog rendered as Markdown (the source of `docs/ERRORS.md`).
