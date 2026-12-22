@@ -86,6 +86,12 @@ const SNIPPETS: &[&str] = &[
     ": Num[1]",
     "[U]",
     "Array<T, N>",
+    "Self",
+    "Self::",
+    ": C",
+    " + C",
+    "trait C<[U]> { fn c(self) -> f32[U]; }",
+    "impl C for S",
 ];
 
 /// Put a copy of one token of the program in the place of another. Unlike a
@@ -165,6 +171,32 @@ fn random_edits_never_panic() {
                 }
             }
             run(&name, &s);
+        }
+    }
+}
+
+/// A generic item that is accepted has no error of type in some instance: only
+/// what depends on sizes and on the number type may turn up there.
+#[test]
+fn instances_have_no_type_errors() {
+    let iters: usize = std::env::var("FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    let allowed = ["E0003", "E2006", "E2007", "E2012", "E2020", "E3004", "E3005"];
+    let mut rng = Lcg(0x3c1f_77a1);
+    for (name, src) in sources() {
+        if !["generic", "traits", "sensors"].iter().any(|x| name.contains(x)) {
+            continue;
+        }
+        for _ in 0..iters {
+            let mut s = src.clone();
+            move_token(&mut s, &mut rng);
+            let a = analyze("fuzz.ty", &s, &Options::default());
+            if a.diags.items.iter().any(|d| !d.in_instance) {
+                continue;
+            }
+            for d in &a.diags.items {
+                let ok = d.code.starts_with("E4") || allowed.contains(&d.code);
+                assert!(ok, "only an instance of a mutant of {} is refused:\n{}\n{}", name, a.file.render(d), s);
+            }
         }
     }
 }
@@ -250,41 +282,42 @@ fn deep_nesting_is_bounded() {
 fn module_mutations_never_panic() {
     use std::collections::HashMap;
     use tachyon::driver::{analyze_with, Loader};
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/drone");
-    let mut files: HashMap<String, String> = HashMap::new();
-    for rel in ["control/pid.ty", "flight/vehicle.ty"] {
-        files.insert(rel.to_string(), std::fs::read_to_string(root.join(rel)).unwrap());
-    }
-    let main = std::fs::read_to_string(root.join("main.ty")).unwrap();
+    let iters: usize = std::env::var("FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     let mut rng = Lcg(0x0dd_c0de);
-    let targets: Vec<Option<String>> = vec![None, Some("control/pid.ty".into()), Some("flight/vehicle.ty".into())];
-    for target in targets {
-        for _ in 0..60 {
-            let original = match &target {
-                None => main.clone(),
-                Some(rel) => files[rel].clone(),
-            };
-            let mut s = original;
-            let pos = char_boundary(&s, (rng.next() as usize) % s.len());
-            let end = char_boundary(&s, pos + 1 + (rng.next() as usize) % 6);
-            let snip = SNIPPETS[(rng.next() as usize) % SNIPPETS.len()];
-            s.replace_range(pos..end, snip);
-            let (root_src, map) = match &target {
-                None => (s.clone(), files.clone()),
-                Some(rel) => {
-                    let mut m = files.clone();
-                    m.insert(rel.clone(), s.clone());
-                    (main.clone(), m)
+    for (dir, root, modules) in [
+        ("examples/drone", "main.ty", ["control/pid.ty", "flight/vehicle.ty"]),
+        ("tests/run", "traits_modules.ty", ["lib/sense.ty", "lib/lidar.ty"]),
+    ] {
+        let read = |rel: &str| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir).join(rel);
+            (rel.to_string(), std::fs::read_to_string(path).unwrap())
+        };
+        let files: HashMap<String, String> = modules.map(read).into();
+        let main = read(root).1;
+        for target in [None, Some(modules[0]), Some(modules[1])] {
+            for i in 0..iters {
+                let mut s = target.map_or(&main, |rel| &files[rel]).clone();
+                if i % 2 == 0 {
+                    move_token(&mut s, &mut rng);
+                } else {
+                    let pos = char_boundary(&s, (rng.next() as usize) % s.len());
+                    let end = char_boundary(&s, pos + 1 + (rng.next() as usize) % 6);
+                    s.replace_range(pos..end, SNIPPETS[(rng.next() as usize) % SNIPPETS.len()]);
                 }
-            };
-            let r = std::panic::catch_unwind(|| {
-                let a = analyze_with("main.ty", &root_src, Loader::Map(map), &Options::default());
-                if let Some(p) = &a.program {
-                    let _ = generate(p, &CodegenOptions::default());
+                let (mut root_src, mut map) = (main.clone(), files.clone());
+                match target {
+                    None => root_src = s.clone(),
+                    Some(rel) => drop(map.insert(rel.to_string(), s.clone())),
                 }
-                let _ = a.file.render_all(&a.diags);
-            });
-            assert!(r.is_ok(), "panic on mutated module {:?}:\n{}", target, s);
+                let r = std::panic::catch_unwind(|| {
+                    let a = analyze_with("main.ty", &root_src, Loader::Map(map), &Options::default());
+                    if let Some(p) = &a.program {
+                        let _ = generate(p, &CodegenOptions::default());
+                    }
+                    let _ = a.file.render_all(&a.diags);
+                });
+                assert!(r.is_ok(), "panic on mutated module {:?}:\n{}", target, s);
+            }
         }
     }
 }

@@ -27,7 +27,8 @@ Design goals, in priority order:
 * Keywords: `fn let mut const struct enum fsm extern if else while for in loop
   match return break continue true false as pub import impl static critical`.
   Contextual words (ordinary identifiers elsewhere): `where`, `state`, `terminal`,
-  `initial` (inside `fsm`), `max` (inside `loop(...)`), `rate` (inside `@task`).
+  `initial` (inside `fsm`), `max` (inside `loop(...)`), `rate` (inside `@task`),
+  `trait` (before the name of an item). `Self` is a type name of its own.
 * Integer literals: `42`, `1_000`, `0xFF`, `0b1010`.
   Float literals: `1.0`, `9.81`, `1e-3`, `2.5E6`.
 * String literals: `"..."` with escapes `\n \t \r \\ \"`. Strings only appear
@@ -45,6 +46,8 @@ enum Name { A, B, C }
 fsm Name initial(S0) { state S0 -> S1 | S2; ...; terminal state Done; }
 @attrs fn name(mut p: T, q: U) -> R { ... }      // `where` clause: §6.1
 fn larger<T: Num>(a: T, b: T) -> T { ... }       // generic items: §2.4
+trait Sensor { fn read(mut self) -> f32[m]; }    // what a type can do: §2.5
+impl Sensor for Lidar { ... }
 @realtime extern "C" fn hal_read() -> f32[Pa];
 import sensors::imu;          // see §2.2
 pub fn exported() { ... }     // `pub` makes an item visible to other modules
@@ -84,7 +87,7 @@ fn step(mut s: v::Vehicle) -> f32[m/s^2] {
   imported module, are `E1002`. Module names are not transitive: a module
   must import what it uses.
 * Items are **private** to their module unless declared `pub`
-  (`pub fn`, `pub struct`, `pub enum`, `pub fsm`, `pub const`,
+  (`pub fn`, `pub struct`, `pub enum`, `pub fsm`, `pub const`, `pub trait`,
   `pub extern "C" fn`). Using another module's private item is `E1010`.
   Struct fields, enum variants and fsm states are visible wherever their
   type is.
@@ -128,7 +131,8 @@ let b = Pid::update(mut p, 2.0[m]); // the same call, with an explicit receiver
 * `impl T { .. }` adds functions to a struct, enum or fsm `T` declared **in
   the same module** (otherwise `E1003`). A first parameter `self` (by value)
   or `mut self` (by reference) makes a *method*; without it the function is
-  an *associated function*, called `T::f(..)` or `m::T::f(..)`.
+  an *associated function*, called `T::f(..)` or `m::T::f(..)`. Inside the block
+  `Self` is the type: `-> Self`, `Self { .. }`, `Self::f(..)`.
 * `x.f(..)` calls a method; `T::f(x, ..)` calls it with an explicit receiver
   (which then follows the ordinary `mut` marker rule, `E3003`). Calling an
   associated function with method syntax is `E1006`.
@@ -186,6 +190,7 @@ let mut altitude: Pid<f32, [m], [N]> = Pid::new(1.0[N/m], 0.0[N/(m*s)]);
 | `T: Num` | any number type, with any unit |
 | `T: Signed`, `T: Int`, `T: Float` | the same for signed integers and floats, for integers, for `f32` and `f64` |
 | `T: Num[u]` (also `Signed`, `Int`, `Float`) | a number with the unit `u`; `T: Float[1]` is a plain `f32` or `f64` |
+| `T: Sensor<[m]> + Reset` | a type that implements these traits (§2.5) |
 | `[U]` | a unit |
 | `const N` | a size, 1 to 2³¹ |
 
@@ -245,6 +250,78 @@ for ever larger arguments is `E2020`: instances may lead to one another at most
 
 In C, an instance is named after its arguments, `ty_larger__f32_m`; a number is
 added if two of them would have the same name.
+
+### 2.5 Traits
+
+A trait names functions that a type can have. A bound asks for it, so that one
+function serves every type with that trait:
+
+```tachyon
+trait Sensor<[U]> {
+    @realtime
+    fn read(mut self) -> f32[U];                     // every type defines it
+    fn rate() -> f32[Hz];
+    fn mean(mut self) -> f32[U] {                    // unless a type has its own
+        return (self.read() + self.read()) / 2.0;
+    }
+}
+
+impl Sensor<[m]> for Lidar {
+    @realtime
+    fn read(mut self) -> f32[m] { return self.raw * 0.01[m]; }
+    fn rate() -> f32[Hz] { return 100.0[Hz]; }
+}
+
+impl Sensor<[U]> for Smooth<S, [U]> { ... }          // repeats the parameters of `Smooth`
+
+fn climb<S: Sensor<[m]> + Check>(mut s: S, target: f32[m]) -> f32[m] {
+    return target - s.mean();
+}
+```
+
+**A trait** can have type, unit and size parameters. Its functions are as visible
+as it is, and may lack `self`, have a default body, parameters of their own,
+attributes and a `where` clause (§6.1). `Self` is the type that implements it. A
+trait is not a type: `x: Sensor` is `E1003`, and a call always runs a function
+that is known when the program is compiled.
+
+**An `impl Trait for Type`** can be in any module that sees both; either can be
+`m::Name`. The type is a struct, enum or fsm. It implements a trait once, so its
+type settles the arguments of the trait: a second `impl`, even with other
+arguments, is `E1002`. The block defines the functions of the trait and no
+others, without `pub`. Each must have what the trait declares (`E2021`):
+
+* the same `self`, parameters, `mut` markers, units and result, and as many
+  parameters of its own with the same bounds; names may differ;
+* `@realtime`, `@stack_max` and `@wcet_max` where the trait has them, with the
+  same limit or a lower one. It may promise more than the trait;
+* a `where` clause that demands no state that the trait does not demand, and
+  promises at least what the trait promises.
+
+**Bounds.** `T: A + B` is a type that implements both. The bounds of numbers
+cannot be combined with others. A bound that is not met is `E2019`. A trait cannot
+require another one; ask for both. Parameters that only the bounds mention are
+found from the types: in `fn f<S: Sensor<[U]>, [U]>(s: S)`, `f(lidar)` makes `U`
+metres.
+
+**Calls** are `x.read()`, `S::rate()`, `Lidar::rate()` or `Sensor::read(mut x)`.
+
+* On a value whose type is a parameter `S`, only the traits in its bounds count
+  (`E1006`). What the call means is settled there: an instance for a type that
+  happens to have a `read` of its own still calls the one of the trait.
+* On any other type, a function in its own `impl` block comes first, then those
+  of its traits, except traits that are private to another module (`E1010`). If
+  two traits have the function, `x.read()` is `E1006`; name one,
+  `Sensor::read(mut x)`.
+
+**Checking.** As in §2.4, a body with a bound is checked once, against what the
+trait declares, and then proven for each instance. A call of a trait's function in
+`@realtime` code needs the function of every type that is really used to be
+`@realtime`. Write the attribute in the trait to have each `impl` checked where it
+stands. States follow the clauses of the function that is called.
+
+In C, and in reports, a function is named after the type, `Lidar::read`; if the
+type has another function of that name, the trait is added: `Lidar::Sensor::read`.
 
 ## 3. Types and physical units
 

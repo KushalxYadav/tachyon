@@ -10,7 +10,8 @@
 //! instances, so every proof is about code that runs.
 
 use super::expr::error_expr;
-use super::{join_kind, suggest, Checker, TypeName};
+use super::traits::{Impl, Later, Trait};
+use super::{join_kind, Checker, TypeName};
 use crate::ast;
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
@@ -51,7 +52,7 @@ pub(crate) enum GArg {
 
 impl GParam {
     /// The parameter as its own argument.
-    fn itself(&self) -> GArg {
+    pub fn itself(&self) -> GArg {
         match self.kind {
             GKind::Type(None) => GArg::Type(Type::Param(self.id)),
             GKind::Type(Some((c, u))) => {
@@ -73,24 +74,48 @@ impl GParam {
 pub(crate) struct GenStruct {
     module: usize,
     decl: Rc<ast::StructDecl>,
-    params: Vec<GParam>,
+    pub params: Vec<GParam>,
     /// The instance whose arguments are the parameters themselves.
-    own: usize,
+    pub own: usize,
     /// Its definition has errors, so its instances are not looked at.
     broken: bool,
+    /// A bound is wrong, so its methods are not looked at either.
+    bad_bounds: bool,
+}
+
+/// Where a function is declared, if not on its own.
+#[derive(Clone)]
+pub(crate) struct Owner {
+    pub name: String,
+    /// How many parameters of the function belong to it.
+    pub n: usize,
+    /// A type, or a trait, whose last parameter is `Self`.
+    pub tn: TypeName,
+    /// The trait, in an `impl` of one.
+    pub of: Option<usize>,
 }
 
 pub(crate) struct GenFn {
     pub module: usize,
     pub public: bool,
     pub has_self: bool,
-    decl: Rc<ast::FnDecl>,
-    /// The type with this method, and how many of `params` belong to it.
-    owner: Option<(String, usize)>,
-    params: Vec<GParam>,
+    pub decl: Rc<ast::FnDecl>,
+    pub owner: Option<Owner>,
+    pub params: Vec<GParam>,
     /// The signature in terms of the parameters.
-    sig: FnDef,
-    broken: bool,
+    pub sig: FnDef,
+    pub broken: bool,
+}
+
+/// What a call says about the parameters of a generic function.
+#[derive(Default)]
+pub(crate) struct Given<'x> {
+    /// The type before `::`, if it is known.
+    pub on: Option<Type>,
+    /// The arguments written after that type,
+    pub of_type: Option<&'x ast::PathArgs>,
+    /// and after the function.
+    pub own: Option<&'x ast::PathArgs>,
 }
 
 struct Job {
@@ -103,13 +128,25 @@ struct Job {
 /// Everything the checker knows about generic items.
 #[derive(Default)]
 pub(crate) struct Generics {
-    structs: Vec<GenStruct>,
-    fns: Vec<GenFn>,
+    pub structs: Vec<GenStruct>,
+    pub fns: Vec<GenFn>,
     pub fn_names: HashMap<(usize, String), usize>,
+    /// Also the functions of traits.
     pub methods: HashMap<(TypeName, String), usize>,
+    pub traits: Vec<Trait>,
+    pub impls: Vec<Impl>,
+    pub impl_index: HashMap<(usize, TypeName), usize>,
+    pub impls_of: HashMap<TypeName, Vec<usize>>,
+    /// The traits that a type parameter has to implement.
+    pub bounds: HashMap<u32, Vec<(usize, Vec<GArg>)>>,
+    /// What names in generic items stand for, by their place: functions of
+    /// traits, called through a type parameter.
+    pub dispatch: HashMap<Span, usize>,
+    /// Bounds to check later, while declarations are collected.
+    pub later: Option<Vec<Later>>,
     struct_index: HashMap<(usize, Vec<GArg>), usize>,
     /// The generic struct and the arguments of a struct instance.
-    origin: HashMap<usize, (usize, Vec<GArg>)>,
+    pub origin: HashMap<usize, (usize, Vec<GArg>)>,
     fn_index: HashMap<(usize, Vec<GArg>), usize>,
     /// What the parameters stand for in the item being checked.
     pub env: HashMap<String, GArg>,
@@ -132,9 +169,29 @@ pub(crate) struct Known {
     units: HashMap<u32, Unit>,
     types: HashMap<u32, Type>,
     lens: HashMap<u32, u64>,
+    /// Written at the call, or known from the type before `.` or `::`.
+    fixed: HashSet<u32>,
 }
 
 impl Known {
+    pub fn type_of(&self, id: u32) -> Option<Type> {
+        self.types.get(&id).cloned()
+    }
+
+    /// Prefer what `new` knows, except to what is fixed.
+    pub fn replace(&mut self, new: Known) {
+        let free = |id: &u32| !self.fixed.contains(id);
+        self.kinds.extend(new.kinds.into_iter().filter(|x| free(&x.0)));
+        self.units.extend(new.units.into_iter().filter(|x| free(&x.0)));
+        self.types.extend(new.types.into_iter().filter(|x| free(&x.0)));
+        self.lens.extend(new.lens.into_iter().filter(|x| free(&x.0)));
+    }
+
+    fn fix(&mut self, params: &[GParam], args: &[GArg]) {
+        params.iter().zip(args).for_each(|(p, a)| self.learn(p, a));
+        self.fixed.extend(params.iter().map(|p| p.id));
+    }
+
     fn learn(&mut self, p: &GParam, a: &GArg) {
         match (p.kind, a) {
             (GKind::Type(None), GArg::Type(t)) => {
@@ -189,7 +246,7 @@ impl Known {
     }
 
     /// The unit `u` with everything known filled in, and what is not.
-    fn fill(&self, u: &Unit) -> Option<(Unit, Vec<(u32, i8)>)> {
+    pub fn fill(&self, u: &Unit) -> Option<(Unit, Vec<(u32, i8)>)> {
         let mut known = u.without_params();
         let mut open = Vec::new();
         for (id, e) in u.params() {
@@ -230,8 +287,9 @@ fn size(t: &Type) -> usize {
 
 impl<'a> Checker<'a> {
     // ================================================================ declarations
-    /// The parameters in `<..>`, after those of the enclosing type.
-    fn generic_params(&mut self, decls: &[ast::GenericParam], outer: &[GParam]) -> Vec<GParam> {
+    /// The parameters in `<..>`, after those of the enclosing type. Traits that
+    /// they have to implement follow in `trait_bounds`.
+    pub(crate) fn generic_params(&mut self, decls: &[ast::GenericParam], outer: &[GParam]) -> Vec<GParam> {
         let mut out = outer.to_vec();
         let saved = std::mem::take(&mut self.g.env);
         for p in &out {
@@ -243,22 +301,22 @@ impl<'a> Checker<'a> {
             let kind = match &d.kind {
                 ast::GenericParamKind::Unit => GKind::Unit,
                 ast::GenericParamKind::Const => GKind::Const,
-                ast::GenericParamKind::Type { bound: None } => GKind::Type(None),
-                ast::GenericParamKind::Type { bound: Some((b, unit)) } => {
-                    let class = NumClass::from_name(&b.name);
-                    if class.is_none() {
-                        let mut e = Diagnostic::error("E1003", b.span, format!("unknown bound `{}`", b.name))
-                            .note("a type parameter is any type, or `Num`, `Signed`, `Int` or `Float`");
-                        if let Some(s) = suggest(&b.name, NumClass::ALL.into_iter()) {
-                            e = e.help(format!("did you mean `{}`?", s));
+                ast::GenericParamKind::Type { bounds } => {
+                    let class =
+                        bounds.iter().find(|b| b.module.is_none()).map(|b| (NumClass::from_name(&b.name.name), b));
+                    GKind::Type(match class {
+                        Some((Some(class), b)) => {
+                            let what = format!("`{}`", b.name.name);
+                            self.written_args(&[], &b.args, &what, b.span);
+                            Some((class, b.unit.as_ref().map(|u| self.eval_unit(u).unwrap_or_default())))
                         }
-                        self.err(e);
-                    }
-                    let unit = unit.as_ref().map(|u| self.eval_unit(u).unwrap_or_default());
-                    GKind::Type(Some((class.unwrap_or(NumClass::Num), unit)))
+                        _ => None,
+                    })
                 }
             };
-            let clash = if self.g.env.contains_key(n) {
+            let clash = if n == "Self" && kind == GKind::Unit {
+                Some("a built-in type")
+            } else if self.g.env.contains_key(n) && n != "Self" {
                 Some("another parameter")
             } else if kind == GKind::Unit && Unit::named(n).is_some() {
                 Some("a unit")
@@ -282,8 +340,9 @@ impl<'a> Checker<'a> {
         out
     }
 
-    /// Parameters may not hide items: `T` means one thing in a module.
-    fn param_names_free(&mut self, params: &[GParam]) {
+    /// Parameters may not hide items: `T` means one thing in a module. Reported
+    /// at `at`, or where the parameter is declared.
+    pub(crate) fn param_names_free(&mut self, params: &[GParam], at: Option<Span>) {
         for p in params {
             let key = (self.cur, p.name.name.clone());
             let what = match p.kind {
@@ -297,16 +356,40 @@ impl<'a> Checker<'a> {
                 _ => continue,
             };
             let msg = format!("the name `{}` is already used by {}", p.name.name, what);
-            self.err(Diagnostic::error("E1002", p.name.span, msg));
+            self.err(Diagnostic::error("E1002", at.unwrap_or(p.name.span), msg));
         }
     }
 
     pub(crate) fn declare_generic_struct(&mut self, s: &ast::StructDecl) {
-        let params = self.generic_params(&s.generics, &[]);
         let g = self.g.structs.len();
         self.type_names.insert((self.cur, s.name.name.clone()), TypeName::Generic(g));
         let decl = Rc::new(s.clone());
-        self.g.structs.push(GenStruct { module: self.cur, decl, params, own: usize::MAX, broken: false });
+        self.g.structs.push(GenStruct {
+            module: self.cur,
+            decl,
+            params: Vec::new(),
+            own: usize::MAX,
+            broken: false,
+            bad_bounds: false,
+        });
+    }
+
+    pub(crate) fn struct_params(&mut self) {
+        for g in 0..self.g.structs.len() {
+            let decl = self.g.structs[g].decl.clone();
+            self.cur = self.g.structs[g].module;
+            self.g.structs[g].params = self.generic_params(&decl.generics, &[]);
+        }
+    }
+
+    pub(crate) fn struct_bounds(&mut self) {
+        for g in 0..self.g.structs.len() {
+            let (decl, params) = (self.g.structs[g].decl.clone(), self.g.structs[g].params.clone());
+            self.cur = self.g.structs[g].module;
+            let errors = self.d.items.len();
+            self.trait_bounds(&decl.generics, &params, 0);
+            self.g.structs[g].bad_bounds = self.d.items.len() > errors;
+        }
     }
 
     /// Check the fields of every generic struct, in terms of its parameters.
@@ -315,7 +398,7 @@ impl<'a> Checker<'a> {
             self.cur = self.g.structs[g].module;
             let errors = self.d.items.len();
             let params = self.g.structs[g].params.clone();
-            self.param_names_free(&params);
+            self.param_names_free(&params, None);
             let args: Vec<GArg> = params.iter().map(GParam::itself).collect();
             if let Type::Struct(i) = self.instantiate_struct(g, args, Span::DUMMY) {
                 self.g.structs[g].own = i;
@@ -337,17 +420,24 @@ impl<'a> Checker<'a> {
 
     /// Register a generic function, or a method that is generic itself or
     /// belongs to a generic type.
-    pub(crate) fn declare_generic_fn(&mut self, f: &ast::FnDecl, owner: Option<(String, TypeName)>) -> usize {
+    pub(crate) fn declare_generic_fn(&mut self, f: &ast::FnDecl, owner: Option<Owner>) -> usize {
         let errors = self.d.items.len();
-        let outer = match owner {
-            Some((_, TypeName::Generic(g))) => self.g.structs[g].params.clone(),
-            _ => Vec::new(),
+        let (outer, bad) = match owner.as_ref().map(|o| o.tn) {
+            Some(TypeName::Generic(g)) => (self.g.structs[g].params.clone(), self.g.structs[g].bad_bounds),
+            Some(TypeName::Trait(i)) => (self.g.traits[i].params.clone(), self.g.traits[i].broken),
+            _ => (Vec::new(), false),
         };
         let params = self.generic_params(&f.generics, &outer);
-        self.param_names_free(&params[outer.len()..]);
+        self.trait_bounds(&f.generics, &params, outer.len());
+        self.param_names_free(&params[outer.len()..], None);
         for a in &f.attrs {
             if a.name.name == "task" || a.name.name == "isr" {
-                let msg = format!("a generic function cannot be a `@{}`", a.name.name);
+                let what = if matches!(owner, Some(Owner { tn: TypeName::Trait(_), .. })) {
+                    "function of a trait"
+                } else {
+                    "generic function"
+                };
+                let msg = format!("a {} cannot be a `@{}`", what, a.name.name);
                 self.err(
                     Diagnostic::error("E4006", a.span, msg)
                         .help("write an ordinary function that calls it with the types you need"),
@@ -357,15 +447,14 @@ impl<'a> Checker<'a> {
         let mut f = f.clone();
         f.attrs.retain(|a| a.name.name != "task" && a.name.name != "isr");
         let f = &f;
-        let owner = owner.map(|(n, _)| (n, outer.len()));
         let args: Vec<GArg> = params.iter().map(GParam::itself).collect();
-        let name = self.instance_name(&f.name.name, &owner, &args);
-        let saved = std::mem::replace(&mut self.g.env, env(&params, &args));
-        let ident = ast::Ident { name, span: f.name.span };
-        let mut sig = self.fn_sig(&ident, &f.params, f.ret.as_ref(), &f.attrs, false, f.span);
+        let names = self.fn_env(&owner, &params, &args, f.name.span);
+        let saved = std::mem::replace(&mut self.g.env, names);
+        let mut sig = self.fn_sig(&f.name, &f.params, f.ret.as_ref(), &f.attrs, false, f.span);
         sig.contracts = self.contracts(&f.states, &sig);
         self.g.env = saved;
-        let broken = self.d.items.len() > errors;
+        sig.name = self.instance_name(&f.name.name, &owner, self.cur, &args);
+        let broken = bad || self.d.items.len() > errors;
         self.g.fns.push(GenFn {
             module: self.cur,
             public: f.public,
@@ -413,13 +502,14 @@ impl<'a> Checker<'a> {
             if g.broken {
                 continue;
             }
-            let (decl, sig) = (g.decl.clone(), g.sig.clone());
-            let args: Vec<GArg> = g.params.iter().map(GParam::itself).collect();
+            let (decl, sig, owner, params) = (g.decl.clone(), g.sig.clone(), g.owner.clone(), g.params.clone());
+            let Some(body) = &decl.body else { continue };
+            let args: Vec<GArg> = params.iter().map(GParam::itself).collect();
             self.cur = g.module;
-            self.g.env = env(&self.g.fns[i].params, &args);
+            self.g.env = self.fn_env(&owner, &params, &args, decl.name.span);
             let errors = self.d.items.len();
             self.p.fns.push(sig);
-            self.check_body(self.p.fns.len() - 1, &decl.body);
+            self.check_body(self.p.fns.len() - 1, body);
             self.g.fns[i].broken = self.d.items.len() > errors;
         }
         // only the messages were wanted
@@ -436,13 +526,14 @@ impl<'a> Checker<'a> {
             if g.broken {
                 continue;
             }
-            let decl = g.decl.clone();
+            let (decl, owner, params) = (g.decl.clone(), g.owner.clone(), g.params.clone());
+            let Some(body) = &decl.body else { continue };
             self.cur = g.module;
-            self.g.env = env(&g.params, &job.args);
             self.g.depth = job.depth;
+            self.g.env = self.fn_env(&owner, &params, &job.args, decl.name.span);
             let f = &self.p.fns[job.fid];
             self.g.current = f.instance_of.map(|sp| (f.name.clone(), sp));
-            self.check_body(job.fid, &decl.body);
+            self.check_body(job.fid, body);
         }
         self.g.env.clear();
         self.g.current = None;
@@ -471,7 +562,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn show_args(&self, args: &[GArg]) -> String {
+    pub(crate) fn show_args(&self, args: &[GArg]) -> String {
         if args.is_empty() {
             return String::new();
         }
@@ -484,11 +575,41 @@ impl<'a> Checker<'a> {
         format!("<{}>", s)
     }
 
-    fn instance_name(&self, name: &str, owner: &Option<(String, usize)>, args: &[GArg]) -> String {
-        match owner {
-            Some((t, n)) => format!("{}{}::{}{}", t, self.show_args(&args[..*n]), name, self.show_args(&args[*n..])),
-            None => format!("{}{}", name, self.show_args(args)),
+    /// The full name of an instance of a function of module `m`.
+    fn instance_name(&self, name: &str, owner: &Option<Owner>, m: usize, args: &[GArg]) -> String {
+        let Some(o) = owner else { return self.qual_in(m, &format!("{}{}", name, self.show_args(args))) };
+        let (outer, own) = args.split_at(o.n);
+        let tr = match o.tn {
+            TypeName::Trait(tr) => Some(tr),
+            _ => o.of,
+        };
+        match (tr, self.owner_type(o, args)) {
+            (Some(tr), Some(t)) => format!("{}{}", self.trait_fn_name(tr, &t, name), self.show_args(own)),
+            _ => self.qual_in(m, &format!("{}{}::{}{}", o.name, self.show_args(outer), name, self.show_args(own))),
         }
+    }
+
+    /// What `Self` is in an instance of a function of `o`.
+    fn owner_type(&self, o: &Owner, args: &[GArg]) -> Option<Type> {
+        match (o.tn, args[..o.n].last()) {
+            (TypeName::Trait(_), Some(GArg::Type(t))) => Some(t.clone()),
+            (TypeName::Generic(g), _) => self.g.struct_index.get(&(g, args[..o.n].to_vec())).map(|&i| Type::Struct(i)),
+            (tn, _) => Some(tn.to_type()),
+        }
+    }
+
+    /// What names stand for in an instance of a function.
+    fn fn_env(&mut self, owner: &Option<Owner>, params: &[GParam], args: &[GArg], sp: Span) -> HashMap<String, GArg> {
+        let mut out: HashMap<String, GArg> =
+            params.iter().map(|p| p.name.name.clone()).zip(args.iter().cloned()).collect();
+        if let Some(o) = owner {
+            if let TypeName::Generic(g) = o.tn {
+                self.instantiate_struct(g, args[..o.n].to_vec(), sp);
+            }
+            let t = self.owner_type(o, args).unwrap_or(Type::Error);
+            out.insert("Self".to_string(), GArg::Type(t));
+        }
+        out
     }
 
     /// Whether one more instance is too many: `depth` instances led to it, and
@@ -540,7 +661,8 @@ impl<'a> Checker<'a> {
         let i = self.p.structs.len();
         self.p.structs.push(StructDef { name: name.clone(), fields: Vec::new(), span: decl.name.span, generic: open });
         self.g.struct_index.insert(key, i);
-        let e = env(&self.g.structs[g].params, &args);
+        let names = self.g.structs[g].params.iter().map(|p| p.name.name.clone());
+        let e = names.zip(args.iter().cloned()).collect();
         self.g.origin.insert(i, (g, args));
         // the first instance is the definition itself
         let current = if self.g.structs[g].own == usize::MAX && sp == Span::DUMMY { None } else { Some((name, sp)) };
@@ -566,6 +688,9 @@ impl<'a> Checker<'a> {
         if let Some(&fid) = self.g.fn_index.get(&key) {
             return Some(fid);
         }
+        if let Some(found) = self.implemented(gf, &key.1, sp) {
+            return found;
+        }
         let args = key.1.clone();
         let decl = self.g.fns[gf].decl.clone();
         if self.endless(&decl.name.name, &args, self.g.depth, self.g.fn_index.len(), decl.name.span) {
@@ -573,14 +698,14 @@ impl<'a> Checker<'a> {
             return None;
         }
         let g = &self.g.fns[gf];
-        let name = self.instance_name(&decl.name.name, &g.owner, &args);
-        let full = self.qual_in(g.module, &name);
-        let e = env(&g.params, &args);
-        let saved_cur = std::mem::replace(&mut self.cur, g.module);
+        let (module, owner, params) = (g.module, g.owner.clone(), g.params.clone());
+        let e = self.fn_env(&owner, &params, &args, sp);
+        let name = self.instance_name(&decl.name.name, &owner, module, &args);
+        let saved_cur = std::mem::replace(&mut self.cur, module);
         let saved_env = std::mem::replace(&mut self.g.env, e);
-        let saved = self.g.current.replace((full, sp));
-        let ident = ast::Ident { name, span: decl.name.span };
-        let mut def = self.fn_sig(&ident, &decl.params, decl.ret.as_ref(), &decl.attrs, false, decl.span);
+        let saved = self.g.current.replace((name.clone(), sp));
+        let mut def = self.fn_sig(&decl.name, &decl.params, decl.ret.as_ref(), &decl.attrs, false, decl.span);
+        def.name = name;
         def.contracts = self.contracts(&decl.states, &def);
         def.instance_of = Some(sp);
         self.g.current = saved;
@@ -597,13 +722,17 @@ impl<'a> Checker<'a> {
 
     // ================================================================ arguments
     /// Evaluate the arguments written in `<..>`.
-    fn written_args(
+    pub(crate) fn written_args(
         &mut self,
         params: &[GParam],
         args: &[ast::GenericArg],
         what: &str,
         span: Span,
     ) -> Option<Vec<GArg>> {
+        if args.len() != params.len() && params.is_empty() {
+            self.err(Diagnostic::error("E1003", span, format!("{} takes no generic arguments", what)));
+            return None;
+        }
         if args.len() != params.len() {
             let list = params.iter().map(GParam::show).collect::<Vec<_>>().join(", ");
             let n = params.len();
@@ -658,7 +787,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether the arguments satisfy the bounds of the parameters.
-    fn args_allowed(&mut self, params: &[GParam], args: &[GArg], what: &str, span: Span) -> bool {
+    pub(crate) fn args_allowed(&mut self, params: &[GParam], args: &[GArg], what: &str, span: Span) -> bool {
         for (p, a) in params.iter().zip(args) {
             let (GKind::Type(bound), GArg::Type(t)) = (p.kind, a) else { continue };
             let Some(need) = unmet(bound, t) else { continue };
@@ -670,7 +799,13 @@ impl<'a> Checker<'a> {
             self.err(d);
             return false;
         }
-        true
+        if let Some(mut list) = self.g.later.take() {
+            // the traits in the bounds may not be known yet
+            list.push(Later::new(params, args, what, span, &self.g));
+            self.g.later = Some(list);
+            return true;
+        }
+        !params.iter().any(|p| self.g.bounds.contains_key(&p.id)) || self.traits_allowed(params, args, what, span)
     }
 
     /// The type `Name<args>`.
@@ -711,21 +846,25 @@ impl<'a> Checker<'a> {
             (Type::Option(p), Type::Option(t)) => self.learn(p, t, known),
             (Type::Result(p, q), Type::Result(t, u)) => self.learn(p, t, known) & self.learn(q, u, known),
             (Type::Struct(i), Type::Struct(j)) => match (self.g.origin.get(i), self.g.origin.get(j)) {
-                (Some((g, ps)), Some((h, ts))) if g == h => ps.iter().zip(ts).fold(true, |done, (p, t)| {
-                    done & match (p, t) {
-                        (GArg::Type(p), GArg::Type(t)) => self.learn(p, t, known),
-                        (GArg::Unit(p), GArg::Unit(t)) => known.solve(p, t),
-                        (GArg::Len(p), GArg::Len(t)) => {
-                            self.learn_len(*p, *t, known);
-                            true
-                        }
-                        _ => true,
-                    }
-                }),
+                (Some((g, ps)), Some((h, ts))) if g == h => self.learn_args(ps, ts, known),
                 _ => true,
             },
             _ => true,
         }
+    }
+
+    pub(crate) fn learn_args(&self, pattern: &[GArg], have: &[GArg], known: &mut Known) -> bool {
+        pattern.iter().zip(have).fold(true, |done, (p, t)| {
+            done & match (p, t) {
+                (GArg::Type(p), GArg::Type(t)) => self.learn(p, t, known),
+                (GArg::Unit(p), GArg::Unit(t)) => known.solve(p, t),
+                (GArg::Len(p), GArg::Len(t)) => {
+                    self.learn_len(*p, *t, known);
+                    true
+                }
+                _ => true,
+            }
+        })
     }
 
     fn learn_len(&self, pattern: u64, have: u64, known: &mut Known) {
@@ -735,7 +874,7 @@ impl<'a> Checker<'a> {
     }
 
     /// `pattern` with its parameters filled in, once all of them are known.
-    fn filled(&mut self, pattern: &Type, known: &Known, sp: Span) -> Option<Type> {
+    pub(crate) fn filled(&mut self, pattern: &Type, known: &Known, sp: Span) -> Option<Type> {
         let len = |n: u64| symbols::length_param(n).map_or(Some(n), |id| known.lens.get(&id).copied());
         Some(match pattern {
             Type::Param(id) => known.types.get(id).filter(|t| !t.is_soft())?.clone(),
@@ -758,17 +897,7 @@ impl<'a> Checker<'a> {
             }
             Type::Struct(i) => {
                 let Some((g, args)) = self.g.origin.get(i).cloned() else { return Some(pattern.clone()) };
-                let mut out = Vec::new();
-                for a in args {
-                    out.push(match a {
-                        GArg::Type(t) => GArg::Type(self.filled(&t, known, sp)?),
-                        GArg::Unit(u) => match known.fill(&u)? {
-                            (u, open) if open.is_empty() => GArg::Unit(u),
-                            _ => return None,
-                        },
-                        GArg::Len(n) => GArg::Len(len(n)?),
-                    });
-                }
+                let out = self.fill_args(&args, known, sp)?;
                 let fits = self.g.structs[g].params.iter().zip(&out).all(|(p, a)| match (p.kind, a) {
                     (GKind::Type(b), GArg::Type(t)) => unmet(b, t).is_none(),
                     _ => true,
@@ -780,6 +909,35 @@ impl<'a> Checker<'a> {
             }
             t => t.clone(),
         })
+    }
+
+    /// Arguments with the parameters in them filled in, once all are known.
+    pub(crate) fn fill_args(&mut self, args: &[GArg], known: &Known, sp: Span) -> Option<Vec<GArg>> {
+        let mut out = Vec::new();
+        for a in args {
+            out.push(match a {
+                GArg::Type(t) => GArg::Type(self.filled(t, known, sp)?),
+                GArg::Unit(u) => match known.fill(u)? {
+                    (u, open) if open.is_empty() => GArg::Unit(u),
+                    _ => return None,
+                },
+                GArg::Len(n) => match symbols::length_param(*n) {
+                    Some(id) => GArg::Len(*known.lens.get(&id)?),
+                    None => GArg::Len(*n),
+                },
+            });
+        }
+        Some(out)
+    }
+
+    fn mentioned_in(&self, args: &[GArg], out: &mut HashSet<u32>) {
+        for a in args {
+            match a {
+                GArg::Type(t) => self.mentioned(t, out),
+                GArg::Unit(u) => out.extend(u.params().map(|p| p.0)),
+                GArg::Len(n) => out.extend(symbols::length_param(*n)),
+            }
+        }
     }
 
     /// The parameters that `t` mentions.
@@ -804,12 +962,8 @@ impl<'a> Checker<'a> {
                 self.mentioned(b, out);
             }
             Type::Struct(i) => {
-                for a in self.g.origin.get(i).iter().flat_map(|o| &o.1) {
-                    match a {
-                        GArg::Type(t) => self.mentioned(t, out),
-                        GArg::Unit(u) => out.extend(u.params().map(|p| p.0)),
-                        GArg::Len(n) => out.extend(symbols::length_param(*n)),
-                    }
+                if let Some((_, args)) = self.g.origin.get(i) {
+                    self.mentioned_in(args, out);
                 }
             }
             _ => {}
@@ -828,7 +982,7 @@ impl<'a> Checker<'a> {
         result: &Type,
         expected: Option<&Type>,
         what: &str,
-        explicit: &str,
+        help: &str,
         sp: Span,
     ) -> (Option<Vec<GArg>>, Vec<Expr>) {
         // a statement expects nothing of its value
@@ -836,10 +990,17 @@ impl<'a> Checker<'a> {
         let mut wanted = known.clone();
         if let Some(t) = expected {
             self.learn(result, t, &mut wanted);
+            self.learn_traits(params, &mut wanted, sp);
         }
+        self.learn_traits(params, &mut known, sp);
         // no value says anything about these
         let mut seen = HashSet::new();
         patterns.iter().for_each(|(p, _)| self.mentioned(p, &mut seen));
+        params
+            .iter()
+            .filter_map(|p| self.g.bounds.get(&p.id))
+            .flatten()
+            .for_each(|b| self.mentioned_in(&b.1, &mut seen));
         for p in params.iter().filter(|p| !seen.contains(&p.id)) {
             if let Some(a) = wanted.argument(p) {
                 known.learn(p, &a);
@@ -857,6 +1018,7 @@ impl<'a> Checker<'a> {
             }
             let v = self.expr(e, hint.as_ref());
             self.learn(pattern, &v.ty, &mut known);
+            self.learn_traits(params, &mut known, sp);
             values[i] = v;
         }
         // units that had to wait; each round settles at least one
@@ -871,6 +1033,7 @@ impl<'a> Checker<'a> {
         }
         if let Some(t) = expected {
             self.learn(result, t, &mut known);
+            self.learn_traits(params, &mut known, sp);
         }
         if values.iter().any(|v| has_error(&v.ty)) || expected.is_some_and(has_error) {
             return (None, values);
@@ -891,13 +1054,21 @@ impl<'a> Checker<'a> {
                     self.err(Diagnostic::error("E2001", v.span, msg));
                     return (None, values);
                 }
+                // a type without the trait does not settle the arguments of it
+                let (ps, found): (Vec<GParam>, Vec<GArg>) =
+                    params.iter().filter_map(|p| Some((p.clone(), known.argument(p)?))).unzip();
+                if !self.traits_allowed(&ps, &found, what, sp) {
+                    return (None, values);
+                }
+                let open: Vec<&GParam> = params.iter().filter(|p| known.argument(p).is_none()).collect();
+                let mut follow = HashSet::new();
+                for b in open.iter().filter_map(|p| self.g.bounds.get(&p.id)).flatten() {
+                    self.mentioned_in(&b.1, &mut follow);
+                }
                 let open: Vec<String> =
-                    params.iter().filter(|p| known.argument(p).is_none()).map(|p| format!("`{}`", p.show())).collect();
+                    open.iter().filter(|p| !follow.contains(&p.id)).map(|p| format!("`{}`", p.show())).collect();
                 let msg = format!("cannot infer {} of {}", open.join(" and "), what);
-                self.err(
-                    Diagnostic::error("E2008", sp, msg)
-                        .help(format!("annotate the result with its type, or write the arguments: `{}`", explicit)),
-                );
+                self.err(Diagnostic::error("E2008", sp, msg).help(help));
                 None
             }
         };
@@ -911,14 +1082,13 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Call generic function `gf`, with the arguments written for its type and
-    /// for itself. As for `call_checked`, `recv` fills `self`.
+    /// Call generic function `gf`. As for `call_checked`, `recv` fills `self`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn call_generic(
         &mut self,
         gf: usize,
         name: &str,
-        (type_args, fn_args): (Option<&ast::PathArgs>, Option<&ast::PathArgs>),
+        given: Given,
         recv: Option<Arg>,
         args: &[ast::CallArg],
         sp: Span,
@@ -927,18 +1097,33 @@ impl<'a> Checker<'a> {
         let g = &self.g.fns[gf];
         let (params, sig) = (g.params.clone(), g.sig.params.clone());
         let (ret, broken, at) = (g.sig.ret.clone(), g.broken, g.sig.name_span);
-        let outer = g.owner.as_ref().map_or(0, |o| o.1);
+        let outer = g.owner.as_ref().map_or(0, |o| o.n);
+        let in_trait = matches!(g.owner, Some(Owner { tn: TypeName::Trait(_), .. }));
         let mut known = Known::default();
         let mut ok = true;
-        for (given, ps) in [(type_args, &params[..outer]), (fn_args, &params[outer..])] {
+        match &given.on {
+            Some(t) if in_trait => known.fix(&params[outer - 1..outer], &[GArg::Type(t.clone())]),
+            Some(Type::Struct(i)) => {
+                let args = self.g.origin.get(i).map(|o| o.1.clone()).unwrap_or_default();
+                known.fix(&params[..outer], &args);
+            }
+            _ => {}
+        }
+        for (given, ps) in [(given.of_type, &params[..outer]), (given.own, &params[outer..])] {
             let Some(a) = given else { continue };
+            if in_trait && ps.len() == outer {
+                let msg = format!("the arguments of the trait in `{}` are not written here", name);
+                self.err(Diagnostic::error("E1003", a.span, msg).note("they follow from the type that implements it"));
+                ok = false;
+                continue;
+            }
             if ps.is_empty() {
                 self.no_generic_args(name, given);
                 ok = false;
                 continue;
             }
             match self.written_args(ps, &a.args, &format!("`{}`", name), a.span) {
-                Some(v) => ps.iter().zip(&v).for_each(|(p, v)| known.learn(p, v)),
+                Some(v) => known.fix(ps, &v),
                 None => ok = false,
             }
         }
@@ -968,9 +1153,16 @@ impl<'a> Checker<'a> {
             _ => format!("{}{}(..)", name.rsplit("::").next().unwrap(), list(&params[outer..])),
         };
         let what = format!("`{}`", name);
-        let (gargs, values) = self.infer(&params, known, &patterns, &ret, expected, &what, &explicit, sp);
+        let help = if in_trait && known.type_of(params[outer - 1].id).is_none() {
+            format!("call it on the type that implements the trait: `Type::{}(..)`", name.rsplit("::").next().unwrap())
+        } else {
+            or_write(&explicit)
+        };
+        let (gargs, values) = self.infer(&params, known, &patterns, &ret, expected, &what, &help, sp);
         let Some(fid) = gargs.and_then(|a| self.instantiate_fn(gf, a, sp)) else { return error_expr(sp) };
-        let shown = self.p.fns[fid].name.clone();
+        let f = &self.p.fns[fid];
+        debug_assert!(recv.as_ref().is_none_or(|r| has_error(&r.expr.ty) || r.expr.ty == f.params[0].ty));
+        let shown = f.name.clone();
         self.call_checked(fid, &shown, recv, args, Some(values), sp)
     }
 
@@ -1009,9 +1201,9 @@ impl<'a> Checker<'a> {
         let complete = decl.iter().all(|(n, _)| fields.iter().any(|(f, _)| f.name == *n));
         let errors = self.d.items.len();
         let list = params.iter().map(GParam::show).collect::<Vec<_>>().join(", ");
-        let explicit = format!("{}::<{}> {{ .. }}", name, list);
+        let help = or_write(&format!("{}::<{}> {{ .. }}", name, list));
         let result = Type::Struct(own);
-        let (args, values) = self.infer(&params, Known::default(), &patterns, &result, expected, &what, &explicit, sp);
+        let (args, values) = self.infer(&params, Known::default(), &patterns, &result, expected, &what, &help, sp);
         if args.is_none() && !complete {
             // the missing field is the cause
             let new = self.d.items.split_off(errors);
@@ -1031,7 +1223,9 @@ impl<'a> Checker<'a> {
         let gf = self.g.methods.get(&(tn, name.name.clone())).copied()?;
         let g = &self.g.fns[gf];
         let (m, public) = (g.module, g.public);
-        self.check_visible(m, public, "method", name);
+        if !matches!(tn, TypeName::Trait(_)) {
+            self.check_visible(m, public, "method", name);
+        }
         Some(gf)
     }
 
@@ -1040,22 +1234,21 @@ impl<'a> Checker<'a> {
         self.p.structs.get(self.g.structs[g].own).map(|s| s.fields.clone()).unwrap_or_default()
     }
 
-    pub(crate) fn generic_has_self(&self, gf: usize) -> bool {
-        self.g.fns[gf].has_self
-    }
-
-    pub(crate) fn generic_self_mut(&self, gf: usize) -> bool {
-        self.g.fns[gf].sig.params[0].mutable
-    }
-
     /// What the name of a parameter stands for.
     pub(crate) fn param(&self, name: &str) -> Option<&GArg> {
         self.g.env.get(name)
     }
 }
 
-fn env(params: &[GParam], args: &[GArg]) -> HashMap<String, GArg> {
-    params.iter().map(|p| p.name.name.clone()).zip(args.iter().cloned()).collect()
+fn or_write(explicit: &str) -> String {
+    format!("annotate the result with its type, or write the arguments: `{}`", explicit)
+}
+
+/// Every parameter, with its argument.
+pub(crate) fn known_of(params: &[GParam], args: &[GArg]) -> Known {
+    let mut known = Known::default();
+    params.iter().zip(args).for_each(|(p, a)| known.learn(p, a));
+    known
 }
 
 /// A value where the pattern wants a number of the type of a parameter.
@@ -1104,7 +1297,7 @@ fn unmet(bound: Option<(NumClass, Option<Unit>)>, t: &Type) -> Option<String> {
     })
 }
 
-fn has_error(t: &Type) -> bool {
+pub(crate) fn has_error(t: &Type) -> bool {
     match t {
         Type::Error => true,
         Type::Array(t, _) | Type::RingBuf(t, _) | Type::Option(t) => has_error(t),

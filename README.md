@@ -348,6 +348,47 @@ Each use with new arguments then becomes an ordinary C function, and array
 bounds, stack, execution time and state machines are proven for each of them.
 See SPEC §2.4 and `examples/generic_control.ty`.
 
+### Traits
+
+A trait says what a function needs from a type. One flight loop then works with
+every sensor that has it:
+
+```tachyon
+trait Sensor<[U]> {
+    @realtime
+    fn read(mut self) -> f32[U];
+    fn mean(mut self) -> f32[U] { return (self.read() + self.read()) / 2.0; }   // default
+}
+
+impl Sensor<[m]> for Lidar { .. }
+impl Sensor<[m]> for Baro { .. }
+
+@realtime
+fn hold<S: Sensor<[m]>>(mut sensor: S, target: f32[m]) -> f32[N] {
+    return (target - sensor.read()) * 2.0[N/m];
+}
+```
+
+There is no table of functions and no pointer at run time: each call is an
+ordinary C call, so the stack, time and state proofs see through it. An `impl`
+that does not keep what the trait promises is refused where it stands:
+
+```
+error[E2021]: `read` must be `@realtime`, as in trait `Sensor`
+ --> demo.ty:8:8
+  |
+8 |     fn read(mut self) -> f32[m] { return self.height; }
+  |        ^^^^
+ ::: demo.ty:3:8
+  |
+3 |     fn read(mut self) -> f32[U];
+  |        ---- declared here
+  |
+  = help: write `@realtime` before `fn`
+```
+
+See SPEC §2.5 and `examples/sensors.ty`.
+
 ## Quick start
 
 ```bash
@@ -396,6 +437,7 @@ definition whose types differ from the declaration in Tachyon (SPEC §8).
 | `examples/imu_attitude.ty` (+ `.c` HAL stub) | trusted FFI with declared stack cost, `RingBuf` smoothing, `deg`↔`rad`, `Result` faults |
 | `examples/adc_isr.ty` (+ `.c` hardware stand-in) | an ADC interrupt filling a `static mut` ring buffer drained by a task, proven race-free |
 | `examples/generic_control.ty` | one PID controller and one filter for two axes with different units and number types |
+| `examples/sensors.ty` | one flight loop for any height sensor: a trait, and a filter that turns any sensor into another |
 | `examples/drone/main.ty` (+ `control/`, `flight/`) | the altitude-hold simulation split into modules (`import`, `pub`) with methods (`impl`) |
 
 ## Architecture
@@ -410,7 +452,7 @@ source ─▶ lexer ─▶ parser ─▶ AST ─▶ checker ─▶ typed HIR ─
 |---|---|
 | `src/lexer.rs`, `src/parser.rs` | LL(1) recursive descent; units after literals/types; nesting-bounded |
 | `src/units.rs` | exact dimension/scale algebra and unit display |
-| `src/check/` | name resolution, bidirectional typing with flexible literals, units, `mut`/exclusivity, exhaustiveness, generics (`generics.rs`) |
+| `src/check/` | name resolution, bidirectional typing with flexible literals, units, `mut`/exclusivity, exhaustiveness, generics (`generics.rs`), traits (`traits.rs`) |
 | `src/symbols.rs` | the open parameters of generic definitions |
 | `src/exclusive.rs` | exclusivity of statics passed `mut`, across calls |
 | `src/bounds.rs` | proof that every array index is in range |
@@ -441,6 +483,12 @@ cargo test
   as copies of them written out without generics. With a type error planted, the
   generic definition must be refused, or be right for every use of it.
   `GENERICS_CASES=N`.
+* **Traits** (`tests/traits.rs`): random programs with traits, default bodies and
+  types that have functions of the same names must print the same as copies in
+  which every call names the function that it means. A planted error, such as a
+  type without the trait or with another unit, must be refused where it is, not
+  in some use, and so must a signature that differs from the trait.
+  `TRAITS_CASES=N`.
 * **C interface** (`tests/ffi.rs`): random functions pass structs, enums, state
   machines and containers to and from clients in C and C++ that are written from
   the generated header alone, and definitions that do not match their Tachyon
@@ -484,7 +532,8 @@ cargo test
 * **Stack model check**: every example and run test is compiled with
   `-fstack-usage` (GCC, and Clang when present); the model must dominate.
 * **Robustness**: deterministic mutation fuzzing of the whole corpus (no
-  panics, no stack overflows); `cargo test --release -- --ignored` additionally
+  panics, no stack overflows, no type error that shows only in some instance of
+  a generic item); `cargo test --release -- --ignored` additionally
   requires every verification-passing mutant to produce warning-free C.
 
 The generated C has also been run under GCC's UBSan + ASan with zero findings
@@ -496,11 +545,11 @@ and saturating float→int casts).
 Tachyon v0.1 is a complete, working vertical slice, not a production
 toolchain. Known limits, by design or not yet done:
 
-* Generics have built-in bounds only (`Num`, `Signed`, `Int`, `Float`): there are
-  no traits, and enums and state machines cannot be generic (SPEC §2.4). There
-  are no closures. Modules are files imported by path
-  (SPEC §2.2), with no package manager or separate compilation; methods are
-  plain `impl` blocks without dynamic dispatch (SPEC §2.3).
+* Enums and state machines cannot be generic (SPEC §2.4). Only structs, enums and
+  state machines can implement a trait, not numbers or containers; a trait cannot
+  require another one, and there is no dynamic dispatch, so no list of different
+  sensors (SPEC §2.5). There are no closures. Modules are files imported by path
+  (SPEC §2.2), with no package manager or separate compilation.
 * Shared state is `static mut` with interrupt masking as the only lock, on a
   single core (SPEC §7.2). Hardware access is via `extern "C"`.
 * Execution time is estimated with an abstract per-target cycle model (no

@@ -1,0 +1,183 @@
+// Traits: one function for every type that has the right functions.
+
+// ---- a unit as parameter, defaults, functions without `self`
+trait Sensor<[U]> {
+    @realtime fn read(mut self) -> f32[U];
+    fn rate() -> f32[Hz];
+    @realtime fn mean2(mut self) -> f32[U] { return (self.read() + self.read()) / 2.0; }
+    fn period(self) -> f32[s] { return 1.0 / Self::rate(); }
+    fn describe(mut self) { println("{} every {}", self.mean2(), self.period()); }
+}
+
+struct Lidar { raw: i32 }
+impl Lidar {
+    fn read(self) -> i32 { return -self.raw; } // not the one of `Sensor`
+}
+impl Sensor<[m]> for Lidar {
+    @realtime fn read(mut self) -> f32[m] { self.raw += 1; return (self.raw as f32) * 0.5[m]; }
+    fn rate() -> f32[Hz] { return 100.0[Hz]; }
+}
+
+struct Gyro { w: f32[rad/s] }
+impl Sensor<[rad/s]> for Gyro {
+    @realtime fn read(mut self) -> f32[rad/s] { self.w += 0.25[rad/s]; return self.w; }
+    fn rate() -> f32[Hz] { return 500.0[Hz]; }
+    @realtime fn mean2(mut self) -> f32[rad/s] { return self.read(); }
+}
+
+// a generic type that has what it needs from its parameter
+struct Smooth<S: Sensor<[U]>, [U]> { inner: S, y: f32[U] }
+impl Smooth<S, [U]> {
+    fn over(inner: S) -> Self { return Self { inner: inner, y: 0.0[U] }; }
+    fn fresh(inner: S) -> Smooth<S, [U]> { return Self::over(inner); }
+}
+impl Sensor<[U]> for Smooth<S, [U]> {
+    @realtime fn read(mut self) -> f32[U] {
+        self.y += 0.5 * (self.inner.read() - self.y);
+        return self.y;
+    }
+    fn rate() -> f32[Hz] { return S::rate() / 2.0; }
+}
+
+@realtime
+fn average<S: Sensor<[U]>, [U]>(mut s: S) -> f32[U] {
+    let mut sum: f32[U] = 0.0[U];
+    for i in 0..4 { sum += s.read(); }
+    return sum / 4.0;
+}
+// the unit follows from the sensor, not from the limit or the result
+fn capped<[U], S: Sensor<[U]>>(limit: f32[U], mut s: S) -> f32[U] { return min(limit, s.read()); }
+fn all<S: Sensor<[m]>, const N>(mut xs: Array<S, N>) -> f32[m] {
+    let mut sum: f32[m] = 0.0[m];
+    for i in 0..N { sum += xs[i].read(); }
+    return sum;
+}
+fn first<S: Sensor<[m]>>(mut s: Option<S>) -> f32[m] {
+    return match s { Some(x) => { let mut y = x; y.read() } None => -1.0[m] };
+}
+fn rates<A: Sensor<[m]>, B: Sensor<[rad/s]>>() -> f32[Hz] { return A::rate() + B::rate(); }
+
+fn sensors() {
+    let mut l = Lidar { raw: 0 };
+    let mut g = Gyro { w: 1.0[rad/s] };
+    println("{} {}", average(mut l), average(mut g));
+    println("{} {}", l.read(), Sensor::read(mut l));
+    println("{} {}", l.mean2(), g.mean2());
+    l.describe();
+    g.describe();
+    println("{} {}", Lidar::rate(), Gyro::period(g));
+    println("{}", capped(2.0[m], mut l));
+    println("{}", rates::<Lidar, Gyro>());
+    let mut s = Smooth::over(Lidar { raw: 10 });
+    println("{} {}", average(mut s), s.inner.raw);
+    let mut twice = Smooth::fresh(s);
+    println("{} {} {}", twice.read(), twice.mean2(), twice.period());
+    twice.describe();
+    println("{}", Smooth::<Gyro, [rad/s]>::rate());
+    let mut three = [Lidar { raw: 1 }, Lidar { raw: 2 }, Lidar { raw: 3 }];
+    println("{} {}", all(mut three), three[2].raw);
+    let mut some = Some(Lidar { raw: 7 });
+    let mut none: Option<Lidar> = None;
+    println("{} {}", first(mut some), first(mut none));
+}
+
+// ---- values of the type itself, and more than one trait
+trait Blend { fn zero() -> Self; fn add(self, o: Self) -> Self; fn scale(self, k: f32) -> Self; }
+trait Size { fn size(self) -> f32; }
+
+struct Vec2 { x: f32, y: f32 }
+impl Blend for Vec2 {
+    fn zero() -> Self { return Self { x: 0.0, y: 0.0 }; }
+    fn add(self, o: Self) -> Vec2 { return Vec2 { x: self.x + o.x, y: self.y + o.y }; }
+    fn scale(self, k: f32) -> Vec2 { return Vec2 { x: self.x * k, y: self.y * k }; }
+}
+impl Size for Vec2 { fn size(self) -> f32 { return sqrt(self.x * self.x + self.y * self.y); } }
+
+fn mean<T: Blend, const N>(xs: Array<T, N>) -> T {
+    let mut sum = T::zero();
+    for i in 0..N { sum = sum.add(xs[i]); }
+    return sum.scale(1.0 / (N as f32));
+}
+fn longest<T: Blend + Size, const N>(xs: Array<T, N>) -> T {
+    let mut best: T = Blend::zero();
+    for i in 0..N { if xs[i].size() > best.size() { best = xs[i]; } }
+    return best;
+}
+
+fn values() {
+    let xs = [Vec2 { x: 3.0, y: 4.0 }, Vec2 { x: 1.0, y: 0.0 }];
+    let m = mean(xs);
+    println("{} {} {}", m.x, m.y, longest(xs).size());
+    let z: Vec2 = Blend::zero();
+    println("{}", Size::size(z));
+}
+
+// ---- a type and a size as parameters, functions with their own
+trait Source<T, const N> {
+    fn block(mut self) -> Array<T, N>;
+    fn pick<I: Int[1]>(mut self, i: I, or: T) -> T { return self.block().get(i).unwrap_or(or); }
+    fn pair<A>(self, a: A) -> Array<A, 2> { return [a, a]; }
+}
+struct Ramp { at: i16 }
+impl Source<i16, 3> for Ramp {
+    fn block(mut self) -> Array<i16, 3> { self.at += 1; return [self.at, self.at * 2, self.at * 3]; }
+}
+struct Const<X> { x: X }
+impl Source<X, 2> for Const<X> {
+    fn block(mut self) -> Array<X, 2> { return [self.x, self.x]; }
+    fn pair<B>(self, a: B) -> Array<B, 2> { let mut p = [a, a]; p[0] = a; println("own"); return p; }
+}
+fn last<S: Source<T, N>, T, const N>(mut s: S) -> T { let b = s.block(); return b[N - 1]; }
+
+fn sources() {
+    let mut r = Ramp { at: 1 };
+    let mut c = Const { x: 2.5[V] };
+    println("{} {}", last(mut r), last(mut c));
+    println("{} {} {}", r.pick(1, 0), r.pick(9 as u8, -1), c.pick(0, 0.0[V]));
+    println("{} {}", r.pair(true)[1], c.pair::<i32>(7)[0]);
+}
+
+// ---- enums and state machines
+trait Light { fn next(mut self); fn code(self) -> i32; fn start() -> Self; }
+enum Lamp { Red, Green }
+impl Light for Lamp {
+    fn next(mut self) { self = match self { Self::Red => Self::Green, Lamp::Green => Lamp::Red }; }
+    fn code(self) -> i32 { return if self == Self::Red { 0 } else { 1 }; }
+    fn start() -> Self { return Self::Red; }
+}
+fsm Motor initial(Off) {
+    state Off -> On;
+    state On -> Off;
+}
+trait Make { fn new() -> Self; }
+impl Make for Motor { fn new() -> Motor { let mut m = Motor::new(); m -> On; return m; } }
+impl Light for Motor {
+    fn next(mut self) { match self { Motor::Off => { self -> On; } Motor::On => { self -> Off; } } }
+    fn code(self) -> i32 { return if self == Motor::On { 11 } else { 10 }; }
+    fn start() -> Self { return Self::new(); }
+}
+fn walk<L: Light>() {
+    let mut l = L::start();
+    let a = l.code();
+    l.next();
+    print("{} {} ", a, l.code());
+    l.next();
+    println("{}", l.code());
+}
+fn make<M: Make + Light>() -> i32 { return M::new().code(); }
+
+// `T` compares with itself
+trait Order<T> { fn before(self, o: T) -> bool; }
+struct Job { due: i32 }
+impl Order<Self> for Job { fn before(self, o: Job) -> bool { return self.due < o.due; } }
+fn earliest<T: Order<T>>(a: T, b: T) -> T { return if a.before(b) { a } else { b }; }
+
+fn main() {
+    sensors();
+    values();
+    sources();
+    walk::<Lamp>();
+    walk::<Motor>();
+    println("{}", make::<Motor>());
+    println("{}", earliest(Job { due: 5 }, Job { due: 3 }).due);
+}

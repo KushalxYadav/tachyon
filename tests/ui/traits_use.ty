@@ -1,0 +1,159 @@
+// Calls of functions that a type has from a trait.
+import mods::sense;
+import mods::sense as other;
+
+trait Sensor<[U]> {
+    fn read(mut self) -> f32[U];
+    fn rate() -> f32[Hz];
+    fn mix(self, mut o: Self) -> i32;
+    fn pick<A>(self, a: A) -> A { return a; }
+    fn both(self) -> i32 { return self.unknown(); } //~ E1006
+    fn local(self) -> i32 { return Self::nope() + self.raw; } //~ E1001 //~ E2011
+}
+trait Input { fn read(mut self) -> i32; fn id(self) -> i32; fn make() -> Self; }
+trait Tagged { fn tag(self) -> i32; }
+
+struct Lidar { raw: i32 }
+impl Lidar { fn id(self) -> i32 { return self.raw; } fn own(self) {} fn to(self) {} }
+impl Sensor<[m]> for Lidar {
+    fn read(mut self) -> f32[m] { return 1.0[m]; }
+    fn rate() -> f32[Hz] { return 1.0[Hz]; }
+    fn mix(self, mut o: Lidar) -> i32 { return 1; }
+}
+impl Input for Lidar {
+    fn read(mut self) -> i32 { return 1; }
+    fn id(self) -> i32 { return Self::make().raw; }
+    fn make() -> Lidar { return Lidar { raw: 1 }; }
+}
+struct Plain { x: i32 }
+struct Boxed<S: Sensor<[U]>, [U]> { s: S }
+impl Boxed<S, [U]> { fn go(mut self) -> f32[U] { return self.s.read(); } fn bad(self) { self.s.tag(); } } //~ E1006
+struct Deep { b: Boxed<Plain, [m]> } //~ E2019
+struct Deep2 { b: Boxed<Lidar, [s]> } //~ E2019
+struct Deep3 { b: Boxed<Lidar, [m]> }
+fn deep(b: Boxed<Side, [m]>) {} //~ E2019
+enum Side { L }
+
+// what a parameter has follows from its bounds alone
+fn p1<S>(mut s: S) { s.read(); } //~ E1006
+fn p2<S: Input>(mut s: S) -> f32 { return s.read(); } //~ E2001
+fn p3<S: Sensor<[m]>>(mut s: S) -> f32[s] { return s.read(); } //~ E2003
+fn p4<S: Sensor<[m]>>(s: S) -> f32[m] { return s.read(); } //~ E3002
+fn p5<S: Sensor<[m]> + Input>(mut s: S) { s.read(); } //~ E1006
+fn p6<S: Sensor<[m]> + Input>(mut s: S) -> i32 { Sensor::read(mut s); return Input::read(mut s); }
+fn p7<S: Input>(s: S) { s.own(); } //~ E1006
+fn p8<S: Input>(s: S) -> i32 { return s.raw; } //~ E2011
+fn p9<S: Input>(mut s: S) { need(mut s); } //~ E2019
+fn p10<S: Sensor<[U]>, [U]>(mut s: S) { need(mut s); } //~ E2019
+fn p11<S: Input>(s: S) { S::tag(s); S::id(s); S::zip(); } //~ E1001 //~ E1001
+fn p12<T: Num>() { T::max(); } //~ E1001
+fn p13<S: Input>() -> S { return S { raw: 1 }; } //~ E1003
+fn p14<S: Input>(s: S) -> S { return S::make::<i32>(); } //~ E1003
+fn p15<S: Input>(s: S) -> S { return S::<i32>::make(); } //~ E1003
+fn p16<S: Input>(s: S, t: S) -> bool { return s == t; } //~ E2011
+fn p17<S: Sensor<[m]>>(s: S, mut t: S) -> i32 { return s.mix(t); } //~ E3003
+fn p18<S: Sensor<[m]>>(mut s: S) -> i32 { return s.mix(mut s); } //~ E3001
+fn need<S: Sensor<[m]>>(mut s: S) {}
+fn type_only<S: Sensor<[m]>>() {}
+fn chain<A: Sensor<[U]>, B: Sensor<[U]>, [U]>(mut a: A, mut b: B) -> f32[U] { return a.read() + b.read(); }
+
+fn uses() {
+    let mut l = Lidar { raw: 1 };
+    let mut p = Plain { x: 1 };
+    l.read(); //~ E1006
+    let a: f32[m] = Sensor::read(mut l);
+    let b: i32 = Input::read(mut l);
+    let c: i32 = l.id(); // its own
+    let d: i32 = Input::id(l);
+    Sensor::read(l); //~ E3003
+    Sensor::read(mut p); //~ E2019
+    Sensor::read(mut 1); //~ E2019
+    Sensor::read(); //~ E1007
+    Sensor::rate(); //~ E2008
+    Sensor::<[m]>::read(mut l); //~ E1003
+    Sensor::nope(); //~ E1001
+    Sensor::X; //~ E1001
+    let e = Sensor {}; //~ E1003
+    p.read(); //~ E1006
+    p.pick(1); //~ E1006
+    Plain::rate(); //~ E1001
+    l.rate(); //~ E1006
+    l.pick(1, 2); //~ E1007
+    l.pick::<i32>(true); //~ E2001
+    l.pick::<i32, i32>(1); //~ E1003
+    l.to[m](); //~ E1006
+    let f: i32 = l.pick(2);
+    need(mut p); //~ E2019
+    need(mut 3); //~ E2019
+    need::<Plain>(mut p); //~ E2019
+    type_only(); //~ E2008
+    type_only::<Plain>(); //~ E2019
+    type_only::<i32>(); //~ E2019
+    type_only::<Lidar>();
+    let g = Input::make(); //~ E2008
+    let h: Lidar = Input::make();
+    let i: Plain = Input::make(); //~ E2019
+    let mut j = Boxed { s: p }; //~ E2019
+    let mut k = Boxed { s: l };
+    let m1: f32[s] = k.go(); //~ E2003
+    let n: Boxed<Lidar, [s]> = Boxed { s: l }; //~ E2019
+    let o = Boxed::<Lidar, [m]> { s: l };
+    let mut pr = 1;
+    probe(mut pr); //~ E2019
+}
+fn probe<S: sense::Sensor<[m]>>(mut s: S) {}
+fn modules(mut p: sense::Probe) {
+    p.code(); //~ E1010
+    p.open();
+    other::Open::open(p);
+    sense::Secret::code(p); //~ E1010
+    sense::coded(p);
+    p.read(); //~ E1006
+}
+
+// every bound counts, and what is written wins over what a type implements
+trait Source<T> { fn next(self) -> T; fn eat(self, t: T); }
+struct Bytes { b: u8 }
+impl Source<u8> for Bytes { fn next(self) -> u8 { return self.b; } fn eat(self, t: u8) {} }
+fn both_of<S: Source<u8> + Tagged>(s: S) {}
+fn first<S: Source<T>, T>(s: S) -> T { return s.next(); }
+fn feed<S: Source<T>, T>(s: S, t: T) { s.eat(t); }
+struct Own { x: i32 }
+impl Own { fn a(self) -> Self { return Self::<i32> { x: 1 }; } fn b(self) -> Self { return Self { x: 1 }; } } //~ E1003
+fn sources(b: Bytes) {
+    both_of(b); //~ E2019
+    let a: u8 = first(b);
+    let c: i64 = first(b); //~ E2001
+    let d = first::<Bytes, i64>(b); //~ E2019
+    feed(b, 5);
+    feed(b, 5 as i64); //~ E2001
+    feed(b, 300); //~ E0003
+}
+
+// the type of the receiver is settled before the traits of the arguments
+struct Cell<T> { t: T }
+impl Cell<T> {
+    fn put<S: Source<T>>(mut self, s: S) { self.t = s.next(); }
+    fn make<S: Source<T>>(s: S) -> Cell<T> { return Cell { t: s.next() }; }
+}
+struct Height<[U]> { x: f32[U] }
+impl Height<[U]> { fn set<S: Sensor<[U]>>(mut self, mut s: S) { self.x = s.read(); } }
+fn back<S: Source<T>, T>(t: T, s: S) {}
+fn receivers(b: Bytes, x: i64, mut l: Lidar) {
+    let mut c = Cell { t: x };
+    c.put(b); //~ E2019
+    Cell::put(mut c, b); //~ E2001
+    Cell::<i64>::put(mut c, b); //~ E2019
+    Cell::<i64>::make(b); //~ E2019
+    let d: Cell<i64> = Cell::make(b); //~ E2001
+    let mut e = Cell::make(b);
+    e.put(b);
+    let mut h = Height { x: 1.0[s] as f32 };
+    h.set(mut l); //~ E2019
+    let mut k = Height { x: 1.0[m] as f32 };
+    k.set(mut l);
+    back(5, b);
+    back(x, b); //~ E2001
+}
+
+fn main() {}
