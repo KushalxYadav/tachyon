@@ -1,0 +1,134 @@
+// Generic functions, structs and methods, in one module and across two.
+import lib::filt as f;
+
+/// The larger of two values of any number type and unit.
+fn larger<T: Num>(a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+
+fn speed<T: Float>(from: T, to: T, dt: f32[s]) -> T[1/s] {
+    return (to - from) / dt.value() as T / 1.0[s];
+}
+
+struct Pid<T: Float[1], [E], [O]> {
+    kp: T[O/E],
+    ki: T[O/(E*s)],
+    sum: T[E*s],
+}
+
+impl Pid<T, [E], [O]> {
+    fn new(kp: T[O/E], ki: T[O/(E*s)]) -> Pid<T, [E], [O]> {
+        return Pid { kp: kp, ki: ki, sum: 0.0[E*s] };
+    }
+    @realtime
+    fn step(mut self, err: T[E], dt: T[s]) -> T[O] {
+        self.sum = self.sum + err * dt;
+        return self.kp * err + self.ki * self.sum;
+    }
+    fn map<R: Float[1]>(self, r: R) -> R { return self.kp.value() as R * r; }
+}
+
+struct Window<T, const N> { data: Array<T, N>, next: i32, full: bool }
+
+impl Window<T, N> {
+    fn filled(v: T) -> Window<T, N> { return Window { data: [v; N], next: 0, full: false }; }
+    fn push(mut self, v: T) {
+        self.data.set(self.next, v);
+        self.next += 1;
+        if self.next == N { self.next = 0; self.full = true; }
+    }
+    fn size(self) -> i32 { return N; }
+}
+
+fn total<T: Num, const N>(w: Window<T, N>, zero: T) -> T {
+    let mut t = zero;
+    for i in 0..N { t += w.data[i]; }
+    return t;
+}
+
+fn mean<T: Float, const N>(w: Window<T, N>, zero: T) -> T {
+    return total(w, zero) / (N as T).value();
+}
+
+struct Imu { ax: f::LowPass<f32, [m/s^2]>, n: Array<Side, SIZE> }
+const SIZE: i32 = 3;
+enum Side { L, R }
+const K: Pair<f32[m], i32> = Pair { a: 1.5[m], b: 2 };
+static mut P: Pair<u8, bool> = Pair { b: true, a: 9 };
+struct Pair<A, B> { a: A, b: B }
+impl Pair<A, B> {
+    fn swap(self) -> Pair<B, A> { return Pair { a: self.b, b: self.a }; }
+    fn with<C>(self, c: C) -> Pair<A, Pair<B, C>> { return Pair { a: self.a, b: Pair { a: self.b, b: c } }; }
+    fn to_first<C: Num[1]>(self, c: C) -> C { return c * 2; }
+}
+struct Plain { v: i32 }
+impl Plain { fn add<T: Int[1]>(self, t: T) -> i32 { return self.v + t as i32; } fn zero<T>(t: T) -> T { return t; } }
+fn div<T: Num>(a: T, b: T) -> Result<T, i32> { if b == b - b { return Err(1); } return Ok(a); }
+fn first<T, const N>(xs: Array<Option<T>, N>, d: T) -> T {
+    for i in 0..N { match xs[i] { Some(v) => { return v; } None => {} } }
+    return d;
+}
+fn zeros<const N>() -> Array<i16, N> { return [0; N]; }
+
+// instances with like names in C
+fn larger_i32(a: i32, b: i32) -> i32 { return a * 100 + b; }
+struct Pair_i32 { a: i32 }
+
+// one instance per list of arguments, however it is written
+fn grid<T: Num, const W, const H>(v: T) -> Array<Array<T, W>, H> { return [[v; W]; H]; }
+fn trace_of<T: Num, const N>(m: Array<Array<T, N>, N>) -> T {
+    let mut t = m[0][0];
+    for i in 1..N { t += m[i][i]; }
+    return t;
+}
+
+// N adapts to the type it meets, like a literal
+fn weights<T: Float[1], const N>() -> Array<T, N> {
+    let mut w: Array<T, N> = [0.0; N];
+    for i in 0..N { w[i] = (i as T + 1.0) / N; }
+    return w;
+}
+fn as_types<const N>() -> i64 { let a: u8 = N; let b: i64 = N; return a as i64 + b * 2 + N; }
+
+fsm Gate initial(Shut) { state Shut -> Open; state Open -> Shut; }
+fn through<T>(mut g: Gate, x: T) -> T where g in Shut -> Shut { g -> Open; g -> Shut; return x; }
+
+// recursion with the same arguments needs one instance
+fn power<T: Num[1]>(x: T, n: i32) -> T { return if n <= 0 { 1 as T } else { x * power(x, n - 1) }; }
+
+fn main() {
+    println("{} {} {}", larger(3, 4), larger(2.5[m], 1.0[m]), larger::<u8>(200, 7));
+    let mut p = Pid::<f32, [deg], [V]>::new(2.0[V/deg], 0.5[V/(deg*s)]);
+    println("{}", p.step(10.0[deg], 0.1[s]));
+    println("{}", p.map(2.0 as f64));
+    let mut q: Pid<f64, [m], [N]> = Pid::new(1.0[N/m], 0.0[N/(m*s)]);
+    println("{}", q.step(3.0[m], 0.1[s]));
+    let mut w = Window::<f32[m], 4>::filled(1.0[m]);
+    w.push(5.0[m]);
+    println("{} {} {}", total(w, 0.0[m]), mean(w, 0.0[m]), w.size());
+    println("{}", speed(1.0[m] , 3.0[m], 0.5[s]));
+    let mut imu = Imu { ax: f::LowPass::new(0.5, 0.0[m/s^2]), n: [Side::L; SIZE] };
+    println("{} {}", imu.ax.feed(4.0[m/s^2]), imu.ax.feed(4.0[m/s^2]));
+    let mut l = f::LowPass::<f64, [deg]>::new(0.25, 0.0[deg]);
+    println("{} {}", l.feed(8.0[deg]), f::pick(div(3[m], 1[m]), 4[m]));
+    let r: Result<i64, bool> = Err(true);
+    println("{} {}", f::pick(r, 7), f::pick::<u8, i8>(Err(1), 200));
+    println("{} {} {} {}", K.swap().a, K.swap().swap().a, P.swap().b, K.with(true).b.b);
+    println("{} {}", K.to_first::<f32>(1.25), Plain { v: 3 }.add(4 as u8));
+    println("{} {}", first([None, Some(2.5)], 1.0), first([None], Plain::zero(3)));
+    let z: Array<i16, 5> = zeros();
+    println("{} {}", z.len(), zeros::<7>().len());
+    let pp: Pair<Option<f32>, Array<u8, 2>> = Pair { a: None, b: [1, 2] };
+    println("{} {}", pp.a.is_none(), pp.b[1]);
+    println("{} {}", larger_i32(1, 2), larger(1, 2));
+    println("{} {}", Pair_i32 { a: 1 }.a, Pair { a: 1, b: 2 }.b);
+    println("{} {}", larger(1.0[m/s], 2.0[m/s]), larger(1.0[m*s], 3.0[m*s]));
+    println("{} {}", larger(1.0[m^2], 2.0[m^2]), larger(1.0[m^-2], 3.0[m^-2]));
+    let g: Array<Array<f32[m], 3>, 3> = grid(1.5[m]);
+    println("{} {}", trace_of(g), grid::<u8, 2, 4>(7).len());
+    let ws: Array<f32, 4> = weights();
+    println("{} {} {}", ws[0], ws[3], as_types::<9>());
+    let mut gate = Gate::new();
+    println("{} {}", through(mut gate, 2.5[V]), gate == Gate::Shut);
+    println("{} {}", power(3, 4), power(0.5, 3));
+}

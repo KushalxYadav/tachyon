@@ -352,6 +352,7 @@ impl<'e, 'a> Walk<'e, 'a> {
             | ExprKind::EnumVariant(..)
             | ExprKind::FsmState(..)
             | ExprKind::FsmNew(_)
+            | ExprKind::Length(_)
             | ExprKind::Error => Some(0),
             // the whole object is zero-filled
             ExprKind::None | ExprKind::RingNew => Some(self.copy(&e.ty)),
@@ -681,6 +682,7 @@ pub fn analyze(
         if f.is_extern {
             continue;
         }
+        let from = diags.items.len();
         let w = &wa.fns[fid];
         match w.cycles {
             None => {
@@ -721,6 +723,7 @@ pub fn analyze(
             }
             _ => {}
         }
+        diags.in_instance(from, &f.name, f.instance_of);
     }
 
     if let Some(mhz) = cpu_mhz {

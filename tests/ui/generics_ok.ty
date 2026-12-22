@@ -1,0 +1,95 @@
+// Generic functions, structs and methods that must be accepted.
+import mods::filt as f;
+
+fn larger<T: Num>(a: T, b: T) -> T { return if a > b { a } else { b }; }
+fn sign<T: Signed>(a: T) -> i32 { return if a < -a { -1 } else { 1 }; }
+fn square<T: Num[1]>(a: T) -> T { return a * a + 1; }
+fn norm<T: Float>(a: T, b: T) -> T { return sqrt(a * a + b * b); }
+fn parity<T: Int[1]>(a: T) -> bool { return a % 2 == 0 && a & 1 == 0; }
+fn swap<T>(mut a: T, mut b: T) { let t = a; a = b; b = t; }
+fn rate<T: Float[1], [U]>(a: T[U], dt: T[s]) -> T[U/s] { return a / dt; }
+fn area<[U], [X]>(a: f32[U], b: f32[X]) -> f32[U*X] { return a * b; }
+fn sum<T: Num, const N>(xs: Array<T, N>) -> T {
+    let mut s = xs[0];
+    for i in 1..N { s += xs[i]; }
+    return s;
+}
+fn mean<T: Float[1], const N>(xs: Array<T, N>) -> T { return sum(xs) / (N as T); }
+fn half<T: Int[1]>(x: T) -> Result<T, bool> { return if parity(x) { Ok(x / 2) } else { Err(false) }; }
+fn zeros<const N>() -> Array<i16, N> { return [0; N]; }
+fn first<T, const N>(xs: Array<Option<T>, N>, d: T) -> T {
+    for i in 0..xs.len() { match xs[i] { Some(v) => { return v; } None => {} } }
+    return d;
+}
+
+// used before it is declared, with another struct inside
+struct Holder { p: Pair<f32[m], Pair<i32, bool>> }
+struct Pair<A, B> { a: A, b: B }
+impl Pair<A, B> {
+    fn flip(self) -> Pair<B, A> { return Pair { a: self.b, b: self.a }; }
+    fn with<C>(self, c: C) -> Pair<A, C> { return Pair { a: self.a, b: c }; }
+    fn both<T: Num>(self, x: T, y: T) -> T { return x + y; }
+}
+
+struct Queue<T, const N> { buf: RingBuf<T, N>, lost: u32 }
+impl Queue<T, N> {
+    fn new() -> Queue<T, N> { return Queue { buf: RingBuf::new(), lost: 0 }; }
+    fn put(mut self, x: T) { if self.buf.is_full() { self.lost += 1; } self.buf.push(x); }
+}
+
+const K: Pair<f32[m], i32> = Pair { a: 1.5[m], b: 2 };
+static mut Q: Pair<u8, bool> = Pair { b: true, a: 9 };
+
+fsm M initial(A) { state A -> B; state B -> A; }
+fn twice<T>(mut m: M, x: T) -> T where m in A -> A { m -> B; m -> A; return x; }
+
+// the parameters of a generic caller serve as arguments
+fn all<T: Float, [U], const N>(xs: Array<T, N>, k: T[U], r: f32[U]) -> T[U] {
+    let p = Pair { a: xs, b: k };
+    let q = p.flip().a;
+    let w: Pair<T, i32> = Pair { a: xs[0], b: N };
+    let mut a = xs[0];
+    let mut b = w.a;
+    swap(mut a, mut b);
+    let l = larger(larger::<T>(a, b), sum(xs));
+    let n = norm(l.value(), 1.0 as T);
+    let u = area(r, r) / r;
+    return larger(q, k) * n * (u as T) / (r as T);
+}
+
+@realtime @stack_max(4096) @wcet_max(20000)
+fn control(x: f32[deg]) -> f32[V] {
+    let mut lp = f::LowPass::<f32, [deg]>::new(0.5, 0.0[deg]);
+    let y = lp.feed(x);
+    return y * 2.0[V/deg];
+}
+
+fn main() {
+    let a = larger(1, 2) + larger(1, 2 as i32);
+    let b: u8 = larger(1, 2);
+    let c: f32[m] = larger(1.0[m], 2.0[m]);
+    let d: f64 = square(1.5);
+    let e = parity(3 as u64) && sign(-2.5[m/s]) == 1;
+    let g = rate(3.0[m], 0.5[s]) + 1.0[m/s];
+    let h: f32[m*s] = area(1.0[m], 2.0[s]);
+    let i = area::<[m], [1]>(1.0[m], 2.0);
+    let j: Array<i16, 4> = zeros();
+    let k = zeros::<7>().len() + j.len();
+    let l = first([None, Some(2.5)], 1.0) + first([None], 1.0);
+    let m = mean([1.0, 2.0]) + mean::<f64, 3>([1.0, 2.0, 3.0]);
+    let n: Holder = Holder { p: Pair { a: 1.0[m], b: Pair { a: 1, b: true } } };
+    let o = n.p.b.flip().a && K.with(true).b && Q.flip().a;
+    let p = K.both(1.0[m], 2.0[m]) + K.both::<f64[m]>(1.0[m], 2.0[m]);
+    let mut q: Queue<f32[m], 4> = Queue::new();
+    q.put(1.0[m]);
+    let mut r = Queue::<Pair<i32, bool>, 2>::new();
+    r.put(Pair { a: 1, b: false });
+    let s = f::pick(half(3), 4) + f::pick::<i32, bool>(Err(true), 4);
+    let mut mm = M::new();
+    let t = twice(mut mm, 2.0[m]);
+    let u = all([1.0[m], 2.0[m]], 2.0[N*m], 1.0[N]);
+    let v = Pair::<f32, Option<i32>> { a: 1.0, b: None };
+    let mut w = Pair { a: 1, b: 2 };
+    swap(mut w.a, mut w.b);
+    println("{}", control(1.0[deg]));
+}

@@ -145,7 +145,9 @@ pub fn verify(prog: &Program, diags: &mut Diags) {
     let mut c = Checker { prog, own: prog.fns.iter().map(own).collect(), diags };
     for f in &prog.fns {
         if let Some(b) = &f.body {
+            let from = c.diags.items.len();
             body_calls(b, &mut |e| c.call(e));
+            c.diags.in_instance(from, &f.name, f.instance_of);
         }
     }
 }

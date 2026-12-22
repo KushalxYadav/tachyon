@@ -1,0 +1,24 @@
+// Constants must fit the types and sizes of each instance, a static may not be
+// reached twice, and instances may not go on forever.
+fn add300<T: Int[1]>(x: T) -> T { return x + 300; } //~ E0003
+fn third<T, const N>(a: Array<T, N>) -> T { return a[2]; } //~ E3004
+fn in_metres<T: Num[1]>(x: T) -> bool { let y: T[m] = 1[m] as T; return y > y; } //~ E2006 //~ E2012
+static mut W: i32 = 0;
+fn store<T: Int[1]>(mut t: T) { W = 3; }
+
+fn nest<T>(x: T) -> i32 { return nest(Some(x)); } //~ E2020
+struct Inf<T> { x: Option<Inf<Array<T, 2>>> } //~ E2020
+fn raise<[U]>(x: f32[U]) -> f32 { return raise(x * x); } //~ E2007
+
+fn main() {
+    add300(1);
+    add300(1 as u8);
+    add300(1 as i8);
+    in_metres(1 as i32);
+    in_metres(1 as u8);
+    third([1, 2, 3]);
+    third([1, 2]);
+    store(mut W); //~ E3001
+    nest(1);
+    raise(2.0[m]);
+}

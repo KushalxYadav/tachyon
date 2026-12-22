@@ -1,0 +1,30 @@
+// Indices are proven for each instance, with its sizes.
+fn at<T, const N>(a: Array<T, N>, i: i32) -> T {
+    if i >= 0 && i < N { return a[i]; }
+    return a[i]; //~ E3005
+}
+fn small<T, const N>(a: Array<T, N>, i: i32) -> T {
+    if i >= 0 && i < 4 { return a[i]; } //~ E3005
+    return a[0];
+}
+fn twice<T: Num, const N>(a: Array<T, N>) -> T {
+    let mut s = a[0];
+    for i in 0..N / 2 { s += a[i] + a[2 * i]; }
+    return s;
+}
+fn part<T, const N, const K>(a: Array<T, N>) -> Array<T, K> {
+    let mut out = [a[0]; K];
+    for i in 0..K { out[i] = a[i]; } //~ E3005
+    return out;
+}
+
+fn main() {
+    let i = 7;
+    at([1, 2, 3], i);
+    small([1, 2, 3, 4], i);
+    small([1, 2, 3], i);
+    twice([1, 2, 3]);
+    twice([1.0; 8]);
+    let x: Array<i32, 2> = part([1, 2, 3]);
+    let y: Array<i32, 4> = part([1, 2, 3]);
+}

@@ -1,0 +1,33 @@
+// What depends on the arguments is proven for each instance, and the message
+// says which one failed.
+@realtime @stack_max(256)
+fn fill<T, const N>(x: T) -> T { //~ E4005
+    let a = [x; N];
+    return a[0];
+}
+
+@realtime @wcet_max(400)
+fn sum<T: Num, const N>(a: Array<T, N>) -> T { //~ E4301
+    let mut s = a[0];
+    for i in 1..N { s += a[i]; }
+    return s;
+}
+
+@realtime fn again<T>(x: T) -> T { return again(x); } //~ E4001
+@realtime fn calls<T>(x: T) -> T { return plain(x); } //~ E4002
+fn plain<T>(x: T) -> T { return x; }
+
+fsm M initial(A) { state A -> B; state B -> A; }
+fn go<T>(mut m: M, x: T) { m -> B; } //~ E4101
+
+fn main() {
+    fill::<f32, 4>(1.0);
+    fill::<f32, 100>(1.0);
+    fill::<Array<f64, 40>, 2>([1.0; 40]);
+    sum([1, 2]);
+    sum([1; 200]);
+    again(1);
+    calls(1);
+    let mut m = M::new();
+    go(mut m, 1);
+}

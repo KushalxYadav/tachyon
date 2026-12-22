@@ -35,7 +35,9 @@ catalog! {
         "Two items, fields, parameters, variants or fsm states share the same name.",
     "E1003" => "undefined type":
         "A type name does not refer to a primitive, struct, enum, fsm or built-in container, or\n\
-         an `impl` block names a type that is not declared in the same module.",
+         an `impl` block names a type that is not declared in the same module. Also reported\n\
+         for the wrong number or kind of generic arguments (`Pid<f32, [m]>`), for an unknown\n\
+         bound, and for an `impl` that does not repeat the parameters of its generic type.",
     "E1004" => "unknown, missing or duplicate field":
         "A struct literal or field access names a field the struct does not have, omits a\n\
          field, or initialises a field twice.",
@@ -82,7 +84,9 @@ catalog! {
          127-bit integers. Convert to base units with `.to[..]()` before combining further.",
     "E2008" => "cannot infer type":
         "`None`, `Ok(..)`, `Err(..)`, `RingBuf::new()` and empty arrays need an expected type\n\
-         from an annotation, parameter or return type.",
+         from an annotation, parameter or return type. The arguments of a generic function or\n\
+         struct are found from the values passed to it and then from the expected type; write\n\
+         them out (`f::<f32[m], 8>(..)`) if those do not settle all of them.",
     "E2009" => "non-exhaustive match":
         "A `match` over an enum, bool, Option or Result does not cover every case.\n\
          Add the missing arms or a `_` arm.",
@@ -108,6 +112,15 @@ catalog! {
     "E2018" => "operand never produces a value":
         "An expression that always leaves the function or loop (`return`, `break`, `continue`)\n\
          is used where a value is needed. Write it as a statement of its own.",
+    "E2019" => "generic argument breaks a bound":
+        "A type parameter with a bound accepts only some types: `T: Num` any number, `Signed`\n\
+         signed integers and floats, `Int` integers, `Float` f32 and f64. `T: Float[1]` also\n\
+         fixes the unit. In a generic function, the caller's own parameter needs a bound that\n\
+         is at least as strict. `()` and `str` are never generic arguments.",
+    "E2020" => "endless generic instances":
+        "Each use of a generic item with new arguments makes a new instance of it. An item that\n\
+         uses itself with ever larger arguments (`f([x, x])` inside `f(x)`) would need\n\
+         infinitely many.",
     // ---- memory safety ---------------------------------------------------
     "E3001" => "exclusivity violation":
         "Law of Exclusivity: while a place is passed as `mut`, no other argument of the same\n\

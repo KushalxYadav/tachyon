@@ -1,0 +1,17 @@
+pub struct LowPass<T: Float[1], [U]> { alpha: T, y: T[U] }
+
+struct Hidden<T> { x: T }
+
+impl LowPass<T, [U]> {
+    @realtime pub fn new(alpha: T, y: T[U]) -> LowPass<T, [U]> { return LowPass { alpha: alpha, y: y }; }
+    @realtime pub fn feed(mut self, x: T[U]) -> T[U] {
+        self.y += self.alpha * (x - self.y);
+        return helper(self.y);
+    }
+    fn secret(self) -> T { return self.alpha; }
+}
+
+// private items may be used by the instances that other modules ask for
+@realtime fn helper<X>(x: X) -> X { let h = Hidden { x: x }; return h.x; }
+
+pub fn pick<T, E>(r: Result<T, E>, d: T) -> T { return match r { Ok(v) => v, Err(_) => d }; }

@@ -2,9 +2,49 @@
 //! and the C back end. All names are resolved; every expression carries its
 //! fully inferred type (units included).
 
+use std::collections::{HashMap, HashSet};
+
 use crate::ast::{BinOp, UnOp};
 use crate::diag::Span;
+use crate::symbols;
 use crate::units::{Scale, Unit};
+
+/// What a type parameter is known to be: the bound in `T: Float`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum NumClass {
+    Num,
+    Signed,
+    Int,
+    Float,
+}
+
+impl NumClass {
+    pub const ALL: [&'static str; 4] = ["Num", "Signed", "Int", "Float"];
+
+    pub fn from_name(s: &str) -> Option<NumClass> {
+        Some(match s {
+            "Num" => NumClass::Num,
+            "Signed" => NumClass::Signed,
+            "Int" => NumClass::Int,
+            "Float" => NumClass::Float,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        NumClass::ALL[self as usize]
+    }
+
+    /// Whether every value of kind `k` belongs to this class.
+    pub fn contains(self, k: NumKind) -> bool {
+        match self {
+            NumClass::Num => true,
+            NumClass::Signed => k.is_signed() || k.is_float(),
+            NumClass::Int => k.is_int(),
+            NumClass::Float => k.is_float(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum NumKind {
@@ -22,6 +62,8 @@ pub enum NumKind {
     IntLit,
     /// An unsuffixed float literal whose concrete type is not yet fixed.
     FloatLit,
+    /// A type parameter, in the body of a generic item.
+    Param(u32, NumClass),
 }
 
 impl NumKind {
@@ -55,15 +97,20 @@ impl NumKind {
             NumKind::F64 => "f64",
             NumKind::IntLit => "{integer}",
             NumKind::FloatLit => "{float}",
+            NumKind::Param(id, _) => symbols::name(id),
         }
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, NumKind::F32 | NumKind::F64 | NumKind::FloatLit)
+        matches!(self, NumKind::F32 | NumKind::F64 | NumKind::FloatLit | NumKind::Param(_, NumClass::Float))
     }
 
+    /// Known to be an integer: `T: Num` is neither an integer nor a float.
     pub fn is_int(self) -> bool {
-        !self.is_float()
+        match self {
+            NumKind::Param(_, c) => c == NumClass::Int,
+            k => !k.is_float(),
+        }
     }
 
     pub fn is_soft(self) -> bool {
@@ -71,11 +118,19 @@ impl NumKind {
     }
 
     pub fn is_signed(self) -> bool {
-        matches!(self, NumKind::I8 | NumKind::I16 | NumKind::I32 | NumKind::I64 | NumKind::IntLit)
+        matches!(
+            self,
+            NumKind::I8
+                | NumKind::I16
+                | NumKind::I32
+                | NumKind::I64
+                | NumKind::IntLit
+                | NumKind::Param(_, NumClass::Signed)
+        )
     }
 
     pub fn allows_units(self) -> bool {
-        matches!(self, NumKind::I32 | NumKind::I64 | NumKind::F32 | NumKind::F64 | NumKind::IntLit | NumKind::FloatLit)
+        !matches!(self, NumKind::I8 | NumKind::I16 | NumKind::U8 | NumKind::U16 | NumKind::U32 | NumKind::U64)
     }
 
     /// The concrete kind an unconstrained literal defaults to.
@@ -126,6 +181,8 @@ pub enum Type {
     RingBuf(Box<Type>, u64),
     Option(Box<Type>),
     Result(Box<Type>, Box<Type>),
+    /// A type parameter without a bound, in the body of a generic item.
+    Param(u32),
     /// Poison type after an error; compatible with everything.
     Error,
 }
@@ -197,6 +254,8 @@ pub struct StructDef {
     pub name: String,
     pub fields: Vec<(String, Type)>,
     pub span: Span,
+    /// Mentions a parameter of a generic item: it only exists for the checker.
+    pub generic: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -344,6 +403,8 @@ pub struct FnDef {
     pub attrs: FnAttrs,
     pub is_extern: bool,
     pub span: Span,
+    /// For an instance of a generic function, the code that first asked for it.
+    pub instance_of: Option<Span>,
     /// Locals; the first `params.len()` entries are the parameters.
     pub locals: Vec<Local>,
     pub body: Option<Block>,
@@ -497,6 +558,8 @@ pub enum ExprKind {
     Method(Method, Box<Expr>, Vec<Expr>),
     /// Unit rescale by an exact constant factor.
     Convert(Box<Expr>, Scale),
+    /// A `const` parameter, in the body of a generic item; see `symbols`.
+    Length(u64),
     /// Numeric cast to `self.ty`.
     Cast(Box<Expr>),
     StructLit(usize, Vec<Expr>),
@@ -699,6 +762,9 @@ impl Target {
     }
 }
 
+/// More bytes than any target has: larger types all count as this large.
+pub const MAX_SIZE: u64 = 1 << 40;
+
 pub fn align_up(v: u64, a: u64) -> u64 {
     if a <= 1 {
         v
@@ -711,6 +777,11 @@ impl Program {
     /// Source-level spelling of a type, units included.
     pub fn ty_str(&self, t: &Type) -> String {
         match t {
+            // `T` stands for a type with its unit, and `T[1/s]` for `T` times `1/s`
+            Type::Num(k @ NumKind::Param(id, _), u) => match u.try_div(&symbols::own_unit(*id)) {
+                Some(rest) if rest.is_dimensionless() => k.name().to_string(),
+                rest => format!("{}[{}]", k.name(), rest.unwrap_or(*u)),
+            },
             Type::Num(k, u) => {
                 if u.is_dimensionless() {
                     k.name().to_string()
@@ -725,67 +796,87 @@ impl Program {
             Type::Struct(i) => self.structs[*i].name.clone(),
             Type::Enum(i) => self.enums[*i].name.clone(),
             Type::Fsm(i) => self.fsms[*i].name.clone(),
-            Type::Array(t, n) => format!("Array<{}, {}>", self.ty_str(t), n),
-            Type::RingBuf(t, n) => format!("RingBuf<{}, {}>", self.ty_str(t), n),
+            Type::Array(t, n) => format!("Array<{}, {}>", self.ty_str(t), symbols::show_length(*n)),
+            Type::RingBuf(t, n) => format!("RingBuf<{}, {}>", self.ty_str(t), symbols::show_length(*n)),
             Type::Option(t) => format!("Option<{}>", self.ty_str(t)),
             Type::Result(a, b) => format!("Result<{}, {}>", self.ty_str(a), self.ty_str(b)),
+            Type::Param(id) => symbols::name(*id).into(),
             Type::Error => "{error}".into(),
         }
     }
 
     /// (size, align) in bytes, mirroring the C layout of the emitted type.
+    /// Sizes stop at `MAX_SIZE`, so that sums of them cannot overflow.
     pub fn layout(&self, t: &Type, target: &Target) -> (u64, u64) {
-        match t {
+        self.layout_in(t, target, &mut HashMap::new())
+    }
+
+    /// `known` holds the structs done so far: each is laid out once, however
+    /// often it occurs.
+    fn layout_in(&self, t: &Type, target: &Target, known: &mut HashMap<usize, (u64, u64)>) -> (u64, u64) {
+        let (size, align) = match t {
             Type::Num(k, _) => {
                 let s = k.size();
                 (s, s)
             }
             Type::Bool => (1, 1),
             Type::Str => (target.ptr_size, target.ptr_size),
-            Type::Void | Type::Never | Type::Error => (0, 1),
+            Type::Void | Type::Never | Type::Error | Type::Param(_) => (0, 1),
             Type::Enum(_) | Type::Fsm(_) => (4, 4),
             Type::Struct(i) => {
+                if let Some(l) = known.get(i) {
+                    return *l;
+                }
                 let mut off = 0;
                 let mut al = 1;
                 for (_, ft) in &self.structs[*i].fields {
-                    let (s, a) = self.layout(ft, target);
+                    let (s, a) = self.layout_in(ft, target, known);
                     off = align_up(off, a) + s;
                     al = al.max(a);
                 }
-                (align_up(off.max(1), al), al)
+                let l = (align_up(off.max(1), al).min(MAX_SIZE), al);
+                known.insert(*i, l);
+                l
             }
             Type::Array(e, n) => {
-                let (s, a) = self.layout(e, target);
-                (align_up(s * n, a).max(1), a)
+                let (s, a) = self.layout_in(e, target, known);
+                (align_up(s.saturating_mul(*n).min(MAX_SIZE), a).max(1), a)
             }
             Type::RingBuf(e, n) => {
-                let (s, a) = self.layout(e, target);
+                let (s, a) = self.layout_in(e, target, known);
                 let al = a.max(4);
-                (align_up(s * n + 8, al), al)
+                (align_up(s.saturating_mul(*n).min(MAX_SIZE) + 8, al), al)
             }
             Type::Option(e) => {
-                let (s, a) = self.layout(e, target);
+                let (s, a) = self.layout_in(e, target, known);
                 let s = s.max(1);
                 (align_up(align_up(1, a) + s, a), a)
             }
             Type::Result(ok, err) => {
-                let (s1, a1) = self.layout(ok, target);
-                let (s2, a2) = self.layout(err, target);
+                let (s1, a1) = self.layout_in(ok, target, known);
+                let (s2, a2) = self.layout_in(err, target, known);
                 let al = a1.max(a2).max(1);
                 let off = align_up(1, a1) + s1.max(1);
                 let off = align_up(off, a2) + s2.max(1);
                 (align_up(off, al), al)
             }
-        }
+        };
+        (size.min(MAX_SIZE), align)
     }
 
     /// Whether a type contains an fsm value anywhere (by value).
     pub fn contains_fsm(&self, t: &Type) -> bool {
+        self.fsm_within(t, &mut HashSet::new())
+    }
+
+    fn fsm_within(&self, t: &Type, seen: &mut HashSet<usize>) -> bool {
         match t {
             Type::Fsm(_) => true,
-            Type::Struct(i) => self.structs[*i].fields.iter().any(|(_, ft)| self.contains_fsm(ft)),
-            Type::Array(e, _) | Type::RingBuf(e, _) | Type::Option(e) => self.contains_fsm(e),
-            Type::Result(a, b) => self.contains_fsm(a) || self.contains_fsm(b),
+            Type::Struct(i) => {
+                seen.insert(*i) && self.structs[*i].fields.iter().any(|(_, ft)| self.fsm_within(ft, seen))
+            }
+            Type::Array(e, _) | Type::RingBuf(e, _) | Type::Option(e) => self.fsm_within(e, seen),
+            Type::Result(a, b) => self.fsm_within(a, seen) || self.fsm_within(b, seen),
             _ => false,
         }
     }
@@ -892,6 +983,7 @@ pub fn visit_children<'e>(e: &'e Expr, f: &mut dyn FnMut(&'e Expr)) {
         | ExprKind::RingNew
         | ExprKind::Break
         | ExprKind::Continue
+        | ExprKind::Length(_)
         | ExprKind::Error => {}
         ExprKind::Field(b, _) => f(b),
         ExprKind::Index(a, b) | ExprKind::Binary(_, a, b) | ExprKind::Assign(a, b) => {

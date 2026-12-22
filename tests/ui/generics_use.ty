@@ -1,0 +1,64 @@
+// The arguments of generic items: found from the values, from the expected
+// type, or written out; and checked against the bounds.
+fn larger<T: Num>(a: T, b: T) -> T { return if a > b { a } else { b }; }
+fn half<T: Float[1]>(a: T) -> T { return a / 2.0; }
+fn bits<T: Int>(a: T) -> i32 { return 1; }
+fn sign<T: Signed>(a: T) -> bool { return a < -a; }
+fn keep<T>(a: T) -> T { return a; }
+fn len<T, const N>(a: Array<T, N>) -> i32 { return N; }
+fn zeros<const N>() -> Array<i16, N> { return [0; N]; }
+fn make<T: Num[1]>() -> T { return 1 as T; }
+fn product<[U], [X]>(a: f32[U*X], b: f32[U]) -> f32[X] { return a / b; }
+fn cube<[U]>(a: f32[U^3]) -> bool { return a > a; }
+fn change<T: Num>(mut a: T, b: T) { a = b; }
+fn wrap<T>(a: Option<T>, b: T) -> T { return a.unwrap_or(b); }
+
+struct Filter<T: Float[1], [U]> { y: T[U] }
+impl Filter<T, [U]> { fn new(y: T[U]) -> Filter<T, [U]> { return Filter { y: y }; } }
+struct Ring<const N> { d: Array<u8, N> }
+
+fn main() {
+    // bounds
+    let a = larger(true, false); //~ E2019
+    let b = half(1.0[m]); //~ E2003
+    let c = half(1 as i32); //~ E2019
+    let d = bits(1.0); //~ E2019
+    let e = sign(1 as u8); //~ E2019
+    let f = keep("text"); //~ E2019
+    let g = half::<f32[m]>(1.0); //~ E2019
+    let h: Filter<i32, [m]> = Filter { y: 1[m] }; //~ E2019
+    let i = Filter::<u8, [m]>::new(1); //~ E2019
+    let j = len([1.0, 2.0]) + len(3); //~ E2001
+    let ja = Filter::new(true); //~ E2019
+    let jb = keep(Filter { y: [1.0] }); //~ E2019
+    // values that disagree
+    let k = larger(1 as i32, 2 as u8); //~ E2001
+    let l = larger(1.0[m], 2.0[s]); //~ E2003
+    let m1: i32[m] = larger(1[s], 2[s]); //~ E2003
+    let n: f32 = keep(1 as i32); //~ E2001
+    let o = product(1.0[m*s], 1.0[kg]) + 1.0[m]; //~ E2002
+    let p = cube(1.0[m^2]); //~ E2008
+    // not enough is known
+    let q = make(); //~ E2008
+    let r = zeros(); //~ E2008
+    let s = keep(None); //~ E2008
+    make(); //~ E2008
+    let t = Filter { y: None }; //~ E2008
+    // written arguments
+    let u = zeros::<0>(); //~ E2014
+    let v = zeros::<4294967296>(); //~ E2014
+    let w = zeros::<i32>(); //~ E2014
+    let x = make::<4>(); //~ E1003
+    let y = keep::<[m]>(1.0[m]); //~ E1003
+    let z: Ring<3> = Ring { d: [0, 0] }; //~ E2001
+    let aa = zeros::<4>() == zeros::<5>(); //~ E2011
+    // the usual rules for calls
+    let bb = keep(); //~ E1007
+    let mut cc = 1.0[m];
+    change(cc, 2.0[m]); //~ E3003
+    change(mut cc, cc); //~ E3001
+    change(mut cc, 2.0[s]); //~ E2003
+    let dd = wrap(None, 1.0[m]) + wrap(Some(1.0[s]), 1.0[s]); //~ E2002
+    let ee = make::<f32>() + make::<f64>(); //~ E2001
+    let ff = undefined::<i32>(1); //~ E1001
+}

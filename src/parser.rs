@@ -20,7 +20,7 @@ pub struct Parser<'d> {
     depth: u32,
     depth_reported: bool,
     /// The type of `self` while parsing an `impl` block.
-    self_ty: Option<Ident>,
+    self_ty: Option<(Ident, Vec<GenericArg>)>,
 }
 
 pub fn parse(toks: Vec<Token>, diags: &mut Diags) -> Program {
@@ -235,9 +235,18 @@ impl<'d> Parser<'d> {
 
     fn impl_decl(&mut self) -> PResult<ImplDecl> {
         let lo = self.expect(Tok::Impl)?;
+        if self.at(&Tok::Lt) {
+            let sp = self.span();
+            self.diags.push(
+                Diagnostic::error("E0101", sp, "`impl` takes no generic parameters of its own")
+                    .help("repeat the parameters of the type after its name: `impl Filter<T, [U]> { .. }`"),
+            );
+            self.generic_params()?;
+        }
         let target = self.ident()?;
+        let args = if self.at(&Tok::Lt) { self.generic_args()? } else { Vec::new() };
         self.expect(Tok::LBrace)?;
-        let saved = self.self_ty.replace(target.clone());
+        let saved = self.self_ty.replace((target.clone(), args.clone()));
         let mut fns = Vec::new();
         let mut result = Ok(());
         while !self.at(&Tok::RBrace) && !self.at(&Tok::Eof) {
@@ -262,7 +271,7 @@ impl<'d> Parser<'d> {
         self.self_ty = saved;
         result?;
         self.expect(Tok::RBrace)?;
-        Ok(ImplDecl { target, fns, span: lo.to(self.prev_span()) })
+        Ok(ImplDecl { target, args, fns, span: lo.to(self.prev_span()) })
     }
 
     fn static_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<StaticDecl> {
@@ -305,9 +314,10 @@ impl<'d> Parser<'d> {
             // receiver: `self` / `mut self` as the first parameter of a method
             if name.name == "self" && !self.at(&Tok::Colon) {
                 match (&self.self_ty, params.is_empty()) {
-                    (Some(t), true) => {
+                    (Some((t, args)), true) => {
+                        let (target, args) = (t.clone(), args.clone());
                         let ty = TypeExpr {
-                            kind: TypeExprKind::Named { module: None, name: t.clone(), args: Vec::new(), unit: None },
+                            kind: TypeExprKind::Named { module: None, name: target, args, unit: None },
                             span: name.span,
                         };
                         params.push(Param { mutable, name, ty, span: lo.to(self.prev_span()) });
@@ -391,12 +401,13 @@ impl<'d> Parser<'d> {
     fn fn_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<FnDecl> {
         self.expect(Tok::Fn)?;
         let name = self.ident()?;
+        let generics = self.generic_params()?;
         let params = self.params()?;
         let has_self = params.first().is_some_and(|p| p.name.name == "self" && p.ty.span == p.name.span);
         let ret = self.ret_type()?;
         let states = self.state_clauses()?;
         let body = self.block()?;
-        Ok(FnDecl { attrs, public, has_self, name, params, ret, states, body, span: lo.to(self.prev_span()) })
+        Ok(FnDecl { attrs, public, has_self, name, generics, params, ret, states, body, span: lo.to(self.prev_span()) })
     }
 
     fn extern_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<ExternDecl> {
@@ -429,6 +440,7 @@ impl<'d> Parser<'d> {
     fn struct_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<StructDecl> {
         self.expect(Tok::Struct)?;
         let name = self.ident()?;
+        let generics = self.generic_params()?;
         self.expect(Tok::LBrace)?;
         let mut fields = Vec::new();
         while !self.at(&Tok::RBrace) {
@@ -441,12 +453,24 @@ impl<'d> Parser<'d> {
             }
         }
         self.expect(Tok::RBrace)?;
-        Ok(StructDecl { attrs, public, name, fields, span: lo.to(self.prev_span()) })
+        Ok(StructDecl { attrs, public, name, generics, fields, span: lo.to(self.prev_span()) })
+    }
+
+    fn not_generic(&mut self, what: &str) -> PResult<()> {
+        if !self.at(&Tok::Lt) {
+            return Ok(());
+        }
+        let msg = format!("an {} cannot be generic", what);
+        self.diags.push(
+            Diagnostic::error("E0101", self.span(), msg).help("functions, methods and structs can have parameters"),
+        );
+        Err(())
     }
 
     fn enum_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<EnumDecl> {
         self.expect(Tok::Enum)?;
         let name = self.ident()?;
+        self.not_generic("enum")?;
         self.expect(Tok::LBrace)?;
         let mut variants = Vec::new();
         while !self.at(&Tok::RBrace) {
@@ -473,6 +497,7 @@ impl<'d> Parser<'d> {
     fn fsm_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<FsmDecl> {
         self.expect(Tok::Fsm)?;
         let name = self.ident()?;
+        self.not_generic("fsm")?;
         if !self.at_contextual("initial") {
             self.err_expected("`initial(State)`");
             return Err(());
@@ -532,23 +557,74 @@ impl<'d> Parser<'d> {
             module = Some(name);
             name = self.ident()?;
         }
-        let mut args = Vec::new();
-        if self.eat(&Tok::Lt) {
-            loop {
-                if let Tok::Int(v) = *self.peek() {
-                    let sp = self.bump().span;
-                    args.push(GenericArg::Int(v, sp));
-                } else {
-                    args.push(GenericArg::Type(self.ty()?));
-                }
-                if !self.eat(&Tok::Comma) {
-                    break;
-                }
-            }
-            self.expect(Tok::Gt)?;
-        }
+        let args = if self.at(&Tok::Lt) { self.generic_args()? } else { Vec::new() };
         let unit = if self.at(&Tok::LBracket) { Some(self.unit_brackets()?) } else { None };
         Ok(TypeExpr { kind: TypeExprKind::Named { module, name, args, unit }, span: lo.to(self.prev_span()) })
+    }
+
+    /// `<f32[m], 8, [m/s]>`
+    fn generic_args(&mut self) -> PResult<Vec<GenericArg>> {
+        self.expect(Tok::Lt)?;
+        let mut args = Vec::new();
+        loop {
+            if let Tok::Int(v) = *self.peek() {
+                let sp = self.bump().span;
+                args.push(GenericArg::Int(v, sp));
+            } else if self.at(&Tok::LBracket) {
+                let lo = self.span();
+                let mut u = self.unit_brackets()?;
+                u.span = lo.to(self.prev_span());
+                args.push(GenericArg::Unit(u));
+            } else {
+                args.push(GenericArg::Type(self.ty()?));
+            }
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(Tok::Gt)?;
+        Ok(args)
+    }
+
+    /// `<T, S: Float[1], [U], const N>` after the name of an item.
+    fn generic_params(&mut self) -> PResult<Vec<GenericParam>> {
+        let mut out = Vec::new();
+        if !self.eat(&Tok::Lt) {
+            return Ok(out);
+        }
+        loop {
+            let p = if self.eat(&Tok::LBracket) {
+                let name = self.ident()?;
+                self.expect(Tok::RBracket)?;
+                GenericParam { name, kind: GenericParamKind::Unit }
+            } else if self.eat(&Tok::Const) {
+                let name = self.ident()?;
+                if self.at(&Tok::Colon) {
+                    let sp = self.span();
+                    self.diags.push(
+                        Diagnostic::error("E0101", sp, "a `const` parameter has no type")
+                            .help("it is a size, and adapts to the integer type it is used with, like a literal"),
+                    );
+                    return Err(());
+                }
+                GenericParam { name, kind: GenericParamKind::Const }
+            } else {
+                let name = self.ident()?;
+                let mut bound = None;
+                if self.eat(&Tok::Colon) {
+                    let b = self.ident()?;
+                    let unit = if self.at(&Tok::LBracket) { Some(self.unit_brackets()?) } else { None };
+                    bound = Some((b, unit));
+                }
+                GenericParam { name, kind: GenericParamKind::Type { bound } }
+            };
+            out.push(p);
+            if !self.eat(&Tok::Comma) || self.at(&Tok::Gt) {
+                break;
+            }
+        }
+        self.expect(Tok::Gt)?;
+        Ok(out)
     }
 
     fn unit_brackets(&mut self) -> PResult<UnitExpr> {
@@ -846,6 +922,31 @@ impl<'d> Parser<'d> {
         })
     }
 
+    /// Whether the `<` here can only start generic arguments, as in `S<f32> {`
+    /// or `f<f32>(`: comparisons cannot be chained.
+    fn at_generic_args(&self) -> bool {
+        let (mut open, mut list) = (0, false);
+        for i in 0..64 {
+            match self.peek_at(i) {
+                Tok::Lt => open += 1,
+                Tok::Gt => open -= 1,
+                Tok::Comma => list = true,
+                Tok::Ident(_) | Tok::Int(_) | Tok::LBracket | Tok::RBracket => {}
+                Tok::Slash | Tok::Star | Tok::Caret | Tok::Minus => {}
+                _ => return false,
+            }
+            if open == 0 {
+                // `f(a < b, c > (d))` compares twice
+                return match self.peek_at(i + 1) {
+                    Tok::ColonColon | Tok::LBrace => true,
+                    Tok::LParen => !list,
+                    _ => false,
+                };
+            }
+        }
+        false
+    }
+
     fn binary(&mut self, min_prec: u8) -> PResult<Expr> {
         let saved = self.depth;
         let r = self.binary_inner(min_prec);
@@ -858,6 +959,13 @@ impl<'d> Parser<'d> {
         while let Some((op, prec, ntok)) = self.binop() {
             if prec < min_prec {
                 break;
+            }
+            if op == BinOp::Lt && matches!(lhs.kind, ExprKind::Path(_)) && self.at_generic_args() {
+                let d =
+                    Diagnostic::error("E0101", self.span(), "generic arguments in an expression are written `::<..>`")
+                        .help("without the `::`, `<` is a comparison");
+                self.diags.push(d);
+                return Err(());
             }
             self.enter()?;
             for _ in 0..ntok {
@@ -953,15 +1061,29 @@ impl<'d> Parser<'d> {
                 Tok::Dot => {
                     self.bump();
                     let name = self.ident()?;
+                    let mut targs = None;
+                    if self.at(&Tok::ColonColon) && self.peek_at(1) == &Tok::Lt {
+                        self.bump();
+                        let alo = self.span();
+                        let args = self.generic_args()?;
+                        targs = Some(PathArgs { seg: 0, args, span: alo.to(self.prev_span()) });
+                        if !self.at(&Tok::LParen) {
+                            self.err_expected("the arguments of the method call");
+                            return Err(());
+                        }
+                    }
                     if self.at(&Tok::LBracket) && name.name == "to" {
                         let unit = self.unit_brackets()?;
                         let args = self.call_args()?;
                         let span = e.span.to(self.prev_span());
-                        e = Expr { kind: ExprKind::Method { recv: Box::new(e), name, unit: Some(unit), args }, span };
+                        e = Expr {
+                            kind: ExprKind::Method { recv: Box::new(e), name, targs, unit: Some(unit), args },
+                            span,
+                        };
                     } else if self.at(&Tok::LParen) {
                         let args = self.call_args()?;
                         let span = e.span.to(self.prev_span());
-                        e = Expr { kind: ExprKind::Method { recv: Box::new(e), name, unit: None, args }, span };
+                        e = Expr { kind: ExprKind::Method { recv: Box::new(e), name, targs, unit: None, args }, span };
                     } else {
                         let span = e.span.to(name.span);
                         e = Expr { kind: ExprKind::Field(Box::new(e), name), span };
@@ -1016,9 +1138,17 @@ impl<'d> Parser<'d> {
             }
             Tok::Ident(_) => {
                 let mut path = vec![self.ident()?];
+                let mut targs: Vec<PathArgs> = Vec::new();
                 while self.at(&Tok::ColonColon) {
                     self.bump();
-                    path.push(self.ident()?);
+                    let seg = path.len() - 1;
+                    if self.at(&Tok::Lt) && targs.last().is_none_or(|t| t.seg != seg) {
+                        let alo = self.span();
+                        let args = self.generic_args()?;
+                        targs.push(PathArgs { seg, args, span: alo.to(self.prev_span()) });
+                    } else {
+                        path.push(self.ident()?);
+                    }
                 }
                 let is_struct_lit = path.len() <= 2
                     && !self.no_struct
@@ -1039,9 +1169,10 @@ impl<'d> Parser<'d> {
                         }
                     }
                     self.expect(Tok::RBrace)?;
-                    return Ok(Expr { kind: ExprKind::StructLit(name, fields), span: lo.to(self.prev_span()) });
+                    return Ok(Expr { kind: ExprKind::StructLit(name, targs, fields), span: lo.to(self.prev_span()) });
                 }
-                Ok(Expr { kind: ExprKind::Path(path), span: lo.to(self.prev_span()) })
+                let kind = if targs.is_empty() { ExprKind::Path(path) } else { ExprKind::GenericPath(path, targs) };
+                Ok(Expr { kind, span: lo.to(self.prev_span()) })
             }
             Tok::LParen if self.peek_at(1) == &Tok::RParen => {
                 self.bump();

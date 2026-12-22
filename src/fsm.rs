@@ -73,6 +73,7 @@ pub fn verify(prog: &Program, diags: &mut Diags) {
         if !contracts && !f.locals.iter().any(|l| prog.contains_fsm(&l.ty)) {
             continue;
         }
+        let from = diags.items.len();
         let mut fl = Flow {
             prog,
             f,
@@ -90,6 +91,7 @@ pub fn verify(prog: &Program, diags: &mut Diags) {
             let end = fl.block(body, Some(entry.clone()));
             fl.leave(&end, None);
         }
+        diags.in_instance(from, &f.name, f.instance_of);
     }
 }
 

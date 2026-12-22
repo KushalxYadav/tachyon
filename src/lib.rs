@@ -21,5 +21,6 @@ pub mod lexer;
 pub mod order;
 pub mod parser;
 pub mod realtime;
+pub mod symbols;
 pub mod units;
 pub mod wcet;

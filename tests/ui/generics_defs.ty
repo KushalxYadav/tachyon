@@ -1,0 +1,46 @@
+// A generic item is checked once, for any argument that its bounds allow.
+fn add<T>(a: T, b: T) -> T { return a + b; } //~ E2011
+fn same<T>(a: T, b: T) -> bool { return a == b; } //~ E2011
+fn neg<T: Num>(a: T) -> T { return -a; } //~ E2011
+fn neg_int<T: Int>(a: T) -> T { return -a; } //~ E2011
+fn neg_ok<T: Signed>(a: T) -> T { return -a; }
+fn bits<T: Num[1]>(a: T) -> T { return a & a; } //~ E2011
+fn root<T: Num>(a: T) -> T { return sqrt(a * a); } //~ E2011
+fn sq<T: Num>(a: T) -> T { return a * a; } //~ E2003
+fn sq_ok<T: Num[1]>(a: T) -> T { return a * a; }
+fn plus_one<T: Num>(a: T) -> T { return a + 1; } //~ E2002
+fn half<T: Num>(a: T) -> T { return a * 0.5; } //~ E2001
+fn half_ok<T: Float>(a: T) -> T { return a * 0.5; }
+fn mix<A: Num, B: Num>(a: A, b: B) -> A { return a + b; } //~ E2001
+fn as_i32<T: Num>(a: T) -> i32 { return a; } //~ E2001
+fn conv<[U]>(a: f32[U]) -> f32[m] { return a.to[m](); } //~ E2005
+fn scale<[U], [X]>(a: f32[U], b: f32[X]) -> f32[U] { return a + b; } //~ E2002
+fn product<[U], [X]>(a: f32[U], b: f32[X]) -> f32[U*X^2] { return a * b; } //~ E2003
+fn show<T>(a: T) { println("{}", a); } //~ E2011
+fn sizes<T, const N, const M>(a: Array<T, N>) -> Array<T, M> { return a; } //~ E2001
+fn call<T: Num>(a: T) -> T { return root_ok(a); } //~ E2019
+fn call_any<T>(a: T) -> T { return neg_ok(a); } //~ E2019
+fn call_unit<T: Num>(a: T) -> T { return sq_ok(a); } //~ E2003 //~ E2003
+fn root_ok<T: Float>(a: T) -> T { return sqrt(a * a); }
+fn field<T>(a: T) -> i32 { return a.x; } //~ E2011
+fn method<T: Num>(a: T) -> i32 { return a.go(); } //~ E1006
+
+struct Pair<A, B> { a: A, b: B }
+impl Pair<A, B> {
+    fn first(self) -> A { return self.b; } //~ E2001
+    fn swap(self) -> Pair<A, B> { return Pair { a: self.b, b: self.a }; } //~ E2001
+    fn wrong(self) { self.a = self.b; } //~ E3002 //~ E2001
+}
+struct Rec<T> { x: Option<Rec<T>> } //~ E2016
+struct Both<T> { x: Other<T> } //~ E2016
+struct Other<T> { x: Both<T>, y: T } //~ E2016
+
+// an item with an error is not checked again for each use
+fn main() {
+    add(1, 2);
+    add(1.0, 2.0);
+    neg(3);
+    sq(1.0);
+    let p = Pair { a: 1, b: true };
+    p.first();
+}

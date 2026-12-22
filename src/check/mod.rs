@@ -7,10 +7,13 @@ use std::collections::{HashMap, HashSet};
 use crate::ast;
 use crate::diag::{Diagnostic, Diags, Span};
 use crate::hir::*;
+use crate::symbols;
 use crate::units::{Scale, Unit};
+use generics::{GArg, Generics};
 
 mod calls;
 mod expr;
+mod generics;
 mod pat;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -18,6 +21,8 @@ pub(crate) enum TypeName {
     Struct(usize),
     Enum(usize),
     Fsm(usize),
+    /// A generic struct, not one of its instances.
+    Generic(usize),
 }
 
 impl TypeName {
@@ -26,6 +31,7 @@ impl TypeName {
             TypeName::Struct(i) => Type::Struct(i),
             TypeName::Enum(i) => Type::Enum(i),
             TypeName::Fsm(i) => Type::Fsm(i),
+            TypeName::Generic(_) => Type::Error,
         }
     }
 }
@@ -128,6 +134,7 @@ pub struct Checker<'a> {
     /// Methods and associated functions from `impl` blocks: (type, name) → fn.
     pub(crate) methods: HashMap<(TypeName, String), usize>,
     pub(crate) method_info: HashMap<usize, MethodInfo>,
+    pub(crate) g: Generics,
 }
 
 pub(crate) struct MethodInfo {
@@ -177,6 +184,7 @@ pub fn check_modules(mods: &[Module], diags: &mut Diags) -> Program {
         cur: 0,
         methods: HashMap::new(),
         method_info: HashMap::new(),
+        g: Generics::default(),
     };
     c.run(mods);
     c.p
@@ -209,7 +217,18 @@ pub(crate) fn suggest<'s>(name: &str, cands: impl Iterator<Item = &'s str>) -> O
 
 impl<'a> Checker<'a> {
     pub(crate) fn err(&mut self, d: Diagnostic) {
-        self.d.push(d);
+        let from = self.d.items.len();
+        match &self.g.current {
+            Some((name, at)) => {
+                self.d.push(d);
+                self.d.in_instance(from, name, Some(*at));
+            }
+            None => {
+                // the definition speaks for its instances
+                self.d.items.retain(|e| !(e.in_instance && e.code == d.code && e.span == d.span));
+                self.d.push(d);
+            }
+        }
     }
 
     pub(crate) fn ts(&self, t: &Type) -> String {
@@ -265,6 +284,7 @@ impl<'a> Checker<'a> {
             }
         }
         // 2. struct fields
+        self.define_generic_structs();
         for (mi, m) in mods.iter().enumerate() {
             self.cur = mi;
             for item in &m.ast.items {
@@ -286,6 +306,16 @@ impl<'a> Checker<'a> {
                 };
                 let key = (mi, name.name.clone());
                 if self.fn_names.get(&key) != Some(&usize::MAX) {
+                    continue;
+                }
+                if let Some(at) = self.g.fn_names.get(&key).copied() {
+                    if let ast::Item::Fn(f) = item {
+                        // a second function of this name is already reported
+                        if at == usize::MAX && !f.generics.is_empty() {
+                            let gf = self.declare_generic_fn(f, None);
+                            self.g.fn_names.insert(key, gf);
+                        }
+                    }
                     continue;
                 }
                 let mut def = self.fn_sig(name, params, ret, attrs, is_extern, span);
@@ -337,7 +367,8 @@ impl<'a> Checker<'a> {
         for id in 0..self.static_asts.len() {
             self.check_static(id);
         }
-        // 5. bodies
+        // 5. bodies: generic definitions, ordinary functions, then instances
+        self.check_definitions();
         for (mi, m) in mods.iter().enumerate() {
             self.cur = mi;
             for item in &m.ast.items {
@@ -360,6 +391,11 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        self.check_instances();
+        debug_assert!(
+            self.d.has_errors() || self.p.fns.iter().all(|f| f.locals.iter().all(|l| !self.is_open(&l.ty))),
+            "a generic parameter is left in an instance"
+        );
         // 6. entry point (root module only)
         if let Some(&fid) = self.fn_names.get(&(0, "main".to_string())) {
             if fid != usize::MAX && !self.p.fns[fid].is_extern {
@@ -401,9 +437,13 @@ impl<'a> Checker<'a> {
             ast::Item::Struct(s) => {
                 self.no_attrs(&s.attrs, "struct");
                 if self.declare_type(&s.name, s.public) {
+                    if !s.generics.is_empty() {
+                        self.declare_generic_struct(s);
+                        return;
+                    }
                     let idx = self.p.structs.len();
                     let name = self.qual(&s.name.name);
-                    self.p.structs.push(StructDef { name, fields: Vec::new(), span: s.name.span });
+                    self.p.structs.push(StructDef { name, fields: Vec::new(), span: s.name.span, generic: false });
                     self.type_names.insert((cur, s.name.name.clone()), TypeName::Struct(idx));
                 }
             }
@@ -457,6 +497,15 @@ impl<'a> Checker<'a> {
             ast::Item::Fn(f) => {
                 self.ident_ok(&f.name.name, f.name.span);
                 if self.declare_value(&f.name, f.public) {
+                    if !f.generics.is_empty() {
+                        self.g.fn_names.insert((cur, f.name.name.clone()), usize::MAX);
+                        if cur == 0 && f.name.name == "main" {
+                            self.err(
+                                Diagnostic::error("E2017", f.name.span, "the entry point `main` cannot be generic")
+                                    .help("declare it as `fn main()` or `fn main() -> i32`"),
+                            );
+                        }
+                    }
                     self.fn_names.insert((cur, f.name.name.clone()), usize::MAX);
                 }
             }
@@ -506,10 +555,26 @@ impl<'a> Checker<'a> {
             self.err(d);
             return;
         };
+        match tn {
+            TypeName::Generic(g) => {
+                if !self.impl_params_match(g, imp) {
+                    return;
+                }
+            }
+            _ if !imp.args.is_empty() => {
+                let sp = imp.args[0].span().to(imp.args[imp.args.len() - 1].span());
+                let msg = format!("type `{}` takes no generic arguments", imp.target.name);
+                self.err(Diagnostic::error("E1003", sp, msg));
+                return;
+            }
+            _ => {}
+        }
         for f in &imp.fns {
             self.ident_ok(&f.name.name, f.name.span);
             let mkey = (tn, f.name.name.clone());
-            let clash = self.methods.contains_key(&mkey) || matches!(tn, TypeName::Fsm(_)) && f.name.name == "new";
+            let clash = self.methods.contains_key(&mkey)
+                || self.g.methods.contains_key(&mkey)
+                || matches!(tn, TypeName::Fsm(_)) && f.name.name == "new";
             if clash {
                 let msg = if f.name.name == "new" && matches!(tn, TypeName::Fsm(_)) {
                     format!(
@@ -520,6 +585,11 @@ impl<'a> Checker<'a> {
                     format!("`{}::{}` is defined more than once", imp.target.name, f.name.name)
                 };
                 self.err(Diagnostic::error("E1002", f.name.span, msg));
+                continue;
+            }
+            if !f.generics.is_empty() || matches!(tn, TypeName::Generic(_)) {
+                let gf = self.declare_generic_fn(f, Some((imp.target.name.clone(), tn)));
+                self.g.methods.insert(mkey, gf);
                 continue;
             }
             let full = ast::Ident { name: format!("{}::{}", imp.target.name, f.name.name), span: f.name.span };
@@ -542,7 +612,7 @@ impl<'a> Checker<'a> {
     }
 
     pub(crate) fn method_names(&self, tn: TypeName) -> Vec<String> {
-        self.methods.keys().filter(|(t, _)| *t == tn).map(|(_, n)| n.clone()).collect()
+        self.methods.keys().chain(self.g.methods.keys()).filter(|(t, _)| *t == tn).map(|(_, n)| n.clone()).collect()
     }
 
     fn struct_fields(&mut self, s: &ast::StructDecl) {
@@ -552,6 +622,10 @@ impl<'a> Checker<'a> {
         if self.p.structs[idx].span != s.name.span {
             return; // duplicate declaration
         }
+        self.p.structs[idx].fields = self.fields_of(s);
+    }
+
+    pub(crate) fn fields_of(&mut self, s: &ast::StructDecl) -> Vec<(String, Type)> {
         let mut fields: Vec<(String, Type)> = Vec::new();
         for f in &s.fields {
             self.ident_ok(&f.name.name, f.name.span);
@@ -576,7 +650,7 @@ impl<'a> Checker<'a> {
         if fields.is_empty() {
             self.err(Diagnostic::error("E1004", s.name.span, "a struct must have at least one field"));
         }
-        self.p.structs[idx].fields = fields;
+        fields
     }
 
     // ================================================================ module-aware resolution
@@ -601,7 +675,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Report use of a private item from another module (E1010).
-    fn check_visible(&mut self, m: usize, public: bool, what: &str, name: &ast::Ident) {
+    pub(crate) fn check_visible(&mut self, m: usize, public: bool, what: &str, name: &ast::Ident) {
         if m != self.cur && !public {
             let d = Diagnostic::error(
                 "E1010",
@@ -989,9 +1063,13 @@ impl<'a> Checker<'a> {
         for (i, is_bad) in bad.iter().enumerate() {
             if *is_bad {
                 let s = &self.p.structs[i];
-                let d = Diagnostic::error("E2016", s.span, format!("recursive type `{}` has infinite size", s.name))
+                let span = s.span;
+                let d = Diagnostic::error("E2016", span, format!("recursive type `{}` has infinite size", s.name))
                     .help("Tachyon has no heap or pointers in data; restructure the type");
-                self.err(d);
+                if !self.d.items.iter().any(|d| d.code == "E2016" && d.span == span) {
+                    self.err(d); // once for all instances of a generic struct
+                }
+                self.break_struct(i);
                 // break the cycle so later passes terminate
                 let fields = std::mem::take(&mut self.p.structs[i].fields);
                 self.p.structs[i].fields = fields
@@ -1023,9 +1101,21 @@ impl<'a> Checker<'a> {
     pub(crate) fn eval_unit(&mut self, u: &ast::UnitExpr) -> Option<Unit> {
         match &u.kind {
             ast::UnitExprKind::One => Some(Unit::DIMENSIONLESS),
-            ast::UnitExprKind::Name(n) => match Unit::named(n) {
-                Some(u) => Some(u),
-                None => {
+            ast::UnitExprKind::Name(n) => match (self.param(n), Unit::named(n)) {
+                (Some(GArg::Unit(u)), _) => Some(*u),
+                (_, Some(u)) => Some(u),
+                (p, None) => {
+                    if p.is_some() {
+                        self.err(
+                            Diagnostic::error(
+                                "E1005",
+                                u.span,
+                                format!("`{}` is a generic parameter, but not a unit", n),
+                            )
+                            .help("a unit parameter is declared in brackets: `<[U]>`"),
+                        );
+                        return None;
+                    }
                     let mut d = Diagnostic::error("E1005", u.span, format!("unknown unit `{}`", n));
                     if let Some(s) = suggest(n, Unit::known_symbols()) {
                         d = d.help(format!("did you mean `{}`?", s));
@@ -1077,9 +1167,13 @@ impl<'a> Checker<'a> {
         ok
     }
 
-    fn generic_size(&mut self, arg: &ast::GenericArg) -> Option<u64> {
+    pub(crate) fn generic_size(&mut self, arg: &ast::GenericArg) -> Option<u64> {
         let (v, span) = match arg {
             ast::GenericArg::Int(v, sp) => (*v as i128, *sp),
+            ast::GenericArg::Unit(u) => {
+                self.err(Diagnostic::error("E2014", u.span, "array capacity must be an integer constant"));
+                return None;
+            }
             ast::GenericArg::Type(t) => {
                 let (module, name) = match &t.kind {
                     ast::TypeExprKind::Named { module, name, args, unit } if args.is_empty() && unit.is_none() => {
@@ -1090,6 +1184,9 @@ impl<'a> Checker<'a> {
                         return None;
                     }
                 };
+                if let (None, Some(GArg::Len(n))) = (module, self.param(&name.name)) {
+                    return Some(*n);
+                }
                 let m = match module {
                     Some(alias) => self.resolve_alias(alias)?,
                     None => self.cur,
@@ -1144,6 +1241,7 @@ impl<'a> Checker<'a> {
             }
             let Some(m) = self.resolve_alias(alias) else { return Type::Error };
             return match self.type_in(m, name) {
+                Some(TypeName::Generic(g)) => self.generic_type(g, args, t.span),
                 Some(tn) if args.is_empty() => tn.to_type(),
                 Some(_) => {
                     self.err(Diagnostic::error(
@@ -1199,6 +1297,12 @@ impl<'a> Checker<'a> {
             }
             return Type::Num(k, u);
         }
+        if let Some(p) = self.param(&name.name).cloned() {
+            if !args.is_empty() {
+                return nargs_err(self, 0);
+            }
+            return self.param_type(p, name, unit.as_ref());
+        }
         if let Some(ue) = unit {
             unit_err(self, ue, &name.name);
         }
@@ -1207,6 +1311,10 @@ impl<'a> Checker<'a> {
                 ast::GenericArg::Type(t) => c.resolve_type(t),
                 ast::GenericArg::Int(_, sp) => {
                     c.err(Diagnostic::error("E1003", *sp, "expected a type, found an integer"));
+                    Type::Error
+                }
+                ast::GenericArg::Unit(u) => {
+                    c.err(Diagnostic::error("E1003", u.span, "expected a type, found a unit"));
                     Type::Error
                 }
             }
@@ -1252,6 +1360,7 @@ impl<'a> Checker<'a> {
                 Type::Result(Box::new(a), Box::new(b))
             }
             other => match self.type_names.get(&(self.cur, other.to_string())).copied() {
+                Some(TypeName::Generic(g)) => self.generic_type(g, args, t.span),
                 Some(tn) => {
                     if !args.is_empty() {
                         return nargs_err(self, 0);
@@ -1273,6 +1382,45 @@ impl<'a> Checker<'a> {
                 }
             },
         }
+    }
+
+    /// The type written as parameter `T` or `T[unit]`.
+    fn param_type(&mut self, p: GArg, name: &ast::Ident, unit: Option<&ast::UnitExpr>) -> Type {
+        let t = match p {
+            GArg::Type(t) => t,
+            GArg::Unit(_) => {
+                let msg = format!("`{}` is a unit, not a type", name.name);
+                let help = format!("write it in brackets after a number type: `f32[{}]`", name.name);
+                self.err(Diagnostic::error("E1003", name.span, msg).help(help));
+                return Type::Error;
+            }
+            GArg::Len(_) => {
+                let msg = format!("`{}` is a `const` parameter, not a type", name.name);
+                self.err(Diagnostic::error("E1003", name.span, msg));
+                return Type::Error;
+            }
+        };
+        let Some(ue) = unit else { return t };
+        let Some(u) = self.eval_unit(ue) else { return Type::Error };
+        let Type::Num(k, own) = t else {
+            if !t.is_error() {
+                self.err(
+                    Diagnostic::error("E2006", ue.span, format!("units cannot be attached to `{}`", self.ts(&t)))
+                        .help(format!("if `{0}` is always a number, declare it as `{0}: Num`", name.name)),
+                );
+            }
+            return Type::Error;
+        };
+        let product = own.try_mul(&u);
+        let Some(u) = self.unit_in_range(product, ue.span) else { return Type::Error };
+        if !k.allows_units() && !u.is_dimensionless() {
+            self.err(
+                Diagnostic::error("E2006", ue.span, format!("units cannot be attached to `{}`", k.name()))
+                    .help("units are allowed on f32, f64, i32 and i64"),
+            );
+            return Type::Error;
+        }
+        Type::Num(k, u)
     }
 
     // ================================================================ constants
@@ -1340,6 +1488,9 @@ impl<'a> Checker<'a> {
 
     fn const_eval_exact(&mut self, e: &Expr) -> Option<ConstVal> {
         use crate::ast::{BinOp as B, UnOp as U};
+        if matches!(e.ty, Type::Num(NumKind::Param(..), _)) {
+            return None; // how it wraps and rounds depends on the instance
+        }
         let wrap = |v: i128, t: &Type| -> i128 {
             match t {
                 Type::Num(k, _) if !k.is_soft() && k.is_int() => wrap_int(v, *k),
@@ -1526,7 +1677,7 @@ impl<'a> Checker<'a> {
     }
 
     // ================================================================ signatures
-    fn fn_sig(
+    pub(crate) fn fn_sig(
         &mut self,
         name: &ast::Ident,
         params: &[ast::Param],
@@ -1597,13 +1748,14 @@ impl<'a> Checker<'a> {
             attrs: fattrs,
             is_extern,
             span,
+            instance_of: None,
             locals,
             body: None,
         }
     }
 
     /// Resolves a `where` clause against the parameters of `def`.
-    fn contracts(&mut self, clauses: &[ast::StateClause], def: &FnDef) -> Vec<Contract> {
+    pub(crate) fn contracts(&mut self, clauses: &[ast::StateClause], def: &FnDef) -> Vec<Contract> {
         let mut out: Vec<Contract> = Vec::new();
         for c in clauses {
             let shown = c.place.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(".");
@@ -1830,7 +1982,7 @@ impl<'a> Checker<'a> {
         out
     }
 
-    fn check_body(&mut self, fid: usize, body: &ast::Block) {
+    pub(crate) fn check_body(&mut self, fid: usize, body: &ast::Block) {
         let f = &self.p.fns[fid];
         let ret = f.ret.clone();
         let mut fx = FnCtx { locals: f.locals.clone(), ret: ret.clone(), ..FnCtx::default() };
@@ -1938,6 +2090,20 @@ impl<'a> Checker<'a> {
         if let (Some(hu), Some(wu)) = (num_unit(have), num_unit(want)) {
             if hu.same_dims(&wu) {
                 d = d.help(format!("convert explicitly with `.to[{}]()`", wu));
+            } else if hu.has_params() || wu.has_params() {
+                for (id, _) in hu.params().chain(wu.params()) {
+                    let n = symbols::name(id);
+                    let (note, help) = if symbols::own_unit(id).has_params() {
+                        let help = format!("for numbers without a unit, declare `{}: Num[1]` or `{}: Float[1]`", n, n);
+                        (format!("`{}` may have any unit, written `unit({})` here", n, n), Some(help))
+                    } else {
+                        (format!("`{}` may be any unit", n), None)
+                    };
+                    if !d.notes.contains(&note) {
+                        d = d.note(note);
+                        d.help.extend(help);
+                    }
+                }
             } else {
                 d = d.note(format!(
                     "dimensions differ: `{}` is {} but `{}` is {}",
