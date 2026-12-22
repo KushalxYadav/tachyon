@@ -1517,12 +1517,12 @@ impl<'a> Gen<'a> {
             if !f.is_extern || !seen.insert(&f.name) {
                 continue;
             }
-            let proto = self.signature(fid, None);
+            let proto = self.declaration(fid);
             if HEADER_RESERVED.contains(&f.name.as_str()) {
                 // a name that C++ code cannot define
-                let _ = writeln!(decls, "#ifndef __cplusplus\n{};\n#endif", proto);
+                let _ = writeln!(decls, "#ifndef __cplusplus\n{}\n#endif", proto);
             } else {
-                let _ = writeln!(decls, "{};", proto);
+                let _ = writeln!(decls, "{}", proto);
             }
         }
         if self.p.fns.iter().filter_map(|f| f.body.as_ref()).any(has_critical) {
@@ -1539,6 +1539,23 @@ impl<'a> Gen<'a> {
              #ifdef __cplusplus\nextern \"C\" {{\n#endif\n\n{decls}\n\
              #ifdef __cplusplus\n}}\n#endif\n\n#endif /* {guard}_EXTERNS */\n"
         );
+    }
+
+    /// A prototype for the header, with the `where` clause as a comment.
+    fn declaration(&self, fid: usize) -> String {
+        let mut clauses = Vec::new();
+        for c in &self.p.fns[fid].contracts {
+            let def = &self.p.fsms[c.fsm];
+            let entry = if c.entry == def.all_states() { "_".to_string() } else { def.show(c.entry) };
+            let exit = c.exit.map(|e| format!(" -> {}", def.show(e))).unwrap_or_default();
+            clauses.push(format!("{} in {}{}", c.shown, entry, exit));
+        }
+        let proto = self.signature(fid, None);
+        if clauses.is_empty() {
+            format!("{};", proto)
+        } else {
+            format!("/* where {} */\n{};", clauses.join(", "), proto)
+        }
     }
 
     fn signature(&self, fid: usize, names: Option<&[String]>) -> String {
@@ -2063,7 +2080,7 @@ pub fn header(p: &Program, guard: &str) -> String {
     out.push_str("\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
     for (fid, f) in p.fns.iter().enumerate() {
         if !f.is_extern {
-            let _ = writeln!(out, "{};", g.signature(fid, None));
+            let _ = writeln!(out, "{}", g.declaration(fid));
         }
     }
     out.push_str("\n#ifdef __cplusplus\n}\n#endif\n");

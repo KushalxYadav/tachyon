@@ -345,14 +345,58 @@ impl<'d> Parser<'d> {
         }
     }
 
+    /// `where m in A | B -> C, s.n in _ -> D`
+    fn state_clauses(&mut self) -> PResult<Vec<StateClause>> {
+        let mut out = Vec::new();
+        if !self.at_contextual("where") {
+            return Ok(out);
+        }
+        self.bump();
+        loop {
+            let lo = self.span();
+            let mut place = vec![self.ident()?];
+            while self.eat(&Tok::Dot) {
+                place.push(self.ident()?);
+            }
+            self.expect(Tok::In)?;
+            let entry = if self.at_contextual("_") {
+                self.bump();
+                None
+            } else {
+                Some(self.state_set()?)
+            };
+            let exit = if self.eat(&Tok::Arrow) { Some(self.state_set()?) } else { None };
+            out.push(StateClause { place, entry, exit, span: lo.to(self.prev_span()) });
+            if !self.eat(&Tok::Comma) || !matches!(self.peek(), Tok::Ident(_)) {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// `A | m::F::B`
+    fn state_set(&mut self) -> PResult<Vec<Vec<Ident>>> {
+        let mut out = Vec::new();
+        loop {
+            let mut path = vec![self.ident()?];
+            while self.eat(&Tok::ColonColon) {
+                path.push(self.ident()?);
+            }
+            out.push(path);
+            if !self.eat(&Tok::Pipe) {
+                return Ok(out);
+            }
+        }
+    }
+
     fn fn_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<FnDecl> {
         self.expect(Tok::Fn)?;
         let name = self.ident()?;
         let params = self.params()?;
         let has_self = params.first().is_some_and(|p| p.name.name == "self" && p.ty.span == p.name.span);
         let ret = self.ret_type()?;
+        let states = self.state_clauses()?;
         let body = self.block()?;
-        Ok(FnDecl { attrs, public, has_self, name, params, ret, body, span: lo.to(self.prev_span()) })
+        Ok(FnDecl { attrs, public, has_self, name, params, ret, states, body, span: lo.to(self.prev_span()) })
     }
 
     fn extern_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<ExternDecl> {
@@ -377,8 +421,9 @@ impl<'d> Parser<'d> {
         let name = self.ident()?;
         let params = self.params()?;
         let ret = self.ret_type()?;
+        let states = self.state_clauses()?;
         self.expect(Tok::Semi)?;
-        Ok(ExternDecl { attrs, public, abi, name, params, ret, span: lo.to(self.prev_span()) })
+        Ok(ExternDecl { attrs, public, abi, name, params, ret, states, span: lo.to(self.prev_span()) })
     }
 
     fn struct_decl(&mut self, attrs: Vec<Attr>, public: bool, lo: Span) -> PResult<StructDecl> {

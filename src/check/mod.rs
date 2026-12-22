@@ -281,23 +281,26 @@ impl<'a> Checker<'a> {
         for (mi, m) in mods.iter().enumerate() {
             self.cur = mi;
             for item in &m.ast.items {
-                let (name, params, ret, attrs, is_extern, span) = match item {
-                    ast::Item::Fn(f) => (&f.name, &f.params, f.ret.as_ref(), &f.attrs, false, f.span),
-                    ast::Item::Extern(f) => (&f.name, &f.params, f.ret.as_ref(), &f.attrs, true, f.span),
+                let (name, params, ret, attrs, is_extern, span, states) = match item {
+                    ast::Item::Fn(f) => (&f.name, &f.params, f.ret.as_ref(), &f.attrs, false, f.span, &f.states),
+                    ast::Item::Extern(f) => (&f.name, &f.params, f.ret.as_ref(), &f.attrs, true, f.span, &f.states),
                     _ => continue,
                 };
                 let key = (mi, name.name.clone());
                 if self.fn_names.get(&key) != Some(&usize::MAX) {
                     continue;
                 }
-                let def = self.fn_sig(name, params, ret, attrs, is_extern, span);
+                let mut def = self.fn_sig(name, params, ret, attrs, is_extern, span);
+                def.contracts = self.contracts(states, &def);
                 if is_extern {
                     // the same C symbol may be declared by several modules, identically
                     if let Some(&prev) = externs.get(&name.name) {
                         let p = &self.p.fns[prev];
                         let same = p.ret == def.ret
                             && p.params.len() == def.params.len()
-                            && p.params.iter().zip(&def.params).all(|(a, b)| a.ty == b.ty && a.mutable == b.mutable);
+                            && p.params.iter().zip(&def.params).all(|(a, b)| a.ty == b.ty && a.mutable == b.mutable)
+                            && p.contracts.len() == def.contracts.len()
+                            && p.contracts.iter().all(|c| def.contracts.iter().any(|d| c.same(d)));
                         if !same {
                             let first = p.name_span;
                             self.err(
@@ -522,7 +525,8 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let full = ast::Ident { name: format!("{}::{}", imp.target.name, f.name.name), span: f.name.span };
-            let def = self.fn_sig(&full, &f.params, f.ret.as_ref(), &f.attrs, false, f.span);
+            let mut def = self.fn_sig(&full, &f.params, f.ret.as_ref(), &f.attrs, false, f.span);
+            def.contracts = self.contracts(&f.states, &def);
             let fid = self.p.fns.len();
             self.p.fns.push(def);
             self.methods.insert(mkey, fid);
@@ -833,6 +837,16 @@ impl<'a> Checker<'a> {
             states.push(s.name.name.clone());
             spans.push(s.name.span);
             decls.push(s);
+        }
+        if states.len() > MAX_STATES {
+            self.err(
+                Diagnostic::error(
+                    "E4106",
+                    f.name.span,
+                    format!("fsm `{}` has {} states; at most {} are supported", f.name.name, states.len(), MAX_STATES),
+                )
+                .help("split it into several state machines"),
+            );
         }
         if states.is_empty() {
             self.err(Diagnostic::error("E4106", f.name.span, format!("fsm `{}` declares no states", f.name.name)));
@@ -1625,12 +1639,101 @@ impl<'a> Checker<'a> {
             name_span: name.span,
             params: ps,
             ret,
+            contracts: Vec::new(),
             attrs: fattrs,
             is_extern,
             span,
             locals,
             body: None,
         }
+    }
+
+    /// Resolves a `where` clause against the parameters of `def`.
+    fn contracts(&mut self, clauses: &[ast::StateClause], def: &FnDef) -> Vec<Contract> {
+        let mut out: Vec<Contract> = Vec::new();
+        for c in clauses {
+            let shown = c.place.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(".");
+            let base = &c.place[0];
+            let Some(param) = def.params.iter().position(|p| p.name == base.name) else {
+                let mut d =
+                    Diagnostic::error("E1001", base.span, format!("no parameter `{}` in this function", base.name))
+                        .note("a `where` clause describes the state machines among the parameters");
+                if let Some(s) = suggest(&base.name, def.params.iter().map(|p| p.name.as_str())) {
+                    d = d.help(format!("did you mean `{}`?", s));
+                }
+                self.err(d);
+                continue;
+            };
+            let mut ty = def.params[param].ty.clone();
+            let mut path = Vec::new();
+            for f in &c.place[1..] {
+                let field = match &ty {
+                    Type::Struct(i) => {
+                        let s = &self.p.structs[*i];
+                        s.fields.iter().position(|(n, _)| *n == f.name).map(|k| (k, s.fields[k].1.clone()))
+                    }
+                    _ => None,
+                };
+                let Some((k, t)) = field else {
+                    if !ty.is_error() {
+                        let msg = format!("type `{}` has no field `{}`", self.ts(&ty), f.name);
+                        self.err(Diagnostic::error("E1004", f.span, msg));
+                    }
+                    ty = Type::Error;
+                    break;
+                };
+                path.push(PathElem::Field(k));
+                ty = t;
+            }
+            let fsm = match ty {
+                Type::Fsm(i) => i,
+                Type::Error => continue,
+                other => {
+                    let msg = format!("`{}` must be a state machine, found `{}`", shown, self.ts(&other));
+                    self.err(Diagnostic::error("E2001", c.span, msg));
+                    continue;
+                }
+            };
+            let all = self.p.fsms[fsm].all_states();
+            let (Some(entry), Some(exit)) = (
+                c.entry.as_ref().map_or(Some(all), |s| self.state_bits(fsm, s, c.span)),
+                c.exit.as_ref().map_or(Some(0), |s| self.state_bits(fsm, s, c.span)),
+            ) else {
+                continue;
+            };
+            let wrong = if out.iter().any(|o| o.param == param && o.path == path) {
+                Some(format!("`{}` is described more than once", shown))
+            } else if def.attrs.is_task {
+                Some("a `@task` cannot have a `where` clause: the scheduler calls it, in whatever state".to_string())
+            } else if c.exit.is_some() && !def.params[param].mutable {
+                Some(format!("`{}` is passed by value, so its state in the caller cannot change", shown))
+            } else if c.entry.is_none() && c.exit.is_none() {
+                Some(format!("`{} in _` says nothing", shown))
+            } else {
+                None
+            };
+            if let Some(msg) = wrong {
+                self.err(Diagnostic::error("E4109", c.span, msg));
+                continue;
+            }
+            let exit = c.exit.is_some().then_some(exit);
+            out.push(Contract { param, path, fsm, entry, exit, shown, span: c.span });
+        }
+        out
+    }
+
+    fn state_bits(&mut self, fsm: usize, states: &[Vec<ast::Ident>], sp: Span) -> Option<u64> {
+        let mut bits = 0;
+        for s in states {
+            let i = self.state_named(fsm, s, sp).filter(|i| *i < MAX_STATES)?;
+            if bits & (1 << i) != 0 {
+                let at = s[s.len() - 1].span;
+                let msg = format!("state `{}` is listed twice", self.p.fsms[fsm].states[i]);
+                self.err(Diagnostic::error("E4109", at, msg));
+            }
+            bits |= 1 << i;
+        }
+        Some(bits)
     }
 
     fn fn_attrs(&mut self, attrs: &[ast::Attr], is_extern: bool) -> FnAttrs {

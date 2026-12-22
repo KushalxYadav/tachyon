@@ -699,10 +699,19 @@ impl<'a> Checker<'a> {
                 return mk(ExprKind::Error, Type::Void, sp);
             }
         };
+        let Some(si) = self.state_named(fid, state, sp) else {
+            return mk(ExprKind::Error, Type::Void, sp);
+        };
+        self.require_mut_place(&target, "the target of a transition");
+        mk(ExprKind::Transition(Box::new(target), fid, si), Type::Void, sp)
+    }
+
+    /// The state of fsm `fid` that a path (`S`, `F::S`, `m::F::S`) names.
+    pub(crate) fn state_named(&mut self, fid: usize, state: &[ast::Ident], sp: Span) -> Option<usize> {
         let fsm_name = self.p.fsms[fid].name.clone();
         let Some(sname) = state.last() else {
             self.err(Diagnostic::error("E1001", sp, "invalid state path"));
-            return mk(ExprKind::Error, Type::Void, sp);
+            return None;
         };
         if state.len() > 1 {
             let prefix = &state[..state.len() - 1];
@@ -715,7 +724,7 @@ impl<'a> Checker<'a> {
                     prefix[0].span.to(prefix[prefix.len() - 1].span),
                     format!("expected a state of fsm `{}`, found `{}`", fsm_name, shown),
                 ));
-                return mk(ExprKind::Error, Type::Void, sp);
+                return None;
             }
         }
         let Some(si) = self.p.fsms[fid].state_index(&sname.name) else {
@@ -725,10 +734,9 @@ impl<'a> Checker<'a> {
                 d = d.help(format!("did you mean `{}`?", s));
             }
             self.err(d);
-            return mk(ExprKind::Error, Type::Void, sp);
+            return None;
         };
-        self.require_mut_place(&target, "the target of a transition");
-        mk(ExprKind::Transition(Box::new(target), fid, si), Type::Void, sp)
+        Some(si)
     }
 
     fn field(&mut self, base: &ast::Expr, name: &ast::Ident, sp: Span) -> Expr {

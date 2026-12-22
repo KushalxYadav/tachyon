@@ -169,6 +169,16 @@ error[E4101]: illegal transition `m -> Fly`: fsm `Mode` declares no transition F
    = help: narrow the current state first, e.g. `match m { .. }` or `if m == Mode::X { .. }`
 ```
 
+A function can say which states it accepts and which it leaves behind. Each
+call is checked against the first (`E4107`) and each way out of the function
+against the second (`E4108`), so the proof carries across functions:
+
+```tachyon
+fn launch(mut v: Vehicle) where v.mode in Armed -> Takeoff {
+    v.mode -> Takeoff;
+}
+```
+
 States can't be forged (`E4105`): fsm values come from `Fsm::new()` and change
 only through transitions; `match` must be exhaustive (`E4104`).
 
@@ -354,7 +364,8 @@ cargo test
   two's-complement arithmetic bit for bit, on the host and on an emulated
   Cortex-M4F, with and without fused multiply-add. `NUMERIC_CASES=N`.
 * **FSM soundness** (`tests/fsm_soundness.rs`): random programs the verifier
-  accepts are executed and must never make an undeclared transition.
+  accepts are executed and must never make an undeclared transition, or call or
+  leave a function in a state that its `where` clause rules out. `FSM_CASES=N`.
 * **Bounds, constants, exclusivity, units** (`tests/soundness.rs`): accepted
   indices are executed for every loop value; constants must equal their
   run-time value; `mut` arguments must behave like copy-in/copy-out; unit
@@ -393,7 +404,8 @@ toolchain. Known limits, by design or not yet done:
 * The stack frame model is an abstract, conservative model (cross-checked
   against `-fstack-usage` on the host); certify target binaries with the
   target compiler's own stack analysis as well.
-* FSM analysis is intraprocedural; parameters start in "any state".
+* FSM analysis looks at one function at a time; parameters start in "any state"
+  unless a `where` clause says otherwise (SPEC §6.1).
 * Bounds proofs use a simple interval domain; anything unproven needs
   `.get(i)` / `.set(i, v)`.
 

@@ -217,7 +217,19 @@ FSM values are created only with `Fsm::new()` (initial state) and change only vi
 
 ### E4106 — malformed fsm declaration
 
-Duplicate state, unknown target or initial state, or a `terminal` state with outgoing transitions.
+Duplicate state, unknown target or initial state, a `terminal` state with outgoing transitions, or more than 64 states.
+
+### E4107 — argument in the wrong state
+
+The function's `where` clause lists the states it accepts (`where m in A | B`), and the argument may be in another one. Narrow with `match` or `==` before the call.
+
+### E4108 — broken state promise
+
+The function's `where` clause promises a state on return (`where m in A -> B`), but on some path (`return`, `?` or the end of the body) the machine may be in another one.
+
+### E4109 — malformed state clause
+
+A `where` clause names each machine and state at most once, says something about it, promises a state only for a `mut` parameter, and is not used on a `@task`.
 
 ## Interrupts and shared state
 

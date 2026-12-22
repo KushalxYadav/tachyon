@@ -84,6 +84,18 @@ pub struct Param {
     pub span: Span,
 }
 
+/// `place in A | B -> C`, one part of a function's `where` clause.
+#[derive(Debug, Clone)]
+pub struct StateClause {
+    /// A parameter and the fields that lead to the fsm.
+    pub place: Vec<Ident>,
+    /// States accepted on entry; `None` for `_`.
+    pub entry: Option<Vec<Vec<Ident>>>,
+    /// States promised on return, if any.
+    pub exit: Option<Vec<Vec<Ident>>>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct FnDecl {
     pub attrs: Vec<Attr>,
@@ -93,6 +105,7 @@ pub struct FnDecl {
     pub name: Ident,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
+    pub states: Vec<StateClause>,
     pub body: Block,
     pub span: Span,
 }
@@ -105,6 +118,7 @@ pub struct ExternDecl {
     pub name: Ident,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
+    pub states: Vec<StateClause>,
     pub span: Span,
 }
 

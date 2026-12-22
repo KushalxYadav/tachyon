@@ -1,0 +1,110 @@
+// `where m in A -> B`: the states a function accepts and leaves behind.
+fsm Mode initial(Idle) {
+    state Idle -> Armed;
+    state Armed -> Flying | Idle;
+    state Flying -> Idle;
+}
+struct Drone { mode: Mode, n: i32 }
+
+fn arm(mut m: Mode) where m in Idle -> Armed { m -> Armed; }
+fn is_up(m: Mode) -> bool where m in Armed | Flying { return m == Mode::Flying; }
+fn launch(mut d: Drone) where d.mode in Armed -> Flying { d.mode -> Flying; }
+fn land(mut d: Drone) where d.mode in Flying { d.mode -> Idle; }
+fn bump(mut m: Mode) -> i32 { match m { Idle => m -> Armed, Armed => m -> Flying, Flying => m -> Idle } return 1; }
+extern "C" fn hw(mut m: Mode) where m in Idle -> Flying;
+
+// ---- the body starts in the accepted states and must keep its promise
+fn too_wide(mut m: Mode) where m in Idle | Armed { m -> Armed; } //~ E4101
+fn forgets(mut m: Mode, b: bool) where m in Idle -> Armed { //~ E4108
+    if b { m -> Armed; }
+}
+fn early(mut m: Mode, b: bool) where m in Idle -> Armed {
+    if b { return; } //~ E4108
+    m -> Armed;
+}
+fn question(mut m: Mode, x: Option<i32>) -> Option<i32> where m in Idle -> Armed {
+    let v = x?; //~ E4108
+    m -> Armed;
+    let w = x?;
+    return Some(v + w);
+}
+fn after_value(mut m: Mode) -> i32 where m in Idle -> Idle {
+    return bump(mut m); //~ E4108
+}
+fn untouched(mut m: Mode) where m in Idle | Armed -> Idle {} //~ E4108
+fn never(mut m: Mode) where m in Idle -> Flying {
+    loop { }
+}
+
+// ---- calls
+fn calls() {
+    let mut m = Mode::new();
+    is_up(m); //~ E4107
+    arm(mut m);
+    is_up(m);
+    arm(mut m); //~ E4107
+    let mut d = Drone { mode: m, n: 0 };
+    launch(mut d);
+    d.mode -> Idle;
+    launch(mut d); //~ E4107
+    land(mut d);
+    d.mode -> Armed; //~ E4101
+}
+
+fn temporaries() {
+    arm_value(Mode::new());
+    is_up(Mode::new()); //~ E4107
+    let mut m = Mode::new();
+    // each value is copied before the next argument runs
+    two(m, bump(mut m));
+    two(m, 1); //~ E4107
+    drone(Drone { mode: Mode::new(), n: 1 });
+    nested(Drone { mode: Mode::new(), n: value(Mode::new()) }, m);
+}
+fn arm_value(m: Mode) where m in Idle {}
+fn value(m: Mode) -> i32 where m in Idle { return 1; }
+fn two(m: Mode, x: i32) where m in Idle {}
+fn drone(d: Drone) where d.mode in Idle {}
+fn nested(d: Drone, m: Mode) where d.mode in Idle {}
+
+fn dynamic(mut a: Array<Mode, 2>) {
+    for i in 0..2 { arm(mut a[i]); } //~ E4107
+    if a[0] == Mode::Idle {
+        arm(mut a[0]);
+        a[0] -> Flying;
+    }
+}
+
+fn no_machine_here(x: i32) -> bool { return is_up(Mode::new()); } //~ E4107
+
+fn recursive(mut m: Mode, n: i32) where m in Idle -> Idle {
+    if n > 0 {
+        m -> Armed;
+        m -> Idle;
+        recursive(mut m, n - 1);
+        m -> Armed;
+        m -> Idle;
+    }
+}
+
+fn from_c() {
+    let mut m = Mode::new();
+    hw(mut m);
+    m -> Idle;
+    m -> Armed;
+    hw(mut m); //~ E4107
+}
+
+// a promise of several states is only as good as the worst of them
+fn any(mut m: Mode, b: bool) where m in Idle -> Idle | Armed { if b { m -> Armed; } }
+fn after_any(b: bool) {
+    let mut m = Mode::new();
+    any(mut m, b);
+    is_up(m); //~ E4107
+    let mut n = Mode::new();
+    any(mut n, b);
+    n -> Armed; //~ E4101
+    let mut k = Mode::new();
+    any(mut k, b);
+    if k != Mode::Idle { is_up(k); }
+}

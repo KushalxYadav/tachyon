@@ -64,6 +64,7 @@ const SNIPPETS: &[&str] = &[
     "let ",
     "match ",
     "fsm ",
+    " where m in _ -> A ",
     "@realtime",
     "loop ",
     "-",
