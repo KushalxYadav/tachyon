@@ -17,6 +17,7 @@ pub enum Item {
     Fsm(FsmDecl),
     Import(ImportDecl),
     Impl(ImplDecl),
+    Trait(TraitDecl),
     Static(StaticDecl),
 }
 
@@ -36,9 +37,27 @@ pub struct StaticDecl {
 /// and associated functions of a struct, enum or fsm of the same module.
 #[derive(Debug, Clone)]
 pub struct ImplDecl {
+    /// `impl Trait<..> for`
+    pub of: Option<Bound>,
+    /// Another module, as in `impl Trait for lidar::Tf02`.
+    pub module: Option<Ident>,
     pub target: Ident,
     /// The parameters of a generic target, repeated: `impl Filter<T, [U]>`.
     pub args: Vec<GenericArg>,
+    /// A unit after the target, which is an error.
+    pub unit: Option<Span>,
+    pub fns: Vec<FnDecl>,
+    pub span: Span,
+}
+
+/// `trait Sensor<[U]> { fn read(mut self) -> f32[U]; }`
+#[derive(Debug, Clone)]
+pub struct TraitDecl {
+    pub attrs: Vec<Attr>,
+    pub public: bool,
+    pub name: Ident,
+    pub generics: Vec<GenericParam>,
+    /// Those with a body are the default for types that do not define them.
     pub fns: Vec<FnDecl>,
     pub span: Span,
 }
@@ -109,7 +128,8 @@ pub struct FnDecl {
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub states: Vec<StateClause>,
-    pub body: Block,
+    /// Absent only in a trait.
+    pub body: Option<Block>,
     pub span: Span,
 }
 
@@ -219,9 +239,19 @@ pub struct GenericParam {
 
 #[derive(Debug, Clone)]
 pub enum GenericParamKind {
-    Type { bound: Option<(Ident, Option<UnitExpr>)> },
+    Type { bounds: Vec<Bound> },
     Unit,
     Const,
+}
+
+/// `Float[m/s]` or `sensors::Sensor<[m]>`: what a type must be.
+#[derive(Debug, Clone)]
+pub struct Bound {
+    pub module: Option<Ident>,
+    pub name: Ident,
+    pub args: Vec<GenericArg>,
+    pub unit: Option<UnitExpr>,
+    pub span: Span,
 }
 
 /// `::<..>` after segment `seg` of a path.

@@ -9,12 +9,13 @@ use crate::diag::{Diagnostic, Diags, Span};
 use crate::hir::*;
 use crate::symbols;
 use crate::units::{Scale, Unit};
-use generics::{GArg, Generics};
+use generics::{GArg, Generics, Owner};
 
 mod calls;
 mod expr;
 mod generics;
 mod pat;
+mod traits;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TypeName {
@@ -23,6 +24,8 @@ pub(crate) enum TypeName {
     Fsm(usize),
     /// A generic struct, not one of its instances.
     Generic(usize),
+    /// Not a type, but its name could be one.
+    Trait(usize),
 }
 
 impl TypeName {
@@ -31,7 +34,7 @@ impl TypeName {
             TypeName::Struct(i) => Type::Struct(i),
             TypeName::Enum(i) => Type::Enum(i),
             TypeName::Fsm(i) => Type::Fsm(i),
-            TypeName::Generic(_) => Type::Error,
+            TypeName::Generic(_) | TypeName::Trait(_) => Type::Error,
         }
     }
 }
@@ -107,7 +110,7 @@ enum Compat {
 
 pub(crate) const RESERVED_TYPES: &[&str] = &[
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "str", "Array", "RingBuf", "Option",
-    "Result",
+    "Result", "Self",
 ];
 
 pub(crate) const RESERVED_VALUES: &[&str] = &[
@@ -283,8 +286,8 @@ impl<'a> Checker<'a> {
                 self.collect_item(item);
             }
         }
-        // 2. struct fields
-        self.define_generic_structs();
+        // 2. struct fields, and what the bounds of generic items need to know
+        self.declare_bounds(mods);
         for (mi, m) in mods.iter().enumerate() {
             self.cur = mi;
             for item in &m.ast.items {
@@ -350,15 +353,19 @@ impl<'a> Checker<'a> {
                 self.fn_names.insert(key, idx);
             }
         }
-        // 3b. methods and associated functions (`impl` blocks)
+        // 3b. methods and associated functions (`impl` blocks), then traits
         for (mi, m) in mods.iter().enumerate() {
             self.cur = mi;
             for item in &m.ast.items {
                 if let ast::Item::Impl(imp) = item {
-                    self.impl_sigs(imp);
+                    if imp.of.is_none() {
+                        self.impl_sigs(imp);
+                    }
                 }
             }
         }
+        self.declare_trait_fns();
+        self.declare_impl_fns();
         // 4. constants
         for id in 0..self.const_asts.len() {
             self.ensure_const(id);
@@ -374,23 +381,26 @@ impl<'a> Checker<'a> {
             for item in &m.ast.items {
                 if let ast::Item::Impl(imp) = item {
                     let Some(tn) = self.type_names.get(&(mi, imp.target.name.clone())).copied() else { continue };
+                    self.g.env = self.self_env(tn);
                     for f in &imp.fns {
                         if let Some(&fid) = self.methods.get(&(tn, f.name.name.clone())) {
                             if self.p.fns[fid].span == f.span {
-                                self.check_body(fid, &f.body);
+                                self.check_body(fid, f.body.as_ref().unwrap());
                             }
                         }
                     }
+                    self.g.env.clear();
                 }
                 if let ast::Item::Fn(f) = item {
                     if let Some(&fid) = self.fn_names.get(&(mi, f.name.name.clone())) {
                         if fid != usize::MAX && self.p.fns[fid].span == f.span {
-                            self.check_body(fid, &f.body);
+                            self.check_body(fid, f.body.as_ref().unwrap());
                         }
                     }
                 }
             }
         }
+        self.check_impl_bodies();
         self.check_instances();
         debug_assert!(
             self.d.has_errors() || self.p.fns.iter().all(|f| f.locals.iter().all(|l| !self.is_open(&l.ty))),
@@ -445,6 +455,12 @@ impl<'a> Checker<'a> {
                     let name = self.qual(&s.name.name);
                     self.p.structs.push(StructDef { name, fields: Vec::new(), span: s.name.span, generic: false });
                     self.type_names.insert((cur, s.name.name.clone()), TypeName::Struct(idx));
+                }
+            }
+            ast::Item::Trait(t) => {
+                self.no_attrs(&t.attrs, "trait");
+                if self.declare_type(&t.name, t.public) {
+                    self.declare_trait(t);
                 }
             }
             ast::Item::Enum(e) => {
@@ -541,34 +557,7 @@ impl<'a> Checker<'a> {
 
     /// Register the methods of an `impl` block (signatures only).
     fn impl_sigs(&mut self, imp: &ast::ImplDecl) {
-        let key = (self.cur, imp.target.name.clone());
-        let Some(tn) = self.type_names.get(&key).copied() else {
-            let mut d = Diagnostic::error(
-                "E1003",
-                imp.target.span,
-                format!("cannot find type `{}` in this module", imp.target.name),
-            )
-            .note("an `impl` block must be in the same module as the type it extends");
-            if let Some(sg) = suggest(&imp.target.name, self.local_names(&self.type_names).iter().map(String::as_str)) {
-                d = d.help(format!("did you mean `{}`?", sg));
-            }
-            self.err(d);
-            return;
-        };
-        match tn {
-            TypeName::Generic(g) => {
-                if !self.impl_params_match(g, imp) {
-                    return;
-                }
-            }
-            _ if !imp.args.is_empty() => {
-                let sp = imp.args[0].span().to(imp.args[imp.args.len() - 1].span());
-                let msg = format!("type `{}` takes no generic arguments", imp.target.name);
-                self.err(Diagnostic::error("E1003", sp, msg));
-                return;
-            }
-            _ => {}
-        }
+        let Some(tn) = self.impl_target(imp) else { return };
         for f in &imp.fns {
             self.ident_ok(&f.name.name, f.name.span);
             let mkey = (tn, f.name.name.clone());
@@ -588,13 +577,17 @@ impl<'a> Checker<'a> {
                 continue;
             }
             if !f.generics.is_empty() || matches!(tn, TypeName::Generic(_)) {
-                let gf = self.declare_generic_fn(f, Some((imp.target.name.clone(), tn)));
+                let n = if let TypeName::Generic(g) = tn { self.g.structs[g].params.len() } else { 0 };
+                let owner = Owner { name: imp.target.name.clone(), n, tn, of: None };
+                let gf = self.declare_generic_fn(f, Some(owner));
                 self.g.methods.insert(mkey, gf);
                 continue;
             }
             let full = ast::Ident { name: format!("{}::{}", imp.target.name, f.name.name), span: f.name.span };
+            self.g.env = self.self_env(tn);
             let mut def = self.fn_sig(&full, &f.params, f.ret.as_ref(), &f.attrs, false, f.span);
             def.contracts = self.contracts(&f.states, &def);
+            self.g.env.clear();
             let fid = self.p.fns.len();
             self.p.fns.push(def);
             self.methods.insert(mkey, fid);
@@ -611,8 +604,12 @@ impl<'a> Checker<'a> {
         Some(fid)
     }
 
+    /// The functions of a type, its own and those of its traits, or of a trait.
     pub(crate) fn method_names(&self, tn: TypeName) -> Vec<String> {
-        self.methods.keys().chain(self.g.methods.keys()).filter(|(t, _)| *t == tn).map(|(_, n)| n.clone()).collect()
+        let traits: Vec<TypeName> =
+            self.traits_of(&self.own_type(tn)).into_iter().map(TypeName::Trait).chain([tn]).collect();
+        let all = self.methods.keys().chain(self.g.methods.keys());
+        all.filter(|(t, _)| traits.contains(t)).map(|(_, n)| n.clone()).collect()
     }
 
     fn struct_fields(&mut self, s: &ast::StructDecl) {
@@ -692,7 +689,7 @@ impl<'a> Checker<'a> {
         let key = (m, name.name.clone());
         let t = self.type_names.get(&key).copied()?;
         let public = self.pub_types.contains(&key);
-        self.check_visible(m, public, "type", name);
+        self.check_visible(m, public, if matches!(t, TypeName::Trait(_)) { "trait" } else { "type" }, name);
         Some(t)
     }
 
@@ -770,6 +767,9 @@ impl<'a> Checker<'a> {
     /// Resolve the leading type of a path (`T` or `module::T`); returns the
     /// type and the number of segments it used.
     pub(crate) fn type_prefix(&mut self, segs: &[ast::Ident]) -> Option<(TypeName, usize)> {
+        if let Some(GArg::Type(t)) = self.param(&segs.first()?.name) {
+            return self.type_name_of(t).map(|tn| (tn, 1)); // `Self`
+        }
         if segs.len() >= 2 {
             if let Some(m) = self.module_alias(&segs[0].name) {
                 return self.type_in(m, &segs[1]).map(|t| (t, 2));
@@ -1242,6 +1242,7 @@ impl<'a> Checker<'a> {
             let Some(m) = self.resolve_alias(alias) else { return Type::Error };
             return match self.type_in(m, name) {
                 Some(TypeName::Generic(g)) => self.generic_type(g, args, t.span),
+                Some(TypeName::Trait(_)) => self.trait_as_type(name),
                 Some(tn) if args.is_empty() => tn.to_type(),
                 Some(_) => {
                     self.err(Diagnostic::error(
@@ -1361,6 +1362,7 @@ impl<'a> Checker<'a> {
             }
             other => match self.type_names.get(&(self.cur, other.to_string())).copied() {
                 Some(TypeName::Generic(g)) => self.generic_type(g, args, t.span),
+                Some(TypeName::Trait(_)) => self.trait_as_type(name),
                 Some(tn) => {
                     if !args.is_empty() {
                         return nargs_err(self, 0);
@@ -1369,6 +1371,10 @@ impl<'a> Checker<'a> {
                 }
                 None => {
                     let mut d = Diagnostic::error("E1003", name.span, format!("cannot find type `{}`", other));
+                    if other == "Self" {
+                        self.err(d.note("`Self` is the type of the enclosing `impl` block or trait"));
+                        return Type::Error;
+                    }
                     let names: Vec<String> = self
                         .local_names(&self.type_names)
                         .into_iter()
@@ -1382,6 +1388,16 @@ impl<'a> Checker<'a> {
                 }
             },
         }
+    }
+
+    fn trait_as_type(&mut self, name: &ast::Ident) -> Type {
+        let msg = format!("`{}` is a trait, not a type", name.name);
+        self.err(
+            Diagnostic::error("E1003", name.span, msg)
+                .help(format!("take any type that implements it: `fn f<T: {}>(x: T)`", name.name))
+                .note("which function a call runs is known when the program is compiled"),
+        );
+        Type::Error
     }
 
     /// The type written as parameter `T` or `T[unit]`.
@@ -1404,10 +1420,12 @@ impl<'a> Checker<'a> {
         let Some(u) = self.eval_unit(ue) else { return Type::Error };
         let Type::Num(k, own) = t else {
             if !t.is_error() {
-                self.err(
-                    Diagnostic::error("E2006", ue.span, format!("units cannot be attached to `{}`", self.ts(&t)))
-                        .help(format!("if `{0}` is always a number, declare it as `{0}: Num`", name.name)),
-                );
+                let mut d =
+                    Diagnostic::error("E2006", ue.span, format!("units cannot be attached to `{}`", self.ts(&t)));
+                if name.name != "Self" {
+                    d = d.help(format!("if `{0}` is always a number, declare it as `{0}: Num`", name.name));
+                }
+                self.err(d);
             }
             return Type::Error;
         };

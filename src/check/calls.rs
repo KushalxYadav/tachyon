@@ -1,6 +1,8 @@
 //! Calls, builtins, built-in methods, formatting, and the Law of Exclusivity.
 
 use super::expr::{error_expr, mk};
+use super::generics::{GArg, Given};
+use super::traits::{Found, ImplFn};
 use super::{join_kind, suggest, Checker, Site, TypeName};
 use crate::ast;
 use crate::diag::{Diagnostic, Span};
@@ -150,6 +152,31 @@ impl<'a> Checker<'a> {
             };
         }
         let shown = path.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("::");
+        // `T::f()`: a function that a type parameter has from its bounds
+        let on = match self.param(&path[0].name) {
+            Some(GArg::Type(t)) if path.len() == 2 => Some(t.clone()),
+            _ => None,
+        };
+        if let Some(t) = &on {
+            self.no_generic_args(&path[0].name, given(0));
+            let last = &path[1];
+            match self.param_method(t, last) {
+                Found::Fn(gf) => {
+                    let given = Given { on, own: given(1), ..Given::default() };
+                    return self.call_generic(gf, &shown, given, None, args, sp, expected);
+                }
+                Found::Nothing if self.type_name_of(t).is_some() || t.is_error() => {} // `Self`
+                found => {
+                    if let Found::Nothing = found {
+                        let msg = format!("type `{}` has no function `{}`", path[0].name, last.name);
+                        let d = self.trait_hint(t, &last.name, Diagnostic::error("E1001", last.span, msg));
+                        self.err(d);
+                    }
+                    args.iter().for_each(|a| drop(self.expr(&a.expr, None)));
+                    return error_expr(sp);
+                }
+            }
+        }
         // `Type::f()` / `module::Type::f()`: fsm constructor, associated
         // function, or a method called with an explicit receiver argument
         if path.len() == 2 && self.module_alias(&path[0].name).is_none() || path.len() == 3 {
@@ -159,11 +186,12 @@ impl<'a> Checker<'a> {
                 if used == prefix.len() {
                     if let Some(gf) = self.generic_method_in(tn, last) {
                         self.no_generic_args(&path[0].name, targs.iter().find(|a| a.seg + 1 < used));
-                        let given = (given(used - 1), given(last_seg));
+                        let of_type = if on.is_some() { None } else { given(used - 1) };
+                        let given = Given { on, of_type, own: given(last_seg) };
                         return self.call_generic(gf, &shown, given, None, args, sp, expected);
                     }
-                    self.no_generic_args(&shown, targs.first());
                     if let (TypeName::Fsm(i), "new") = (tn, last.name.as_str()) {
+                        self.no_generic_args(&shown, targs.first());
                         self.reject_mut_markers(args, "an fsm constructor");
                         if !self.arity(&shown, args, 0, sp) {
                             return error_expr(sp);
@@ -171,14 +199,29 @@ impl<'a> Checker<'a> {
                         return mk(ExprKind::FsmNew(i), Type::Fsm(i), sp);
                     }
                     if let Some(fid) = self.method_in(tn, last) {
+                        self.no_generic_args(&shown, targs.first());
                         return self.call_checked(fid, &shown, None, args, None, sp);
                     }
+                    let given = Given { on, of_type: given(used - 1), own: given(last_seg) };
+                    match self.trait_method(&self.own_type(tn), last) {
+                        Found::Fn(gf) => {
+                            return self.call_trait_fn(gf, tn, &shown, given, args, sp, expected);
+                        }
+                        Found::Wrong => {
+                            args.iter().for_each(|a| drop(self.expr(&a.expr, None)));
+                            return error_expr(sp);
+                        }
+                        Found::Nothing => {}
+                    }
+                    self.no_generic_args(&shown, targs.first());
+                    let kind = if matches!(tn, TypeName::Trait(_)) { "trait" } else { "type" };
                     let tname = prefix.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join("::");
                     let mut d = Diagnostic::error(
                         "E1001",
                         last.span,
-                        format!("type `{}` has no associated function `{}`", tname, last.name),
+                        format!("{} `{}` has no associated function `{}`", kind, tname, last.name),
                     );
+                    d = self.trait_hint(&self.own_type(tn), &last.name, d);
                     if let Some(sg) = suggest(&last.name, self.method_names(tn).iter().map(String::as_str)) {
                         d = d.help(format!("did you mean `{}::{}`?", tname, sg));
                     }
@@ -211,7 +254,8 @@ impl<'a> Checker<'a> {
             self.fn_in(fn_mod, fn_ident); // for its visibility
             self.no_generic_args(&path[0].name, targs.iter().find(|a| a.seg < last_seg));
             if gf != usize::MAX {
-                return self.call_generic(gf, name, (None, given(last_seg)), None, args, sp, expected);
+                let given = Given { own: given(last_seg), ..Given::default() };
+                return self.call_generic(gf, name, given, None, args, sp, expected);
             }
             return error_expr(sp);
         }
@@ -250,6 +294,42 @@ impl<'a> Checker<'a> {
             return error_expr(sp);
         }
         self.call_checked(fid, name, None, args, None, sp)
+    }
+
+    /// Call function `gf` of a trait as `Type::f(..)`.
+    #[allow(clippy::too_many_arguments)]
+    fn call_trait_fn(
+        &mut self,
+        gf: usize,
+        tn: TypeName,
+        name: &str,
+        mut given: Given,
+        args: &[ast::CallArg],
+        sp: Span,
+        expected: Option<&Type>,
+    ) -> Expr {
+        if let (TypeName::Generic(g), None) = (tn, &given.on) {
+            // the arguments of the type are written, or follow from the values
+            if let Some(ImplFn::Generic(own)) = self.impl_fn(gf, tn) {
+                return self.call_generic(own, name, given, None, args, sp, expected);
+            }
+            given.on = match given.of_type.take() {
+                Some(a) => Some(self.generic_type(g, &a.args, a.span)),
+                None => {
+                    let msg = format!("cannot infer the arguments of the type in `{}`", name);
+                    self.err(Diagnostic::error("E2008", sp, msg).help("write them: `Type::<..>::f(..)`"));
+                    Some(Type::Error)
+                }
+            };
+        } else {
+            self.no_generic_args(name, given.of_type.take());
+            given.on.get_or_insert(tn.to_type());
+        }
+        if given.on == Some(Type::Error) {
+            args.iter().for_each(|a| drop(self.expr(&a.expr, None)));
+            return error_expr(sp);
+        }
+        self.call_generic(gf, name, given, None, args, sp, expected)
     }
 
     /// Report a wrong number of arguments.
@@ -665,55 +745,18 @@ impl<'a> Checker<'a> {
         expected: Option<&Type>,
     ) -> Expr {
         let mut r = self.expr(recv, None);
-        // a method of a generic type, or one that is generic itself
-        let origin = if let Type::Struct(i) = &r.ty { self.origin(*i) } else { None };
-        // user-defined methods (`impl` blocks) on structs, enums and fsms
-        let tn = match &r.ty {
-            Type::Struct(i) => Some(TypeName::Struct(*i)),
-            Type::Enum(i) => Some(TypeName::Enum(*i)),
-            Type::Fsm(i) => Some(TypeName::Fsm(*i)),
-            _ => None,
-        };
-        let gtn = origin.map(TypeName::Generic).or(tn);
-        if let Some(gf) = gtn.and_then(|tn| self.generic_method_in(tn, name)) {
-            let display = format!("{}::{}", self.ts(&r.ty), name.name);
-            if !self.generic_has_self(gf) {
-                self.err(
-                    Diagnostic::error(
-                        "E1006",
-                        name.span,
-                        format!("`{}` is an associated function, not a method", display),
-                    )
-                    .help("call it with `::`, after the name of the type"),
-                );
-                for a in args {
-                    self.expr(&a.expr, None);
-                }
-                return error_expr(sp);
-            }
-            let mutable = self.generic_self_mut(gf);
-            if mutable {
-                self.mut_receiver(&r, &format!(".{}()", name.name));
-            }
-            return self.call_generic(gf, &display, (None, targs), Some(Arg { mutable, expr: r }), args, sp, expected);
-        }
-        self.no_generic_args(&name.name, targs);
-        if let Some(tn) = tn {
-            if let Some(fid) = self.method_in(tn, name) {
+        let mut found = self.param_method(&r.ty, name);
+        if let (Found::Nothing, Some(tn)) = (&found, self.type_name_of(&r.ty)) {
+            // user-defined methods (`impl` blocks) on structs, enums and fsms;
+            // those of the type itself come before those of its traits
+            if let Some(gf) = self.generic_method_in(tn, name) {
+                found = Found::Fn(gf);
+            } else if let Some(fid) = self.method_in(tn, name) {
+                self.no_generic_args(&name.name, targs);
+                self.no_unit(name, unit);
                 let display = self.p.fns[fid].name.clone();
                 if !self.method_info[&fid].has_self {
-                    self.err(
-                        Diagnostic::error(
-                            "E1006",
-                            name.span,
-                            format!("`{}` is an associated function, not a method", display),
-                        )
-                        .help(format!("call it as `{}(..)`", display)),
-                    );
-                    for a in args {
-                        self.expr(&a.expr, None);
-                    }
-                    return error_expr(sp);
+                    return self.not_a_method(&display, name, args, sp);
                 }
                 let self_mut = self.p.fns[fid].params[0].mutable;
                 if self_mut {
@@ -722,8 +765,31 @@ impl<'a> Checker<'a> {
                 let self_ty = self.p.fns[fid].params[0].ty.clone();
                 self.coerce(&mut r, &self_ty, Site::Arg);
                 return self.call_checked(fid, &display, Some(Arg { mutable: self_mut, expr: r }), args, None, sp);
+            } else {
+                found = self.trait_method(&r.ty, name);
             }
         }
+        match found {
+            Found::Fn(gf) => {
+                self.no_unit(name, unit);
+                let display = format!("{}::{}", self.ts(&r.ty), name.name);
+                if !self.g.fns[gf].has_self {
+                    return self.not_a_method(&display, name, args, sp);
+                }
+                let mutable = self.g.fns[gf].sig.params[0].mutable;
+                if mutable {
+                    self.mut_receiver(&r, &format!(".{}()", name.name));
+                }
+                let given = Given { on: Some(r.ty.clone()), own: targs, ..Given::default() };
+                return self.call_generic(gf, &display, given, Some(Arg { mutable, expr: r }), args, sp, expected);
+            }
+            Found::Wrong => {
+                args.iter().for_each(|a| drop(self.expr(&a.expr, None)));
+                return error_expr(sp);
+            }
+            Found::Nothing => {}
+        }
+        self.no_generic_args(&name.name, targs);
         self.reject_mut_markers(args, &format!("method `.{}()`", name.name));
         if name.name == "to" {
             let Some(ue) = unit else {
@@ -784,14 +850,13 @@ impl<'a> Checker<'a> {
             }
             return mk(ExprKind::Convert(Box::new(r), factor), Type::Num(k, target), sp);
         }
-        if unit.is_some() {
-            self.err(Diagnostic::error("E1006", name.span, format!("method `.{}` does not take a unit", name.name)));
-        }
+        self.no_unit(name, unit);
         let rty = r.ty.clone();
         let m = name.name.as_str();
         let unknown = |c: &mut Self| {
             let msg = format!("no method named `{}` on type `{}`", m, c.ts(&rty));
-            c.err(Diagnostic::error("E1006", name.span, msg));
+            let d = c.trait_hint(&rty, m, Diagnostic::error("E1006", name.span, msg));
+            c.err(d);
             for a in args {
                 c.expr(&a.expr, None);
             }
@@ -947,6 +1012,22 @@ impl<'a> Checker<'a> {
                 error_expr(sp)
             }
             _ => unknown(self),
+        }
+    }
+
+    fn not_a_method(&mut self, shown: &str, name: &ast::Ident, args: &[ast::CallArg], sp: Span) -> Expr {
+        let msg = format!("`{}` is an associated function, not a method", shown);
+        self.err(
+            Diagnostic::error("E1006", name.span, msg)
+                .help(format!("it has no `self`: call it as `Type::{}(..)`", name.name)),
+        );
+        args.iter().for_each(|a| drop(self.expr(&a.expr, None)));
+        error_expr(sp)
+    }
+
+    fn no_unit(&mut self, name: &ast::Ident, unit: Option<&ast::UnitExpr>) {
+        if unit.is_some() {
+            self.err(Diagnostic::error("E1006", name.span, format!("method `.{}` does not take a unit", name.name)));
         }
     }
 
