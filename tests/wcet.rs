@@ -104,8 +104,8 @@ fn responses(src: &str) -> Vec<Row> {
     all.iter().map(|r| (name(r.func), r.cycles, r.blocked.map(|(n, f)| (n, name(f))))).collect()
 }
 
-/// A run costs its cycles and 60 for the interrupt; entering a function is 6.
-const RUN: u64 = 100 + 6 + 60;
+/// A run costs its cycles and 70 for the interrupt; entering a function is 6.
+const RUN: u64 = 100 + 6 + 70;
 
 #[test]
 fn responses_count_everything_that_can_get_in_the_way() {
@@ -129,7 +129,7 @@ fn responses_count_everything_that_can_get_in_the_way() {
         "{} @task(rate = 10[Hz]) fn slow() {{ help(); }} @isr(priority = 1, rate = 1[kHz]) fn fast() {{ w(); }}",
         help
     ));
-    let slow = 106 + 6 + 6 + 6 + 60; // the call counts on both sides
+    let slow = 106 + 6 + 6 + 6 + 70; // the call counts on both sides
     assert_eq!(got, [("fast".into(), RUN + 106, Some((106, "help".into()))), ("slow".into(), slow + RUN, None)]);
     // a critical section of the fast one holds up nobody who would not wait anyway
     let got = responses(&format!(
@@ -144,7 +144,7 @@ fn responses_count_everything_that_can_get_in_the_way() {
     );
     assert!(got.iter().all(|r| r.1 == 2 * RUN), "{:?}", got);
     let got = responses("@task(rate = 1[kHz]) fn f() { w(); } @task(rate = 10[Hz]) fn s() { loop(max = 20) { w(); } }");
-    assert_eq!(got[1].1, 20 * 103 + 2 + 6 + 60 + 3 * RUN);
+    assert_eq!(got[1].1, 20 * 103 + 2 + 6 + 70 + 3 * RUN);
 }
 
 #[test]

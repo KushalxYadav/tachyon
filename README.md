@@ -408,6 +408,9 @@ cargo test
   run-time value; `mut` arguments must behave like copy-in/copy-out, also when
   functions pass statics on to each other; unit
   checking must agree with an independent model. `SOUND_CASES=N` scales them.
+* **Tracing** (`tests/trace.rs`): the echo and the ring must match a reference
+  interpreter for random programs, and on an emulated Cortex-M4F no record may be
+  lost or mixed when nested interrupt handlers trace too. `TRACE_CASES=N`.
 * **Data races, real-time rules** (`tests/soundness.rs`): the race proof must
   agree with fully expanded execution traces, and forbidden loops and calls
   must be reported at every nesting depth.

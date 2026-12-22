@@ -1255,6 +1255,9 @@ impl<'a> Gen<'a> {
         if newline {
             fmt.push('\n');
         }
+        if fmt.is_empty() {
+            return "((void)0)".into(); // `print("")`; C compilers warn about it
+        }
         let mut all = vec![c_str(&fmt)];
         all.extend(cargs);
         format!("printf({})", all.join(", "))
@@ -1887,8 +1890,6 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
     }
     if g.uses_stdio {
         out.push_str("#include <stdio.h>\n");
-    } else if g.uses_trace {
-        out.push_str("#ifdef TY_TRACE_ECHO\n#include <math.h>\n#include <stdio.h>\n#endif\n");
     }
     out.push('\n');
     let after_includes = out.len();
@@ -1909,15 +1910,36 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
     }
     if g.uses_trace {
         out.push_str(
-            "/* ---- real-time trace ring: lock-free, fixed size, never blocks ---- */\n\
+            "/* ---- real-time trace ring: lock-free, fixed size, never blocks ----\n \
+             * TYRT_TRACE_NEXT() adds 1 to tyrt_trace_head and returns the old value. It\n \
+             * reserves a slot, so it must be atomic: an interrupt handler may trace too. */\n\
+             #if defined(TYRT_TRACE_NEXT)\n\
+             /* supplied by the port */\n\
+             uint32_t tyrt_trace_head;\n\
+             #elif !defined(__STDC_NO_ATOMICS__)\n\
+             #include <stdatomic.h>\n\
+             _Atomic uint32_t tyrt_trace_head;\n\
+             #define TYRT_TRACE_NEXT() atomic_fetch_add_explicit(&tyrt_trace_head, 1u, memory_order_relaxed)\n\
+             #else\n\
+             #error \"no <stdatomic.h>: define TYRT_TRACE_NEXT() as an atomic increment of tyrt_trace_head\"\n\
+             #endif\n\
+             #ifdef TY_TRACE_ECHO\n\
+             #include <math.h>\n\
+             #include <stdio.h>\n\
+             /* whole numbers in full */\n\
+             static void tyrt_trace_echo(const char *tag, double value) {\n    \
+             double size = fabs(value);\n    \
+             bool whole = size < 9007199254740992.0 ? value == (double)(int64_t)value : size <= 18446744073709551616.0;\n    \
+             printf(whole ? \"[trace] %s = %.0f\\n\" : \"[trace] %s = %g\\n\", tag, value != value ? (double)NAN : value);\n\
+             }\n\
+             #endif\n\
              typedef struct tyrt_trace_rec { const char *tag; double value; } tyrt_trace_rec;\n\
              tyrt_trace_rec tyrt_trace_ring[64];\n\
-             uint32_t tyrt_trace_head;\n\
              static inline void tyrt_trace(const char *tag, double value) {\n    \
-             tyrt_trace_ring[tyrt_trace_head & 63u] = (tyrt_trace_rec){ .tag = tag, .value = value };\n    \
-             tyrt_trace_head++;\n\
+             uint32_t n = TYRT_TRACE_NEXT();\n    \
+             tyrt_trace_ring[n & 63u] = (tyrt_trace_rec){ .tag = tag, .value = value };\n\
              #ifdef TY_TRACE_ECHO\n    \
-             printf(\"[trace] %s = %g\\n\", tag, value != value ? (double)NAN : value);\n\
+             tyrt_trace_echo(tag, value);\n\
              #endif\n\
              }\n\n",
         );

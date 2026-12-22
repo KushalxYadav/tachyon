@@ -30,8 +30,9 @@ Design goals, in priority order:
   `initial` (inside `fsm`), `max` (inside `loop(...)`), `rate` (inside `@task`).
 * Integer literals: `42`, `1_000`, `0xFF`, `0b1010`.
   Float literals: `1.0`, `9.81`, `1e-3`, `2.5E6`.
-* String literals: `"..."` with escapes `\n \t \r \\ \" \0`. Strings only appear
-  as arguments of `print`, `println` and `trace`.
+* String literals: `"..."` with escapes `\n \t \r \\ \"`. Strings only appear
+  as arguments of `print`, `println` and `trace`, cannot contain a NUL character
+  (`E0002`), and may take 4095 bytes in the generated C (`E2015`).
 * Operators: `+ - * / % == != < <= > >= && || ! & | ^ << >> = += -= *= /= %=
   -> => . .. :: ? @`.
 
@@ -300,8 +301,25 @@ Patterns: `_`, a binding name, integer/bool literals, `Some(p)`, `None`,
 | `abs(x)`, `min(a,b)`, `max(a,b)`, `clamp(x,lo,hi)` | yes | numeric, unit rules §3.3 |
 | `sqrt(x)` | yes | float only |
 | `sin(x) cos(x) tan(x)`, `atan2(y,x)` | yes | float, radians |
-| `trace("tag", x)` | yes | lock-free fixed ring of 64 records; `tyc run --trace` echoes it |
+| `trace("tag", x)` | yes | lock-free fixed ring of 64 records; `tyc run --trace` echoes it; see below |
 | `print(fmt, ..)`, `println(fmt, ..)` | **no** (`E4004`) | `{}` placeholders; units are printed after the value |
+
+`trace` takes a number, `bool`, enum value or state machine and records it as an
+`f64`: `false` and `true` are 0 and 1, variants and states count from 0 in the
+order of their declaration, and integers above 2^53 are rounded. Units are not
+recorded. In C, record number `n` is `tyrt_trace_ring[n % 64]`, with the fields
+`tag` and `value`, and `tyrt_trace_head` counts all records so far.
+
+`main`, tasks and interrupt handlers may all trace: each record reserves its
+slot with an atomic increment, so none is lost or mixed with another. Two limits
+remain. A record that is interrupted while 64 others are written lands on top of
+the newest ones, and code that reads the ring while a record is being written can
+see half of it; masking interrupts in the background avoids that. For a C
+compiler without `<stdatomic.h>`, define `TYRT_TRACE_NEXT()` as an atomic
+increment of `tyrt_trace_head` that returns the old value.
+
+`tyc run --trace` prints `[trace] tag = value` as it happens: whole numbers up to
+2^64 in full, others with 6 significant digits.
 
 `min(a, b)` is `a` when `a < b` and `b` otherwise; `max(a, b)` is `a` when
 `a > b` and `b` otherwise. `clamp(x, lo, hi)` is `lo` when `x < lo`, `hi` when
@@ -664,7 +682,7 @@ Cortex-M4F; the longest come within 1% of the bound.
 | `sin`/`cos`/`tan` f32 · f64 | 3000 · 20000 | 200 · 600 |
 | float→int cast to 32 · 64 bits (saturating helper, plus call); other conversions with `f64`/`i64` | 400 · 1100; 80 | 12 · 12; 5 |
 | loop iteration · `critical` entry+exit | 3 · 6 | 2 · 30 |
-| interrupt entry+exit | 60 | 200 |
+| atomic increment (`trace`) · interrupt entry+exit | 10 · 70 | 25 · 200 |
 
 The `cortex-m` library costs are 1.5 times the worst instruction count
 measured on newlib and libgcc over ordinary, huge, tiny and subnormal

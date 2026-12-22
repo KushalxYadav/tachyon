@@ -59,7 +59,10 @@ pub struct CostModel {
     pub word: u64,
     pub loop_overhead: u64,
     pub critical: u64,
-    /// Taking an interrupt and returning from it.
+    /// An atomic increment.
+    pub atomic: u64,
+    /// Taking an interrupt and returning from it. It may also make the
+    /// interrupted code repeat an atomic increment.
     pub interrupt: u64,
 }
 
@@ -101,8 +104,9 @@ impl CostModel {
         word: 4,
         loop_overhead: 3,
         critical: 6,
+        atomic: 10,
         // 29 + 27 cycles with floating-point registers
-        interrupt: 60,
+        interrupt: 70,
     };
 
     /// A generic out-of-order 64-bit host with worst-case branch mispredicts.
@@ -138,6 +142,7 @@ impl CostModel {
         word: 8,
         loop_overhead: 2,
         critical: 30,
+        atomic: 25,
         interrupt: 200,
     };
 
@@ -422,7 +427,7 @@ impl<'e, 'a> Walk<'e, 'a> {
                 add(self.all(args), Some(c + m.call))
             }
             ExprKind::Print { .. } => self.unbounded(e.span, "`print`/`println` has no bounded execution time"),
-            ExprKind::Trace(_, x) => add(self.expr(x), Some(m.call + m.conv64 + 2 * m.load + 4 * m.store)),
+            ExprKind::Trace(_, x) => add(self.expr(x), Some(m.call + m.conv64 + m.atomic + m.load + 3 * m.store)),
             ExprKind::Method(meth, r, args) => {
                 let mut base = add(self.base(r), self.all(args));
                 // helpers take the receiver of `unwrap_or` and every element by
