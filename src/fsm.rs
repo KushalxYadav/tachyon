@@ -30,6 +30,22 @@ fn join(a: St, b: St) -> St {
     }
 }
 
+/// Rounds in which a loop is followed state by state. After that, a place
+/// that is still changing is taken to be in any state, so that the analysis
+/// always reaches a fixpoint: stopping short of one would prove nothing.
+const PRECISE_ROUNDS: usize = 64;
+
+/// Drops what is known about every place that differs between two rounds.
+fn widen(old: St, new: St) -> St {
+    match (old, new) {
+        (Some(old), Some(mut new)) => {
+            new.retain(|p, bits| old.get(p) == Some(bits));
+            Some(new)
+        }
+        (_, new) => new,
+    }
+}
+
 struct LoopFlow {
     breaks: St,
     conts: St,
@@ -116,41 +132,49 @@ impl<'a> Flow<'a> {
         }
     }
 
-    /// Record what is known about a freshly bound/assigned place `p := e`.
-    fn bind(&self, env: &mut Env, p: &Place, e: &Expr) {
-        match &e.ty {
-            Type::Fsm(_) => {
-                if let Some(bits) = self.value_states(env, e) {
-                    env.insert(p.clone(), bits);
+    /// Evaluate `e` into the new place `p`, about which nothing is known yet.
+    /// Each part of a struct literal is recorded as soon as it is evaluated:
+    /// a later field may move the machine that an earlier one was copied from.
+    fn init(&mut self, p: &Place, e: &Expr, mut st: St) -> St {
+        match &e.kind {
+            ExprKind::StructLit(_, fields) => {
+                for (i, fe) in fields.iter().enumerate() {
+                    let mut q = p.clone();
+                    q.path.push(PathElem::Field(i));
+                    st = self.init(&q, fe, st);
                 }
+                return st;
             }
-            Type::Struct(_) => match &e.kind {
-                ExprKind::StructLit(_, fields) => {
-                    for (i, fe) in fields.iter().enumerate() {
-                        if self.prog.contains_fsm(&fe.ty) {
-                            let mut q = p.clone();
-                            q.path.push(PathElem::Field(i));
-                            self.bind(env, &q, fe);
-                        }
-                    }
+            ExprKind::Block(b) => {
+                for s in &b.stmts {
+                    st = self.stmt(s, st);
                 }
-                _ => {
-                    if let Some(src) = place_of(e) {
-                        let copies: Vec<(Place, u64)> = env
-                            .iter()
-                            .filter(|(k, _)| k.root == src.root && k.path.starts_with(&src.path))
-                            .map(|(k, v)| {
-                                let mut q = p.clone();
-                                q.path.extend_from_slice(&k.path[src.path.len()..]);
-                                (q, *v)
-                            })
-                            .collect();
-                        env.extend(copies);
-                    }
-                }
-            },
+                return match &b.tail {
+                    Some(t) => self.init(p, t, st),
+                    None => st,
+                };
+            }
             _ => {}
         }
+        let mut st = self.expr(e, st);
+        let Some(env) = &mut st else { return None };
+        if matches!(e.ty, Type::Fsm(_)) {
+            if let Some(bits) = self.value_states(env, e) {
+                env.insert(p.clone(), bits);
+            }
+        } else if let Some(src) = place_of(e) {
+            let copies: Vec<(Place, u64)> = env
+                .iter()
+                .filter(|(k, _)| k.root == src.root && k.path.starts_with(&src.path))
+                .map(|(k, v)| {
+                    let mut q = p.clone();
+                    q.path.extend_from_slice(&k.path[src.path.len()..]);
+                    (q, *v)
+                })
+                .collect();
+            env.extend(copies);
+        }
+        st
     }
 
     /// Narrow by a single comparison of a place with a state.
@@ -230,10 +254,8 @@ impl<'a> Flow<'a> {
             ExprKind::Assign(place, val) => {
                 let mut st = self.expr(val, st);
                 if let (Some(env), Some(p)) = (&mut st, place_of(place)) {
+                    // a type that contains an fsm cannot be assigned (E4105)
                     Self::kill(env, &p);
-                    if Self::trackable(&p) {
-                        self.bind(env, &p, val);
-                    }
                 }
                 st
             }
@@ -416,15 +438,15 @@ impl<'a> Flow<'a> {
         let report = self.report;
         self.report = false;
         let mut inp = entry.clone();
-        for _ in 0..64 {
+        for round in 0.. {
             self.loops.push(LoopFlow { breaks: None, conts: None });
             let out = body(self, inp.clone());
             let lf = self.loops.pop().unwrap();
-            let next = join(entry.clone(), join(out, lf.conts));
+            let next = join(inp.clone(), join(out, lf.conts));
             if next == inp {
                 break;
             }
-            inp = next;
+            inp = if round < PRECISE_ROUNDS { next } else { widen(inp, next) };
         }
         // final pass with reporting restored, from the fixpoint
         self.report = report;
@@ -439,13 +461,13 @@ impl<'a> Flow<'a> {
         st.as_ref()?;
         match s {
             Stmt::Let(id, e) => {
-                let mut st = self.expr(e, st);
+                // in a loop, forget the variable of the previous iteration
+                let mut st = st;
+                let p = Place { root: Root::Local(*id), path: Vec::new() };
                 if let Some(env) = &mut st {
-                    let p = Place { root: Root::Local(*id), path: Vec::new() };
                     Self::kill(env, &p);
-                    self.bind(env, &p, e);
                 }
-                st
+                self.init(&p, e, st)
             }
             Stmt::Expr(e) => self.expr(e, st),
             Stmt::While { cond, body, .. } => {

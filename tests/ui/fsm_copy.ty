@@ -1,0 +1,37 @@
+// A machine copied into a struct has the state it had when it was copied,
+// even if a later field moves the original.
+fsm M initial(Locked) {
+    state Locked -> Ready;
+    state Ready -> Firing;
+    state Firing -> Locked;
+}
+struct D { m: M, x: i32 }
+struct Q { d: D, y: i32 }
+
+fn step(mut m: M) -> i32 {
+    match m { Locked => m -> Ready, Ready => m -> Firing, Firing => m -> Locked }
+    return 1;
+}
+
+fn moved() {
+    let mut k = M::new();
+    let mut d = D { m: k, x: { k -> Ready; 1 } };
+    d.m -> Firing; //~ E4101
+    k -> Firing;
+}
+
+fn nested() {
+    let mut k = M::new();
+    let mut e = D { m: k, x: 0 };
+    let mut q = Q { d: e, y: { e.m -> Ready; 1 } };
+    q.d.m -> Firing; //~ E4101
+}
+
+fn reversed() {
+    let mut k = M::new();
+    let mut d = D { x: { k -> Ready; 1 }, m: k };
+    d.m -> Firing;
+    let mut e = D { m: k, x: step(mut k) };
+    e.m -> Firing;
+    k -> Locked; //~ E4101
+}

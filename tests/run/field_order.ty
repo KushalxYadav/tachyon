@@ -1,0 +1,45 @@
+// Struct fields are evaluated in the order they are written, not declared.
+static mut LOG: i32 = 0;
+
+struct Pair { a: i32, b: i32 }
+struct Nest { p: Pair, q: Option<Pair>, z: i32 }
+
+fn note(k: i32) -> i32 {
+    LOG = LOG * 10 + k;
+    return LOG;
+}
+
+fn early(stop: bool) -> Result<Pair, i32> {
+    let r: Result<i32, i32> = if stop { Err(7) } else { Ok(1) };
+    return Ok(Pair { b: r?, a: note(9) });
+}
+
+fsm Door initial(Shut) {
+    state Shut -> Open;
+    state Open -> Shut;
+}
+struct Room { x: i32, door: Door }
+
+fn main() {
+    let p = Pair { b: note(1), a: note(2) };
+    println("{} {}", p.a, p.b);
+
+    let mut v = 5;
+    let q = Pair { b: v, a: { v = v + 1; v } };
+    println("{} {}", q.a, q.b);
+
+    LOG = 0;
+    let n = Nest { z: note(1), q: Some(Pair { b: note(2), a: 0 }), p: Pair { a: note(3), b: LOG } };
+    println("{} {} {} {}", n.z, n.q.unwrap_or(p).b, n.p.a, n.p.b);
+
+    LOG = 0;
+    println("{} {}", early(true).is_ok(), LOG);
+    println("{} {}", early(false).is_ok(), LOG);
+
+    // the copy keeps the state it was taken in, and the proof knows it
+    let mut d = Door::new();
+    let mut r = Room { door: d, x: { d -> Open; 1 } };
+    r.door -> Open;
+    d -> Shut;
+    println("{} {} {}", r.door, d, r.x);
+}

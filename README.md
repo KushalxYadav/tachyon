@@ -337,9 +337,10 @@ cargo test
   side effects must give the same results in a reference interpreter and in
   the compiled C, under GCC and Clang.
 * **Whole programs** (`tests/programs.rs`): random programs with nested loops,
-  `match`, `?`, shadowing, aggregates and calls must print what a reference
-  interpreter computes, under GCC, Clang and the sanitizers; untyped literals
-  must take the type of their context. `PROGRAM_CASES=N` scales both.
+  `match`, `?`, shadowing, aggregates, calls, methods and state machines, spread
+  over modules that import each other, must print what a reference interpreter
+  computes, under GCC, Clang and the sanitizers; untyped literals must take the
+  type of their context. `PROGRAM_CASES=N` scales both.
 * **Arithmetic** (`tests/numeric.rs`): random expressions over all ten numeric
   types, casts, built-ins and unit conversions must match IEEE and
   two's-complement arithmetic bit for bit, on the host and on an emulated

@@ -97,8 +97,10 @@ fn step(mut s: v::Vehicle) -> f32[m/s^2] {
 * `fn main` is the entry point only in the root file.
 * In C, module items are named `ty_<module>__<item>` with `::` spelled `__`
   (e.g. `ty_control__pid__compute`). User identifiers can never contain
-  `__`, and a name registry suffixes the rare remaining clash, so every
-  emitted symbol is unique. Identical `extern "C"` declarations may appear in
+  `__`, and a name registry suffixes the rare remaining clash (such as
+  `a::_f` with `a_::f`), so every emitted symbol is unique. The `TY_TASK_` and
+  `TY_ISR_` macros of functions whose names differ only in case are told apart
+  the same way. Identical `extern "C"` declarations may appear in
   several modules; conflicting ones are `E1002`.
 
 ### 2.3 Methods
@@ -276,7 +278,9 @@ e?                               // Option/Result propagation
 Precedence (high → low): postfix (`()` `.f` `.m()` `[i]` `?`), unary (`-` `!`),
 `as`, `* / %`, `+ -`, `<< >>`, `&`, `^`, `|`, comparisons, `&&`, `||`,
 assignment / transition. Struct literals are not allowed in `if`/`while`/`match`
-heads (as in Rust). Evaluation order is strictly left to right.
+heads (as in Rust). Evaluation order is strictly left to right; the fields of
+a struct literal are evaluated in the order they are written, whatever order
+the struct declares them in.
 
 An expression that always leaves (`return`, `break`, `continue`, or a block
 ending in one) may be a statement, a branch, a block tail or the operand of
@@ -371,9 +375,12 @@ Use-site proofs:
   of states it may hold. `place -> S` is legal only if **every** possible
   current state declares `S` as a successor. `match place { .. }` arms and
   `if place == F::S` / `!=` narrow the set (conditions are analysed in
-  execution order, so a later change in the same condition discards it); joins take the union; loops are
-  iterated to a fixpoint; places of unknown provenance (parameters, call
-  results) may hold any state; passing a place `mut` resets its knowledge.
+  execution order, so a later change in the same condition discards it); a copy
+  starts out with what is known about the original at the moment it is taken;
+  joins take the union; loops are iterated to a fixpoint (a place still
+  changing after 64 rounds is taken to be in any state); places of unknown
+  provenance (parameters, call results) may hold any state; passing a place
+  `mut` resets its knowledge.
 * `E4104`: a `match` over an fsm must cover all states (or have `_`).
 
 ## 7. Real-time verification
