@@ -601,7 +601,7 @@ fn check_program(seed: usize, n: usize, arm: bool, target: Target) -> (usize, f6
     let bodies: Vec<String> = (0..n).map(|_| g.func()).collect();
     let fns = g.fns;
     let src = format!("{}{}", PRELUDE, bodies.concat());
-    let a = analyze("t.ty", &src, &Options { target, cpu_mhz: None });
+    let a = analyze("t.ty", &src, &Options { target, ..Options::default() });
     assert!(a.ok(), "{}", a.file.render_all(&a.diags));
     let p = a.program.as_ref().unwrap();
     let (wcet, rt) = (a.wcet.as_ref().unwrap(), a.rt.as_ref().unwrap());

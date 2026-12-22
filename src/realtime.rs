@@ -1,4 +1,4 @@
-//! Hard real-time static verifier (E4001–E4005).
+//! Hard real-time static verifier (E4001–E4007).
 //!
 //! Operates on the typed HIR. Builds the whole-program call graph, finds
 //! recursion with Tarjan's SCC algorithm, checks loop bounds and callee
@@ -40,9 +40,31 @@ pub struct StackEntry {
     pub chain: Vec<usize>,
 }
 
+/// Contexts of equal priority, which never preempt each other.
+#[derive(Clone, Debug)]
+pub struct Level {
+    /// The function that needs the most stack.
+    pub func: usize,
+    /// Its worst case, or why there is no bound.
+    pub worst: Result<u64, String>,
+}
+
+/// Stack needed when every level is preempted by the next at its deepest
+/// point, on one shared stack.
+#[derive(Clone, Debug)]
+pub struct ProgramStack {
+    /// `main` if there is one, then tasks by rate, then handlers by priority.
+    pub levels: Vec<Level>,
+    /// Pushed by the processor for each level that preempts another.
+    pub entry: u64,
+    pub total: Option<u64>,
+}
+
 pub struct RtAnalysis {
     pub calls: Vec<Vec<CallSite>>,
     pub stack: Vec<StackEntry>,
+    /// `None` for a target without interrupts.
+    pub program: Option<ProgramStack>,
     pub target: Target,
 }
 
@@ -141,6 +163,7 @@ impl<'a> Collect<'a> {
                 Stmt::Let(_, e) | Stmt::Expr(e) => self.expr(e),
                 Stmt::Critical { body, .. } => {
                     self.temps.push(Type::num(NumKind::U32)); // saved interrupt state
+                    self.lib_cost = self.lib_cost.max(self.target.hook_stack);
                     self.block(body);
                 }
                 Stmt::While { cond, body, span } => {
@@ -252,7 +275,7 @@ impl<'g> Tarjan<'g> {
 
 // ------------------------------------------------------------------ verifier
 
-pub fn verify(prog: &Program, target: &Target, diags: &mut Diags) -> RtAnalysis {
+pub fn verify(prog: &Program, target: &Target, stack_size: Option<u64>, diags: &mut Diags) -> RtAnalysis {
     let n = prog.fns.len();
     let mut calls = vec![Vec::new(); n];
     let mut frames = vec![Frame::default(); n];
@@ -453,7 +476,109 @@ pub fn verify(prog: &Program, target: &Target, diags: &mut Diags) -> RtAnalysis 
         }
     }
 
-    RtAnalysis { calls, stack, target: *target }
+    // Rule 6: every level of preemption at once.
+    let unbounded = |root: usize| -> Option<String> {
+        let mut seen = vec![false; n];
+        let mut todo = vec![root];
+        while let Some(f) = todo.pop() {
+            let g = &prog.fns[f];
+            if std::mem::replace(&mut seen[f], true) {
+                continue;
+            }
+            if g.is_extern {
+                if g.attrs.stack_max.is_none() {
+                    return Some(format!("`{}` has no @stack_max", g.name));
+                }
+            } else if cyclic(f) {
+                return Some(format!("`{}` is recursive", g.name));
+            } else if per_fn[f].as_ref().is_some_and(|c| !c.prints.is_empty()) {
+                return Some(format!("`{}` prints", g.name));
+            }
+            todo.extend(calls[f].iter().map(|c| c.callee));
+        }
+        None
+    };
+    let program = target.interrupt_entry.map(|entry| {
+        let depth = |f: usize| match (unbounded(f), stack.iter().find(|e| e.func == f).and_then(|e| e.worst)) {
+            (None, Some(w)) => Ok(w),
+            (why, _) => Err(why.unwrap_or_default()),
+        };
+        let mut roots: Vec<(u8, f64, usize)> = prog.main.iter().map(|&m| (0, 0.0, m)).collect();
+        for (f, d) in prog.fns.iter().enumerate() {
+            if let Some(p) = d.attrs.isr_priority {
+                roots.push((2, p as f64, f));
+            } else if d.attrs.is_task {
+                roots.push((1, d.attrs.task_rate_hz.unwrap_or(0.0), f));
+            }
+        }
+        roots.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let levels: Vec<Level> = roots
+            .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
+            .map(|same| {
+                let all = same.iter().map(|r| Level { func: r.2, worst: depth(r.2) });
+                all.max_by_key(|l| l.worst.clone().unwrap_or(u64::MAX)).unwrap()
+            })
+            .collect();
+        let used: Option<u64> = levels.iter().map(|l| l.worst.clone().ok()).sum();
+        let total = used.map(|u| u + entry * (levels.len() as u64).saturating_sub(1));
+        ProgramStack { levels, entry, total }
+    });
+    if let (Some(size), Some(ps)) = (stack_size, &program) {
+        if let Some(first) = ps.levels.first().filter(|_| ps.total.is_none_or(|t| t > size)) {
+            let bad = ps.levels.iter().find(|l| l.worst.is_err()).unwrap_or(first);
+            let msg = match (ps.total, &bad.worst) {
+                (Some(t), _) => format!("the program may need {} bytes of stack, but has {}", t, size),
+                (None, Err(why)) => format!("cannot bound the program's stack: {}", why),
+                _ => unreachable!(),
+            };
+            let help = if ps.total.is_some() {
+                "give contexts that need not preempt each other the same rate or priority, or shrink the largest frames"
+            } else {
+                "declare the stack use of externs with `@stack_max(N)`, and avoid recursion and printing"
+            };
+            diags.push(
+                Diagnostic::error("E4007", prog.fns[bad.func].name_span, msg)
+                    .note(format!("when each level is preempted at its deepest point:\n{}", ps.table(prog).trim_end()))
+                    .help(help),
+            );
+        }
+    }
+
+    RtAnalysis { calls, stack, program, target: *target }
+}
+
+impl ProgramStack {
+    /// What tasks and handlers add if only the lowest level has no bound.
+    fn above_main(&self) -> Option<u64> {
+        self.levels.iter().skip(1).map(|l| Some(l.worst.clone().ok()? + self.entry)).sum()
+    }
+
+    fn table(&self, prog: &Program) -> String {
+        let mut out = String::new();
+        for (i, l) in self.levels.iter().enumerate() {
+            if i > 0 {
+                let _ = writeln!(out, "  {:<44} {:>6} B", "interrupt entry", self.entry);
+            }
+            let f = &prog.fns[l.func];
+            let what = match (f.attrs.isr_priority, f.attrs.task_rate_hz) {
+                (Some(p), _) => format!("handler `{}` (priority {})", f.name, p),
+                (_, Some(hz)) if f.attrs.is_task => format!("task `{}` ({} Hz)", f.name, hz),
+                _ => format!("`{}`", f.name),
+            };
+            let _ = match &l.worst {
+                Ok(w) => writeln!(out, "  {:<44} {:>6} B", what, w),
+                Err(why) => writeln!(out, "  {:<44} unknown: {}", what, why),
+            };
+        }
+        let _ = match self.total {
+            Some(t) => writeln!(out, "  {:<44} {:>6} B", "total", t),
+            None => match self.above_main() {
+                Some(a) if a > 0 => writeln!(out, "  {:<44} {:>6} B more than `main`", "total", a),
+                _ => writeln!(out, "  {:<44} unknown", "total"),
+            },
+        };
+        out
+    }
 }
 
 fn calls_of(per_fn: &[Option<Collect>], prog: &Program, f: &FnDef) -> Vec<CallSite> {
@@ -614,6 +739,10 @@ pub fn report(prog: &Program, rt: &RtAnalysis) -> String {
         let chain: Vec<&str> = e.chain.iter().map(|&g| prog.fns[g].name.as_str()).collect();
         let _ =
             writeln!(out, "{:<w$} {:>6} B {:>10} {:>8}  {}", f.name, e.frame.total, worst, budget, chain.join(" -> "));
+    }
+    if let Some(ps) = rt.program.as_ref().filter(|ps| !ps.levels.is_empty()) {
+        let _ = writeln!(out, "whole program on one stack, each level preempted at its deepest point");
+        out.push_str(&ps.table(prog));
     }
     out
 }

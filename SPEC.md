@@ -485,6 +485,33 @@ programs on an emulated Cortex-M4F and on the host and checks that the deepest
 stack write never exceeds the bound. `tyc check --stack-report` prints the
 per-function frame and worst-case chain.
 
+The port's `tyrt_irq_save` and `tyrt_irq_restore` (§7.2) may each use 32 bytes
+on `cortex-m`.
+
+#### The whole program
+
+On `cortex-m` the report ends with a bound for the whole program, for the case
+that `main`, all tasks and all handlers share one stack:
+
+```
+total = Σ over levels of max(worst(f) for f in level) + 108 · (levels - 1)
+```
+
+A level is a set of contexts that do not preempt each other (§7.2): `main`, the
+tasks of one rate, or the handlers of one priority. Each level is taken to be
+preempted at its deepest point. An interrupt entry pushes 108 bytes: 26 words,
+including the floating-point registers, and one word of alignment.
+
+`tyc check --stack-size N` (bytes, or `NK` for KiB) rejects a program whose
+total is above N (`E4007`). There is no total if a level has no bound: if it
+reaches recursion, `print`/`println`, or an extern without `@stack_max`. If that
+is only `main`, the report says how much the other levels add to it.
+
+Not included, because `tyc` does not see it: C code that runs before `main` or
+between a vector and a task or handler (a scheduler, for example), and handlers
+written in C. Under an RTOS that gives each task its own stack, add up only the
+levels that share one; the report lists each.
+
 ### 7.2 Interrupts and shared state
 
 ```tachyon

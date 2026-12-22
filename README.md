@@ -146,6 +146,20 @@ The frame model is explicit (SPEC §7.1) and **checked against reality**:
 `tyc stack-check` compiles the generated C with `-fstack-usage` and the test
 suite asserts that GCC's and Clang's real frames never exceed the model.
 
+`--stack-report` also adds up the whole program, with `main`, tasks and nested
+interrupt handlers on one stack, and `--stack-size 4K` turns that total into a
+checked limit (`E4007`):
+
+```
+whole program on one stack, each level preempted at its deepest point
+  `main`                                          140 B
+  interrupt entry                                 108 B
+  task `filter` (100 Hz)                          176 B
+  interrupt entry                                 108 B
+  handler `adc_isr` (priority 3)                   56 B
+  total                                           588 B
+```
+
 ### 4. Verified finite state machines
 
 `fsm` declarations are checked for reachability (`E4102`) and unintended sink
@@ -302,7 +316,7 @@ definition whose types differ from the declaration in Tachyon (SPEC §8).
 
 | Command | Purpose |
 |---|---|
-| `tyc check f.ty [--target cortex-m\|host] [--stack-report] [--wcet-report] [--cpu-mhz F]` | run every static proof; stack and execution-time reports; task schedulability |
+| `tyc check f.ty [--target cortex-m\|host] [--stack-report] [--wcet-report] [--cpu-mhz F] [--stack-size N]` | run every static proof; stack and execution-time reports; task schedulability |
 | `tyc emit-c f.ty [-o f.c] [--header f.h]` | emit C11 (+ header for C integration) |
 | `tyc build f.ty [-o exe] [--link hal.c] [--cflag F]` | verify and compile with strict flags |
 | `tyc run f.ty [--link hal.c] [--trace]` | build and run on the host |
@@ -375,8 +389,9 @@ cargo test
   must be reported at every nesting depth.
 * **Interrupts** (`tests/interrupts.rs`): random programs that pass the race
   proof run on an emulated Cortex-M4F while a timer fires at random instructions
-  and handlers nest. No update of shared data may be lost or seen half done, and
-  the same programs must fail once masking is off. `INTERRUPT_CASES=N`.
+  and handlers nest. No update of shared data may be lost or seen half done, the
+  stack must stay within the bound for the whole program, and the same programs
+  must corrupt data once masking is off. `INTERRUPT_CASES=N`.
 * **Stack and time bounds on target** (`tests/target.rs`): random programs run
   on an emulated Cortex-M4F; the deepest stack write and the instructions
   executed must stay within the proven bounds. Stack depth is also measured on

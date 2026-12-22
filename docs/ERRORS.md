@@ -193,6 +193,10 @@ The worst-case stack depth of the call DAG rooted at a @stack_max(N) function ex
 
 @stack_max and @wcet_max need a positive integer (bytes / cycles); @isr needs `priority = N` (1..=255), takes no parameters and returns `()`; @task needs `rate = X[Hz]` with a frequency unit and a positive rate; a task takes no parameters or a single `mut` state parameter, and returns `()`.
 
+### E4007 — program stack too small
+
+With `--stack-size N`: `main`, one task of each rate and one handler of each priority can all be on the stack at once, each interrupted at its deepest point, and together they may need more than N bytes. Also reported if a part has no bound.
+
 ## Verified finite state machines
 
 ### E4101 — illegal state transition

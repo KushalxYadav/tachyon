@@ -5,7 +5,8 @@
 //! timer fires after a random number of instructions and pends random
 //! handlers, which nest according to the priorities in the generated header
 //! macros. Every update keeps an invariant and is counted: a reader must never
-//! see half of an update, and in the end none may be missing.
+//! see half of an update, and in the end none may be missing. The deepest use
+//! of the stack must stay within the bound for the whole program (E4007).
 //!
 //! As a control, the same programs also run with masking switched off, where
 //! many of them must fail.
@@ -144,7 +145,7 @@ fn gen_program(r: &mut Rng) -> (String, Vec<Line>) {
         "struct Pack { n: i32, m: i32, w: i64, f: f64 }
 @realtime @stack_max(64) @wcet_max(100) extern \"C\" fn bad(k: i32);
 @realtime @stack_max(64) @wcet_max(100) extern \"C\" fn coin() -> bool;
-extern \"C\" fn go() -> bool;\n",
+@stack_max(64) extern \"C\" fn go() -> bool;\n",
     );
     for (name, ty, _, up, ok, _) in KINDS {
         src += &format!("@realtime fn up_{}(mut p: {}) {{ {} }}\n", name, ty, up.replace('$', "p"));
@@ -235,12 +236,14 @@ uint32_t tyrt_irq_save(void) {{ uint32_t p; __asm volatile(\"mrs %0, primask\" :
 void tyrt_irq_restore(uint32_t p) {{ __asm volatile(\"msr primask, %0\" :: \"r\"(p)); }}
 #endif
 void bad(int32_t k) {{ failed |= 1u << k; }}
-bool coin(void) {{ static uint32_t n; return (n += 7u) & 8u; }}
+/* now and then lets a handler start while its caller's frames are on the stack */
+bool coin(void) {{ uint32_t n = rnd(); if (n % 8u == 0) REG(0xE000E200) = 1u << (n / 8u % {}u); return n & 0x1000u; }}
 void updates(int64_t n) {{ total += (uint32_t)n; }}
 bool go(void) {{ return ticks < 4000u; }}
 ",
         seed / 5 % 2,
-        seed * 77 + 1
+        seed * 77 + 1,
+        lines.len()
     );
     s += "static void tick(void) {\n    ticks++;\n    if (ticks >= 4000u) { REG(0xE000E010) = 0; return; }\n";
     // the exception that the timer interrupted is on the stack frame's xPSR,
@@ -259,11 +262,26 @@ bool go(void) {{ return ticks < 4000u; }}
         s += &format!("    ((volatile uint8_t *)0xE000E400)[{i}] = (uint8_t)({prio});\n");
         s += &format!("    if (((volatile uint8_t *)0xE000E400)[{i}] != ({prio})) fault();\n");
     }
-    s += "    REG(0xE000E100) = 0xFFu;\n    REG(0xE000E014) = 100u; REG(0xE000E018) = 0; REG(0xE000E010) = 7u;
+    s += "    /* paint the free stack; first measure what the timer's own handler needs */
+    char *sp; __asm volatile(\"mov %0, sp\" : \"=r\"(sp));
+    volatile uint32_t *top = (uint32_t *)sp - 1, *lo = top - 8192;
+    for (volatile uint32_t *p = lo; p < top; p++) *p = 0xA5C35A3Cu;
+    volatile float x = 1.0f;
+    REG(0xE000E014) = 100u; REG(0xE000E018) = 0; REG(0xE000E010) = 7u;
+    while (ticks < 50u) x = x * 1.5f;
+    REG(0xE000E010) = 0;
+    volatile uint32_t *p = lo;
+    while (*p == 0xA5C35A3Cu) p++;
+    uint32_t timer = (uint32_t)(sp - (char *)p);
+    for (p = lo; p < top; p++) *p = 0xA5C35A3Cu;
+    REG(0xE000E280) = 0xFFu; ticks = nested = fired = 0;
+    REG(0xE000E100) = 0xFFu;\n    REG(0xE000E014) = 100u; REG(0xE000E018) = 0; REG(0xE000E010) = 7u;
     ty_main();
     __asm volatile(\"dsb\\nisb\");
+    for (p = lo; *p == 0xA5C35A3Cu;) p++;
+    uint32_t used = (uint32_t)(sp - (char *)p);
     ty_finish();
-    num(failed); num(nested); num(fired); num(total); put(\"\\n\");
+    num(failed); num(nested); num(fired); num(total); num(used); num(timer); put(\"\\n\");
     return 0;\n}\n";
     s
 }
@@ -272,6 +290,9 @@ struct Outcome {
     failed: u64,
     nested: u64,
     updates: u64,
+    /// Deepest use of the stack, and by the timer's handler alone.
+    stack: u64,
+    timer: u64,
 }
 
 fn run(dir: &std::path::Path, c: &str, opt: &str, mask: bool) -> Outcome {
@@ -282,8 +303,8 @@ fn run(dir: &std::path::Path, c: &str, opt: &str, mask: bool) -> Outcome {
     // one instruction takes 64 ns, one timer tick 40 ns
     let out = common::run_on_cortex_m(dir, c, &flags, &["-icount", "shift=6,sleep=off"]);
     let v: Vec<u64> = out.split_whitespace().map(|w| w.parse().unwrap_or_else(|_| panic!("{}\n{}", out, c))).collect();
-    assert_eq!(v.len(), 4, "{}", out);
-    Outcome { failed: v[0], nested: v[1], updates: v[3] }
+    assert_eq!(v.len(), 6, "{}", out);
+    Outcome { failed: v[0], nested: v[1], updates: v[3], stack: v[4], timer: v[5] }
 }
 
 #[derive(Default)]
@@ -294,6 +315,8 @@ struct Stats {
     updates: u64,
     masking: u64,
     caught: u64,
+    /// Largest share of the proven stack that was used, in percent.
+    stack: u64,
     bad: Vec<String>,
 }
 
@@ -318,6 +341,16 @@ fn check(seed: usize, t: &mut Stats) {
     t.programs += 1;
     t.nested += got.nested;
     t.updates += got.updates;
+    // the C compiler's -O0 is outside the frame model (SPEC §7.1)
+    let bound = a.rt.as_ref().unwrap().program.as_ref().unwrap().total.unwrap();
+    if opt != "-O0" {
+        // one more word if the timer finds the stack unaligned
+        let used = got.stack.saturating_sub(got.timer + 4);
+        t.stack = t.stack.max(got.stack * 100 / (bound + got.timer + 4));
+        if used > bound {
+            t.bad.push(format!("seed {} {}: used {} B of stack, bound {}\n{}", seed, opt, used, bound, src));
+        }
+    }
     if got.failed != 0 {
         t.bad.push(format!("seed {} {}: failures {:#x}\n{}", seed, opt, got.failed, src));
     }
@@ -350,16 +383,18 @@ fn accepted_programs_have_no_races() {
     let sum = |f: fn(&Stats) -> u64| all.iter().map(f).sum::<u64>();
     let (programs, masking, caught) = (sum(|t| t.programs), sum(|t| t.masking), sum(|t| t.caught));
     eprintln!(
-        "{} programs ran ({} refused), {} updates, timer fired inside a handler {} times; without masking {} of {} fail",
+        "{} programs ran ({} refused), {} updates, timer fired inside a handler {} times; without masking {} of {} fail; \
+         closest to the stack bound: {}%",
         programs,
         sum(|t| t.refused),
         sum(|t| t.updates),
         sum(|t| t.nested),
         caught,
-        masking
+        masking,
+        all.iter().map(|t| t.stack).max().unwrap()
     );
     let bad: Vec<&str> = all.iter().flat_map(|t| &t.bad).map(String::as_str).collect();
-    assert!(bad.is_empty(), "{} programs have races:\n{}", bad.len(), bad.join("\n"));
+    assert!(bad.is_empty(), "{} programs broke a promise:\n{}", bad.len(), bad.join("\n"));
     assert!(caught * 4 > masking, "the test does not notice races: {} of {}", caught, masking);
 }
 
@@ -380,5 +415,61 @@ fn a_missing_fence_is_an_error() {
     assert!(compiles(&[]));
     assert!(!compiles(&["-D__STDC_NO_ATOMICS__"]));
     assert!(compiles(&["-D__STDC_NO_ATOMICS__", "-DTYRT_FENCE()=__asm__ volatile(\"\" ::: \"memory\")"]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every level is preempted by the next inside its deepest call, with
+/// floating-point state to save: close to the worst case that E4007 assumes.
+#[test]
+fn the_program_stack_bound_covers_full_nesting() {
+    if !common::cortex_m_tools() {
+        return;
+    }
+    let src = "@realtime @stack_max(16) extern \"C\" fn next(x: f32);
+fn main() { next(1.0); }
+@task(rate = 10[Hz]) fn t0() { next(2.0); }
+@task(rate = 100[Hz]) fn t1() { next(3.0); }
+@isr(priority = 1) fn i0() { next(4.0); }
+@isr(priority = 2) fn i1() { next(5.0); }
+@isr(priority = 9) fn i2() { next(6.0); }";
+    let a = analyze("t.ty", src, &Options::default());
+    let bound = a.rt.as_ref().unwrap().program.as_ref().unwrap().total.unwrap();
+    let c = generate(a.program.as_ref().unwrap(), &CodegenOptions { emit_main: false })
+        + common::CORTEX_M_RUNTIME
+        + "
+#define REG(a) (*(volatile uint32_t *)(a))
+static volatile uint32_t level;
+static volatile float sum;
+__attribute__((noinline)) void next(float x) {
+    sum += x;
+    uint32_t l = level++;
+    if (l < 5) REG(0xE000E200) = 1u << l;
+    __asm volatile(\"dsb\\nisb\" ::: \"memory\");
+}
+__attribute__((aligned(256))) void *const table[] = { &_estack, Reset, fault, fault, fault, fault, fault, fault,
+    fault, fault, fault, fault, fault, fault, fault, fault, ty_t0, ty_t1, ty_i0, ty_i1, ty_i2 };
+int main(void) {
+    REG(0xE000ED08) = (uint32_t)table;
+    for (int i = 0; i < 5; i++) ((volatile uint8_t *)0xE000E400)[i] = (uint8_t)(200 - 32 * i);
+    REG(0xE000E100) = 31;
+    char *sp; __asm volatile(\"mov %0, sp\" : \"=r\"(sp));
+    volatile uint32_t *top = (uint32_t *)sp - 1, *lo = top - 1024, *p;
+    for (p = lo; p < top; p++) *p = 0xA5C35A3Cu;
+    ty_main();
+    for (p = lo; *p == 0xA5C35A3Cu;) p++;
+    num(level); num((uint32_t)(sp - (char *)p));
+    return 0;
+}
+";
+    let dir = std::env::temp_dir().join(format!("tachyon-nest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for opt in ["-O1", "-O2", "-Os"] {
+        let out = common::run_on_cortex_m(&dir, &c, &["-std=gnu11", opt, "-w"], &[]);
+        let v: Vec<u64> = out.split_whitespace().map(|w| w.parse().unwrap_or_else(|_| panic!("{}", out))).collect();
+        eprintln!("{}: {} levels used {} B, bound {}", opt, v[0], v[1], bound);
+        assert_eq!(v[0], 6);
+        // five entries with floating-point registers are really there
+        assert!(v[1] <= bound && v[1] > 5 * 100, "{}: used {} B, bound {}", opt, v[1], bound);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -12,6 +12,7 @@ tyc — the Tachyon compiler
 
 USAGE:
     tyc check  <file.ty> [--target T] [--stack-report] [--wcet-report] [--cpu-mhz MHZ]
+                     [--stack-size BYTES]
     tyc emit-c <file.ty> [-o out.c] [--header out.h] [--target T]
     tyc build  <file.ty> [-o exe] [--cc CC] [--link file.c]... [--cflag F]... [--target T]
     tyc run    <file.ty> [--cc CC] [--link file.c]... [--cflag F]... [--trace]
@@ -36,6 +37,7 @@ struct Args {
     stack_report: bool,
     wcet_report: bool,
     cpu_mhz: Option<f64>,
+    stack_size: Option<u64>,
     trace: bool,
 }
 
@@ -54,6 +56,7 @@ fn parse_args() -> Result<Args, String> {
         stack_report: false,
         wcet_report: false,
         cpu_mhz: None,
+        stack_size: None,
         trace: false,
     };
     while let Some(x) = it.next() {
@@ -77,6 +80,17 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err(format!("error: `--cpu-mhz` expects a positive number, found `{}`", v)),
                 }
             }
+            "--stack-size" => {
+                let v = val("--stack-size")?;
+                let (digits, unit) = match v.strip_suffix(['k', 'K']) {
+                    Some(d) => (d, 1024),
+                    None => (v.as_str(), 1),
+                };
+                match digits.parse::<u64>().ok().and_then(|n| n.checked_mul(unit)) {
+                    Some(n) if n > 0 => a.stack_size = Some(n),
+                    _ => return Err(format!("error: `--stack-size` expects bytes, such as 4096 or 4K, found `{}`", v)),
+                }
+            }
             "--trace" => a.trace = true,
             s if s.starts_with('-') && a.cmd != "explain" => {
                 return Err(format!("error: unknown option `{}`\n\n{}", s, USAGE))
@@ -89,6 +103,9 @@ fn parse_args() -> Result<Args, String> {
             }
         }
     }
+    if a.stack_size.is_some() && a.target.interrupt_entry.is_none() {
+        return Err(format!("error: `--stack-size` does not apply to target `{}`", a.target.name));
+    }
     Ok(a)
 }
 
@@ -97,7 +114,10 @@ fn load(a: &Args) -> Result<Analysis, ExitCode> {
         eprintln!("{}", USAGE);
         return Err(ExitCode::from(2));
     };
-    let an = match analyze_path(Path::new(file), &Options { target: a.target, cpu_mhz: a.cpu_mhz }) {
+    let an = match analyze_path(
+        Path::new(file),
+        &Options { target: a.target, cpu_mhz: a.cpu_mhz, stack_size: a.stack_size },
+    ) {
         Ok(an) => an,
         Err(e) => {
             eprintln!("error: {}", e);

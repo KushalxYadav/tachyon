@@ -13,11 +13,13 @@ pub struct Options {
     pub target: Target,
     /// CPU clock in MHz; enables the task schedulability check (E4302).
     pub cpu_mhz: Option<f64>,
+    /// Bytes of stack that the whole program shares; enables E4007.
+    pub stack_size: Option<u64>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { target: Target::CORTEX_M, cpu_mhz: None }
+        Options { target: Target::CORTEX_M, cpu_mhz: None, stack_size: None }
     }
 }
 
@@ -162,7 +164,7 @@ pub fn analyze_here(name: &str, text: &str, loader: &Loader, opts: &Options) -> 
     let mut rt = None;
     let mut wcet = None;
     if !diags.has_errors() {
-        rt = Some(realtime::verify(&program, &opts.target, &mut diags));
+        rt = Some(realtime::verify(&program, &opts.target, opts.stack_size, &mut diags));
         wcet = Some(wcet::analyze(&program, &opts.target, opts.cpu_mhz, &mut diags));
         fsm::verify(&program, &mut diags);
         concurrency::verify(&program, &mut diags);
