@@ -527,7 +527,10 @@ fn filter() {
   `atomic_signal_fence` compiler fences. The platform port supplies the two
   hooks (on Cortex-M: save `PRIMASK` and `__disable_irq()`, then restore it);
   compiling with `-DTY_HOST` (as `tyc build`/`run` do) provides no-op host
-  versions.
+  versions. The fences keep the C compiler from moving shared data out of the
+  section, so the hooks need not be compiler barriers themselves. With a C
+  compiler that has no `<stdatomic.h>`, define `TYRT_FENCE()` as such a barrier;
+  the generated file refuses to compile without one.
 * Scope: one core, interrupt masking as the only lock, and the exclusivity
   rule applies per call expression (a callee may also read a static that was
   passed to it `mut`; the C output never uses `restrict`, so this stays

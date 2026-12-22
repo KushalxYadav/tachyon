@@ -373,6 +373,10 @@ cargo test
 * **Data races, real-time rules** (`tests/soundness.rs`): the race proof must
   agree with fully expanded execution traces, and forbidden loops and calls
   must be reported at every nesting depth.
+* **Interrupts** (`tests/interrupts.rs`): random programs that pass the race
+  proof run on an emulated Cortex-M4F while a timer fires at random instructions
+  and handlers nest. No update of shared data may be lost or seen half done, and
+  the same programs must fail once masking is off. `INTERRUPT_CASES=N`.
 * **Stack and time bounds on target** (`tests/target.rs`): random programs run
   on an emulated Cortex-M4F; the deepest stack write and the instructions
   executed must stay within the proven bounds. Stack depth is also measured on
