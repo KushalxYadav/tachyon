@@ -19,7 +19,8 @@ catalog! {
     "E0001" => "unexpected character":
         "The lexer met a character that cannot start any Tachyon token.",
     "E0002" => "unterminated literal or comment":
-        "A string literal or block comment was not closed before end of file.",
+        "A string literal or block comment was not closed before end of file, or a string has\n\
+         an escape sequence that does not exist or a NUL character, which would end it in C.",
     "E0003" => "malformed numeric literal":
         "A numeric literal is out of range or has an invalid digit/exponent.",
     "E0101" => "syntax error":
@@ -98,7 +99,8 @@ catalog! {
         "Constant initialisers, array sizes and repeat counts must be evaluable at compile time.",
     "E2015" => "format string mismatch":
         "The number of `{}` placeholders differs from the number of arguments, or the format\n\
-         is not a string literal.",
+         is not a string literal. Also reported if a text for `print` or a tag for `trace` is\n\
+         longer than the 4095 bytes that every C compiler accepts.",
     "E2016" => "recursive type has infinite size":
         "A struct contains itself by value (directly or through containers).",
     "E2017" => "invalid program entry point":

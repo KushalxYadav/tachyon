@@ -457,7 +457,28 @@ impl<'a> Checker<'a> {
             }
             hargs.push(e);
         }
+        // the C format string: `%` is doubled, and values take up to 4 bytes
+        let mut len = usize::from(newline) + fmt.len() + fmt.matches('%').count();
+        for e in &hargs {
+            len += 2;
+            match &e.ty {
+                Type::Num(_, u) if !u.is_dimensionless() => len += 1 + u.to_string().len(),
+                _ => {}
+            }
+            if let ExprKind::Str(s) = &e.kind {
+                self.text_fits(s.len(), e.span);
+            }
+        }
+        self.text_fits(len, first.span);
         mk(ExprKind::Print { newline, pieces, args: hargs }, Type::Void, sp)
+    }
+
+    /// C compilers need not accept longer string literals.
+    fn text_fits(&mut self, len: usize, span: Span) {
+        if len > 4095 {
+            let msg = format!("this text is too long: {} bytes in C, where 4095 are allowed", len);
+            self.err(Diagnostic::error("E2015", span, msg).help("split it into shorter ones"));
+        }
     }
 
     fn trace(&mut self, args: &[ast::CallArg], sp: Span) -> Expr {
@@ -472,6 +493,7 @@ impl<'a> Checker<'a> {
                 return error_expr(sp);
             }
         };
+        self.text_fits(tag.len(), args[0].span);
         let mut v = self.expr(&args[1].expr, None);
         self.finish(&mut v);
         if !matches!(v.ty, Type::Num(..) | Type::Bool | Type::Enum(_) | Type::Fsm(_) | Type::Error) {

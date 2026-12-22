@@ -354,7 +354,6 @@ impl<'a> Lexer<'a> {
                         b'n' => '\n',
                         b't' => '\t',
                         b'r' => '\r',
-                        b'0' => '\0',
                         b'\\' => '\\',
                         b'"' => '"',
                         _ => {
@@ -368,6 +367,11 @@ impl<'a> Lexer<'a> {
                     };
                     s.push(c);
                     self.pos += 2;
+                }
+                '\0' => {
+                    let sp = self.sp(self.pos, self.pos + 1);
+                    diags.push(Diagnostic::error("E0002", sp, "a string cannot contain a NUL character"));
+                    self.pos += 1;
                 }
                 '\n' => {
                     diags.push(Diagnostic::error("E0002", self.sp(lo, self.pos), "unterminated string literal"));

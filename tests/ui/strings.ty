@@ -1,0 +1,4 @@
+fn main() {
+    println("tab\t quote\" backslash\\ ok");
+    trace("nul\0", 1); //~ E0002
+}
