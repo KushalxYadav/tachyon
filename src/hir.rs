@@ -542,6 +542,11 @@ pub struct Target {
     pub math_stack: u64,
     pub trig32_stack: u64,
     pub trig64_stack: u64,
+    /// Used by the port's `tyrt_irq_save` and `tyrt_irq_restore`.
+    pub hook_stack: u64,
+    /// Pushed by the processor when an interrupt is taken; `None` if this is
+    /// not a target with interrupts.
+    pub interrupt_entry: Option<u64>,
 }
 
 /// Library routine the C compiler may call to evaluate one operation.
@@ -613,6 +618,10 @@ impl Target {
         math_stack: 128,
         trig32_stack: 512,
         trig64_stack: 896,
+        hook_stack: 32,
+        // the frame with floating-point registers (26 words), and one word to
+        // align it to 8 bytes
+        interrupt_entry: Some(108),
     };
     /// SysV x86-64 / AAPCS64: return address + all callee-saved GPRs; frames may
     /// be realigned to 64 bytes for AVX-512 stores (x86-64-v4).
@@ -626,6 +635,8 @@ impl Target {
         math_stack: 256,
         trig32_stack: 256,
         trig64_stack: 256,
+        hook_stack: 0,
+        interrupt_entry: None,
     };
 
     pub fn lib_stack(&self, c: LibCall) -> u64 {

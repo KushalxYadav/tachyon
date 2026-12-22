@@ -147,6 +147,10 @@ catalog! {
          takes no parameters and returns `()`; @task needs `rate = X[Hz]` with a\n\
          frequency unit and a positive rate; a task takes no parameters or a single `mut`\n\
          state parameter, and returns `()`.",
+    "E4007" => "program stack too small":
+        "With `--stack-size N`: `main`, one task of each rate and one handler of each priority\n\
+         can all be on the stack at once, each interrupted at its deepest point, and together\n\
+         they may need more than N bytes. Also reported if a part has no bound.",
     // ---- verified FSMs ---------------------------------------------------
     "E4101" => "illegal state transition":
         "`place -> State` is only legal if EVERY state the place may hold at that program point\n\

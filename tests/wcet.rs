@@ -5,7 +5,7 @@ use tachyon::hir::Target;
 use tachyon::wcet::rms_bound;
 
 fn cycles(src: &str, func: &str, target: Target) -> Option<u64> {
-    let a = analyze("t.ty", src, &Options { target, cpu_mhz: None });
+    let a = analyze("t.ty", src, &Options { target, ..Options::default() });
     assert!(a.ok(), "{}", a.file.render_all(&a.diags));
     let p = a.program.as_ref().unwrap();
     let fid = p.fns.iter().position(|f| f.name == func).unwrap();
@@ -78,7 +78,7 @@ const TASKS: &str = "
 ";
 
 fn sched(src: &str, mhz: f64) -> Vec<&'static str> {
-    let a = analyze("t.ty", src, &Options { target: Target::CORTEX_M, cpu_mhz: Some(mhz) });
+    let a = analyze("t.ty", src, &Options { target: Target::CORTEX_M, cpu_mhz: Some(mhz), ..Options::default() });
     a.diags.items.iter().map(|d| d.code).collect()
 }
 
