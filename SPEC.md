@@ -532,8 +532,8 @@ fn filter() {
   compile-time constants (`E2014`); statics may not hold an fsm (`E4203`).
 * `@isr(priority = N)` (N in 1..=255, higher preempts lower) marks an
   interrupt handler: real-time verified, no parameters, returns `()`
-  (`E4006`), and never called from code (`E4204`). The C output defines
-  `TY_ISR_<NAME>_PRIORITY`.
+  (`E4006`), and never called from code (`E4204`). It can also have a `rate`
+  (§7.3). The C output defines `TY_ISR_<NAME>_PRIORITY`.
 * `critical { .. }` runs with interrupts disabled. Control flow may not leave
   it early (`return`, `?`, or `break`/`continue` to an outer loop: `E4202`).
 * **Race proof (`E4201`).** Execution contexts are `main` (background),
@@ -585,12 +585,40 @@ exceeding it, or being unbounded, is `E4301`, with a breakdown into own code
 and each callee (call count bound × callee worst case). On an
 `extern "C"` function, `@wcet_max(N)` *declares* its worst case.
 
-With `tyc check --cpu-mhz F`, each task's load is its worst case divided by
-its period; a task set above 100% (or a task whose worst case is unbounded)
-is `E4302`. `--wcet-report` prints cycles, time and load per function and
-compares total task utilization with the rate-monotonic Liu–Layland bound
-`n(2^(1/n) − 1)`. Interrupt handlers are listed but not counted in task
-utilization.
+`--wcet-report` prints the cycles of each function, and with a clock the time.
+
+#### Deadlines
+
+With `tyc check --cpu-mhz F`, every `@task`, and every `@isr` with a `rate`,
+must be done before it is due again; otherwise it is `E4302`. `rate` says how
+often an interrupt comes *at most*:
+
+```tachyon
+@isr(priority = 3, rate = 8[kHz])
+fn adc_isr() { .. }
+```
+
+The worst-case response `R` of a context `i` is the smallest solution of
+
+```
+R = B + C(i) + Σ over other contexts j of equal or higher priority of ceil(R / T(j)) · C(j)
+C = worst case of the function + interrupt entry and exit
+B = the longest `critical` section of any context of lower priority
+T = 1 / rate
+```
+
+with the priorities of §7.2. It must not exceed `T(i)`. `main` counts for `B`,
+and so does a function that only C can call; it does not matter if `main` itself
+has no bound. A `critical` section that has none is `E4302` too, as is a task or
+rated handler without one, or a total load above 100%. An `@isr` without a
+`rate` is assumed never to come, which is a warning (`E4303`). `--wcet-report`
+lists the response and the longest wait for a `critical` section per context.
+
+The proof assumes that each task starts as soon as it is due, and that C code
+neither masks interrupts for longer than the longest `critical` section nor
+takes time of its own: a scheduler or a handler in C is not counted.
+`tests/timing.rs` measures the responses of random programs on an emulated
+Cortex-M4F; the longest come within 1% of the bound.
 
 | Operation (cycles) | `cortex-m` (M4F-like) | `host` |
 |---|---|---|
@@ -605,6 +633,7 @@ utilization.
 | `sin`/`cos`/`tan` f32 · f64 | 3000 · 20000 | 200 · 600 |
 | float→int cast to 32 · 64 bits (saturating helper, plus call); other conversions with `f64`/`i64` | 400 · 1100; 80 | 12 · 12; 5 |
 | loop iteration · `critical` entry+exit | 3 · 6 | 2 · 30 |
+| interrupt entry+exit | 60 | 200 |
 
 The `cortex-m` library costs are 1.5 times the worst instruction count
 measured on newlib and libgcc over ordinary, huge, tiny and subnormal
@@ -614,8 +643,7 @@ reduction of a huge argument or by subnormal numbers.
 an emulated Cortex-M4F never exceed the estimate. The `host` column is a rough
 guide and is not measured.
 
-The model ignores caches, wait states, bus contention and interrupts that
-preempt the measured code: it is a design-time budget, not a certified WCET.
+The model ignores caches, wait states and bus contention: it is a design-time budget, not a certified WCET.
 Validate tight budgets on target (cycle counter or trace).
 
 ## 8. FFI

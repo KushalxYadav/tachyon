@@ -30,5 +30,6 @@ jobs:
         run: |
           cargo run --release -- check examples/flight_controller.ty --stack-report
           cargo run --release -- check examples/drone/main.ty --wcet-report --cpu-mhz 168
+          cargo run --release -- check examples/adc_isr.ty --wcet-report --cpu-mhz 168
           cargo run --release -- run examples/altitude_hold_sim.ty
           cargo run --release -- run examples/imu_attitude.ty --link examples/imu_attitude.c

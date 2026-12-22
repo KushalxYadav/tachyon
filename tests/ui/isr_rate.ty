@@ -1,0 +1,11 @@
+// `rate` on an interrupt handler: how often the interrupt comes at most.
+@isr(priority = 1, rate = 1[kHz]) fn a() { }
+@isr(rate = 2.5[kHz], priority = 2) fn b() { }
+@isr(rate = 1[kHz]) fn c() { } //~ E4006
+@isr(priority = 1, rate = 5[m]) fn d() { } //~ E4006
+@isr(priority = 1, rate = 0[Hz]) fn e() { } //~ E4006
+@isr(priority = 1, rate = 5) fn f() { } //~ E4006
+@isr(priority = 1, speed = 5[Hz]) fn g() { } //~ E4006
+@isr(priority = 1, priority = 2) fn h() { } //~ E4006
+@isr(priority = 1, rate = 1[Hz], rate = 2[Hz]) fn i() { } //~ E4006
+@isr(3) fn j() { } //~ E4006
