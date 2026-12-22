@@ -703,3 +703,21 @@ fn accepted_programs_never_make_illegal_transitions() {
     assert!(calls * 50 > cases, "only {} of {} programs had constrained calls", calls, cases);
     assert!(promises * 20 > cases, "only {} of {} programs had promises", promises, cases);
 }
+
+/// Each level of nesting used to double the time.
+#[test]
+fn nested_loops_are_checked_in_linear_time() {
+    let nest = |d: usize| {
+        format!(
+            "fsm M initial(A) {{ state A -> B; state B -> A; }}
+             fn f(c: bool, xs: Array<i32, 8>) -> i32 {{ let mut m = M::new(); let mut s = 0; let mut i = 0;
+             {} if m == M::A {{ m -> B; }} else {{ m -> A; }} s = s + xs[i]; if i < 7 {{ i = i + 1; }} {} return s; }}",
+            "while c { ".repeat(d),
+            "}".repeat(d)
+        )
+    };
+    let start = std::time::Instant::now();
+    let a = tachyon::driver::analyze("t.ty", &nest(100), &Default::default());
+    assert!(a.ok(), "{}", a.file.render_all(&a.diags));
+    assert!(start.elapsed().as_secs() < 20);
+}

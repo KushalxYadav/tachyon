@@ -6,7 +6,7 @@
 //! to a fixpoint. `place -> S` is legal iff every possible current state
 //! declares `S` as a successor.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::{BinOp, UnOp};
 use crate::diag::{Diagnostic, Diags, Span};
@@ -61,6 +61,8 @@ struct Flow<'a> {
     /// Number of argument values being held during calls.
     held: usize,
     loops: Vec<LoopFlow>,
+    /// What holds at the top of each loop, and the rounds it took.
+    heads: HashMap<*const Block, (St, usize)>,
 }
 
 pub fn verify(prog: &Program, diags: &mut Diags) {
@@ -71,10 +73,23 @@ pub fn verify(prog: &Program, diags: &mut Diags) {
         if !contracts && !f.locals.iter().any(|l| prog.contains_fsm(&l.ty)) {
             continue;
         }
-        let mut fl = Flow { prog, f, diags, report: true, reported: HashSet::new(), held: 0, loops: Vec::new() };
-        let entry = f.contracts.iter().map(|c| (contract_place(c, Root::Local(c.param), &[]), c.entry)).collect();
-        let end = fl.block(body, Some(entry));
-        fl.leave(&end, None);
+        let mut fl = Flow {
+            prog,
+            f,
+            diags,
+            report: false,
+            reported: HashSet::new(),
+            held: 0,
+            loops: Vec::new(),
+            heads: HashMap::new(),
+        };
+        let entry: Env = f.contracts.iter().map(|c| (contract_place(c, Root::Local(c.param), &[]), c.entry)).collect();
+        // first settle all loops, then check
+        for report in [false, true] {
+            fl.report = report;
+            let end = fl.block(body, Some(entry.clone()));
+            fl.leave(&end, None);
+        }
     }
 }
 
@@ -531,30 +546,27 @@ impl<'a> Flow<'a> {
         st
     }
 
-    fn fix<F>(&mut self, entry: St, mut body: F) -> (St, LoopFlow)
-    where
-        F: FnMut(&mut Self, St) -> St,
-    {
-        let report = self.report;
-        self.report = false;
-        let mut inp = entry.clone();
-        for round in 0.. {
+    /// Analyses a loop until what holds at its top no longer changes; `round`
+    /// runs it once. What holds at the top is kept for the next time that the
+    /// loop is analysed as part of an outer one: starting anew each time would
+    /// double the work with every level of nesting.
+    fn fix(&mut self, body: &Block, entry: St, mut round: impl FnMut(&mut Self, St) -> St) -> (St, LoopFlow) {
+        let key: *const Block = body;
+        let (seen, mut rounds) = self.heads.remove(&key).unwrap_or_default();
+        let mut inp = join(seen, entry);
+        loop {
             self.loops.push(LoopFlow { breaks: None, conts: None });
-            let out = body(self, inp.clone());
-            let lf = self.loops.pop().unwrap();
-            let next = join(inp.clone(), join(out, lf.conts));
+            let out = round(self, inp.clone());
+            let mut lf = self.loops.pop().unwrap();
+            lf.conts = join(lf.conts, out);
+            let next = join(inp.clone(), lf.conts.clone());
             if next == inp {
-                break;
+                self.heads.insert(key, (inp.clone(), rounds));
+                return (inp, lf);
             }
-            inp = if round < PRECISE_ROUNDS { next } else { widen(inp, next) };
+            inp = if rounds < PRECISE_ROUNDS { next } else { widen(inp, next) };
+            rounds += 1;
         }
-        // final pass with reporting restored, from the fixpoint
-        self.report = report;
-        self.loops.push(LoopFlow { breaks: None, conts: None });
-        let out = body(self, inp.clone());
-        let mut lf = self.loops.pop().unwrap();
-        lf.conts = join(lf.conts, out);
-        (inp, lf)
     }
 
     fn stmt(&mut self, s: &Stmt, st: St) -> St {
@@ -571,22 +583,23 @@ impl<'a> Flow<'a> {
             }
             Stmt::Expr(e) => self.expr(e, st),
             Stmt::While { cond, body, .. } => {
-                let (inp, lf) = self.fix(st, |fl, s| {
-                    let (t, _) = fl.cond(cond, s);
+                let mut done = None;
+                let (_, lf) = self.fix(body, st, |fl, s| {
+                    let (t, f) = fl.cond(cond, s);
+                    done = f;
                     fl.block(body, t)
                 });
-                let (_, f) = self.cond(cond, inp);
-                join(f, lf.breaks)
+                join(done, lf.breaks)
             }
             Stmt::For { start, end, body, .. } => {
                 let st = self.expr(start, st);
                 let st = self.expr(end, st);
-                let (inp, lf) = self.fix(st, |fl, s| fl.block(body, s));
+                let (inp, lf) = self.fix(body, st, |fl, s| fl.block(body, s));
                 join(inp, lf.breaks)
             }
             Stmt::Critical { body, .. } => self.block(body, st),
             Stmt::Loop { max, body, .. } => {
-                let (inp, lf) = self.fix(st, |fl, s| fl.block(body, s));
+                let (inp, lf) = self.fix(body, st, |fl, s| fl.block(body, s));
                 if max.is_some() {
                     join(inp, lf.breaks)
                 } else {
