@@ -6,10 +6,21 @@ use super::{join_kind, no_value, num_unit, suggest, Checker, Compat, LoopCtx, Si
 use crate::ast::{self, BinOp, UnOp};
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
+use crate::order;
 use crate::units::Unit;
 
 pub(crate) fn mk(kind: ExprKind, ty: Type, span: Span) -> Expr {
     Expr { kind, ty, span }
+}
+
+/// `e` after the statements `pins`.
+fn with_pins(pins: Vec<Stmt>, e: Expr) -> Expr {
+    if pins.is_empty() {
+        return e;
+    }
+    let (ty, span) = (e.ty.clone(), e.span);
+    let b = Block { stmts: pins, tail: Some(Box::new(e)), ty: ty.clone(), span };
+    mk(ExprKind::Block(Box::new(b)), ty, span)
 }
 
 pub(crate) fn error_expr(span: Span) -> Expr {
@@ -20,7 +31,6 @@ impl<'a> Checker<'a> {
     // ================================================================ blocks & statements
     pub(crate) fn block(&mut self, b: &ast::Block, expected: Option<&Type>) -> Block {
         self.fx.scopes.push(HashMap::new());
-        let saved_iv = self.fx.intervals.clone();
         let mut stmts = Vec::new();
         let mut diverges = false;
         for s in &b.stmts {
@@ -43,7 +53,6 @@ impl<'a> Checker<'a> {
             Box::new(e)
         });
         self.fx.scopes.pop();
-        self.fx.intervals = saved_iv;
         let ty = if diverges {
             Type::Never
         } else {
@@ -86,11 +95,7 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let diverges = e.ty == Type::Never;
-                let iv = if !*mutable { self.interval(&e) } else { None };
                 let id = self.declare(&name.name, lty, *mutable, LocalKind::Let, name.span);
-                if let Some(iv) = iv {
-                    self.fx.intervals.insert(id, iv);
-                }
                 (Stmt::Let(id, e), diverges)
             }
             ast::Stmt::Expr(e) => {
@@ -154,22 +159,11 @@ impl<'a> Checker<'a> {
                     (Some(x), Some(y)) => Some((x, y)),
                     _ => None,
                 };
-                let var_iv = match (self.interval(&a), self.interval(&b)) {
-                    (Some((lo, _)), Some((_, hi))) if lo < hi => Some((lo, hi - 1)),
-                    // the body never runs: any one value describes the variable
-                    (Some((lo, _)), Some(_)) => Some((lo, lo)),
-                    _ => None,
-                };
                 self.fx.scopes.push(HashMap::new());
-                let saved_iv = self.fx.intervals.clone();
                 let v = self.declare(&var.name, vty, false, LocalKind::ForVar, var.span);
-                if let Some(iv) = var_iv {
-                    self.fx.intervals.insert(v, iv);
-                }
                 self.fx.loops.push(LoopCtx::default());
                 let bd = self.block(body, Some(&Type::Void));
                 self.fx.loops.pop();
-                self.fx.intervals = saved_iv;
                 self.fx.scopes.pop();
                 (Stmt::For { var: v, start: a, end: b, body: bd, const_bounds, span: *span }, false)
             }
@@ -661,13 +655,19 @@ impl<'a> Checker<'a> {
     }
 
     fn assign(&mut self, op: Option<BinOp>, l: &ast::Expr, r: &ast::Expr, sp: Span) -> Expr {
-        let lhs = self.expr(l, None);
+        let mut lhs = self.expr(l, None);
+        let mut pins = Vec::new();
         let mut value = match op {
             Some(op) => {
                 let rx = self.expr(r, None);
+                self.pin_indices(&mut lhs, Some(&rx), &mut pins);
                 self.binary_typed(op, lhs.clone(), rx, sp)
             }
-            None => self.expr(r, Some(&lhs.ty)),
+            None => {
+                let v = self.expr(r, Some(&lhs.ty));
+                self.pin_indices(&mut lhs, Some(&v), &mut pins);
+                v
+            }
         };
         if lhs.ty.is_error() {
             return mk(ExprKind::Error, Type::Void, sp);
@@ -685,11 +685,43 @@ impl<'a> Checker<'a> {
                 .help("perform a transition instead, e.g. `mode -> Idle`"),
             );
         }
-        mk(ExprKind::Assign(Box::new(lhs), Box::new(value)), Type::Void, sp)
+        with_pins(pins, mk(ExprKind::Assign(Box::new(lhs), Box::new(value)), Type::Void, sp))
+    }
+
+    /// Evaluates the indices in `place` into variables of their own if it
+    /// matters when, or how often, they are evaluated.
+    fn pin_indices(&mut self, place: &mut Expr, value: Option<&Expr>, pins: &mut Vec<Stmt>) {
+        let effects = order::indices(place).into_iter().any(order::has_effects);
+        if effects || value.is_some_and(|v| order::indices_depend_on(place, v, &self.fx.locals)) {
+            self.pin(place, pins);
+        }
+    }
+
+    fn pin(&mut self, place: &mut Expr, pins: &mut Vec<Stmt>) {
+        match &mut place.kind {
+            ExprKind::Field(b, _) => self.pin(b, pins),
+            ExprKind::Index(b, i) => {
+                self.pin(b, pins);
+                if !matches!(i.kind, ExprKind::Int(_) | ExprKind::Const(_)) {
+                    let id = self.fx.locals.len();
+                    self.fx.locals.push(Local {
+                        name: "index".into(),
+                        ty: i.ty.clone(),
+                        mutable: false,
+                        by_ref: false,
+                        kind: LocalKind::Let,
+                        span: i.span,
+                    });
+                    let pinned = mk(ExprKind::Local(id), i.ty.clone(), i.span);
+                    pins.push(Stmt::Let(id, std::mem::replace(&mut **i, pinned)));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn transition(&mut self, t: &ast::Expr, state: &[ast::Ident], sp: Span) -> Expr {
-        let target = self.expr(t, None);
+        let mut target = self.expr(t, None);
         let fid = match &target.ty {
             Type::Fsm(i) => *i,
             Type::Error => return mk(ExprKind::Error, Type::Void, sp),
@@ -703,7 +735,9 @@ impl<'a> Checker<'a> {
             return mk(ExprKind::Error, Type::Void, sp);
         };
         self.require_mut_place(&target, "the target of a transition");
-        mk(ExprKind::Transition(Box::new(target), fid, si), Type::Void, sp)
+        let mut pins = Vec::new();
+        self.pin_indices(&mut target, None, &mut pins);
+        with_pins(pins, mk(ExprKind::Transition(Box::new(target), fid, si), Type::Void, sp))
     }
 
     /// The state of fsm `fid` that a path (`S`, `F::S`, `m::F::S`) names.
@@ -804,36 +838,9 @@ impl<'a> Checker<'a> {
                 return error_expr(sp);
             }
         }
-        let arr_ty = self.ts(&b.ty);
-        match self.interval(&i) {
-            Some((lo, hi)) if lo >= 0 && hi < n as i128 => {}
-            Some((lo, hi)) if lo == hi => {
-                self.err(
-                    Diagnostic::error("E3004", i.span, format!("index {} is out of bounds for `{}`", lo, arr_ty))
-                        .label(format!("valid indices are 0..{}", n)),
-                );
-            }
-            Some((lo, hi)) => {
-                self.err(
-                    Diagnostic::error(
-                        "E3005",
-                        i.span,
-                        format!("index may be out of bounds: its range [{}, {}] exceeds 0..{}", lo, hi, n),
-                    )
-                    .help("use `.get(i)` (returns Option<T>) or `.set(i, v)` (returns bool)"),
-                );
-            }
-            None => {
-                self.err(
-                    Diagnostic::error(
-                        "E3005",
-                        i.span,
-                        format!("cannot prove that this index is within bounds 0..{} of `{}`", n, arr_ty),
-                    )
-                    .note("indices are proven by interval analysis over constants and `for` loops with constant bounds")
-                    .help("use `.get(i)` (returns Option<T>) or `.set(i, v)` (returns bool) for runtime indices"),
-                );
-            }
+        // everything else is up to `bounds.rs`
+        if let Some(v) = self.const_int(&i).filter(|v| *v < 0 || *v >= n as i128) {
+            self.err(crate::bounds::constant_out_of_range(i.span, v, n));
         }
         mk(ExprKind::Index(Box::new(b), Box::new(i)), elem, sp)
     }

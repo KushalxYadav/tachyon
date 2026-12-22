@@ -5,6 +5,7 @@ use super::{join_kind, suggest, Checker, Site, TypeName};
 use crate::ast;
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
+use crate::order;
 use crate::units::Unit;
 
 impl<'a> Checker<'a> {
@@ -69,6 +70,17 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let Some(pi) = place_of(e) else { continue };
+            let locals = &self.fx.locals;
+            let clash = args.iter().enumerate().find(|(j, a)| i != *j && order::indices_depend_on(e, a.1, locals));
+            if clash.is_some() || order::indices(e).into_iter().any(order::has_effects) {
+                let mut d = Diagnostic::error("E3007", e.span, "the index of a place passed `mut` is not settled")
+                    .label("this must be the same place for the whole call")
+                    .help("put the index into a variable first: `let i = ..;`");
+                if let Some((_, a)) = clash {
+                    d = d.secondary(a.1.span, "this may change the index");
+                }
+                self.err(d);
+            }
             'others: for (j, (mj, ej)) in args.iter().enumerate() {
                 if i == j || (*mj && j < i) {
                     continue;
@@ -783,6 +795,7 @@ impl<'a> Checker<'a> {
                     return error_expr(sp);
                 }
                 self.mut_receiver(&r, ".clear()");
+                self.check_exclusive(&[(true, &r)]);
                 mk(ExprKind::Method(Method::RbClear, Box::new(r), vec![]), Type::Void, sp)
             }
             (Type::RingBuf(..), "len" | "is_empty" | "is_full") => {

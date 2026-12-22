@@ -1,0 +1,54 @@
+// Computed indices: proven by following variables, evaluated once and in order.
+static mut HEAD: u32 = 6;
+static mut LOG: Array<i32, 8> = [0; 8];
+
+fn next(mut s: u32) -> u32 { s = s + 3; return s; }
+fn put(mut xs: Array<i32, 4>, v: i32) -> u32 { xs = [v; 4]; return 1; }
+fn log(v: i32) { LOG[HEAD % 8] = v; HEAD = HEAD + 1; }
+fn advance() -> i32 { HEAD = HEAD + 1; return 5; }
+
+fn sort(mut xs: Array<i32, 6>) {
+    for i in 1..6 {
+        let mut j = i;
+        while j > 0 && xs[j] < xs[j - 1] {
+            let t = xs[j];
+            xs[j] = xs[j - 1];
+            xs[j - 1] = t;
+            j = j - 1;
+        }
+    }
+}
+
+fn find(xs: Array<i32, 6>, v: i32) -> i32 {
+    let mut lo = 0;
+    let mut hi = 6;
+    loop(max = 4) {
+        if lo < 0 || hi > 6 || lo >= hi { break; }
+        let mid = lo + (hi - lo) / 2;
+        if mid < 0 || mid >= 6 { break; }
+        if xs[mid] == v { return mid; }
+        if xs[mid] < v { lo = mid + 1; } else { hi = mid; }
+    }
+    return -1;
+}
+
+fn main() {
+    let mut xs = [5, 3, 9, 1, 7, 2];
+    sort(mut xs);
+    println("{} {} {} {} {} {}", xs[0], xs[1], xs[2], xs[3], xs[4], xs[5]);
+    println("{} {} {}", find(xs, 7), find(xs, 1), find(xs, 4));
+
+    // the index has a side effect: it happens once
+    let mut s: u32 = 0;
+    let mut ys = [10, 20, 30, 40];
+    ys[next(mut s) % 4] += 1;
+    println("{} {}", s, ys[3]);
+    // `ys` is evaluated before the index that replaces it
+    println("{} {}", ys[put(mut ys, 7) % 4], ys[1]);
+
+    // the left index comes before the right side
+    LOG[HEAD % 8] = advance();
+    println("{} {} {}", HEAD, LOG[6], LOG[7]);
+    for v in 0..3 { log(v + 100); }
+    println("{} {} {} {}", HEAD, LOG[7], LOG[0], LOG[1]);
+}

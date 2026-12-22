@@ -2,11 +2,12 @@
 //! autonomous drones and hard real-time embedded systems.
 //!
 //! Pipeline: lex → parse (AST) → check (typed HIR, units, memory safety)
-//! → real-time verifier → FSM verifier → C11 code generation.
+//! → bounds proofs → real-time verifier → FSM verifier → C11 code generation.
 
 #![allow(clippy::collapsible_match, clippy::large_enum_variant)]
 
 pub mod ast;
+pub mod bounds;
 pub mod check;
 pub mod codegen;
 pub mod concurrency;

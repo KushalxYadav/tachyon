@@ -87,8 +87,94 @@ pub fn hoisted(ops: &[Operand], locals: &[Local]) -> Vec<bool> {
     if !effects.iter().any(|e| *e) {
         return vec![false; ops.len()];
     }
+    // a variable, field or element can be read later if nothing changes it
+    let kept = |i: usize, j: usize| {
+        let place = !effects[i] && place_of(ops[i].expr).is_some();
+        place && !writes_what_is_read(ops[j].expr, ops[i].expr, locals)
+    };
     let free: Vec<bool> = ops.iter().map(|o| o.by_addr || order_independent(o.expr, locals)).collect();
     (0..ops.len())
-        .map(|i| !ops[i].by_addr && (i + 1..ops.len()).any(|j| (effects[i] && !free[j]) || (effects[j] && !free[i])))
+        .map(|i| {
+            !ops[i].by_addr
+                && (i + 1..ops.len()).any(|j| (effects[i] && !free[j]) || (effects[j] && !free[i] && !kept(i, j)))
+        })
         .collect()
+}
+
+/// The index expressions in the place `e`, outermost array first.
+pub fn indices(e: &Expr) -> Vec<&Expr> {
+    match &e.kind {
+        ExprKind::Field(b, _) => indices(b),
+        ExprKind::Index(b, i) => {
+            let mut v = indices(b);
+            v.push(i);
+            v
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// What an expression reads or writes: variables of this function, and whether
+/// it is anything shared (a static or behind a reference).
+#[derive(Default)]
+struct Touched {
+    locals: Vec<usize>,
+    shared: bool,
+}
+
+impl Touched {
+    fn meets(&self, other: &Touched) -> bool {
+        (self.shared && other.shared) || self.locals.iter().any(|l| other.locals.contains(l))
+    }
+
+    fn add(&mut self, root: Root, locals: &[Local]) {
+        match root {
+            Root::Local(id) if !locals[id].by_ref => self.locals.push(id),
+            _ => self.shared = true,
+        }
+    }
+
+    fn reads(&mut self, e: &Expr, locals: &[Local]) {
+        match e.kind {
+            ExprKind::Local(id) if locals[id].mutable || locals[id].by_ref => self.add(Root::Local(id), locals),
+            ExprKind::Static(id) => self.add(Root::Static(id), locals),
+            _ => {}
+        }
+        visit_children(e, &mut |c| self.reads(c, locals));
+    }
+
+    fn writes(&mut self, e: &Expr, locals: &[Local]) {
+        let mut target = |x: &Expr| {
+            if let Some(p) = place_of(x) {
+                self.add(p.root, locals);
+            }
+        };
+        match &e.kind {
+            ExprKind::Assign(p, _) | ExprKind::Transition(p, ..) => target(p),
+            ExprKind::Method(m, r, _) if m.mutates() => target(r),
+            ExprKind::Call(_, args) => {
+                args.iter().filter(|a| a.mutable).for_each(|a| target(&a.expr));
+                self.shared = true;
+            }
+            _ => {}
+        }
+        visit_children(e, &mut |c| self.writes(c, locals));
+    }
+}
+
+/// Whether evaluating `writer` can change the value of `reader`.
+fn writes_what_is_read(writer: &Expr, reader: &Expr, locals: &[Local]) -> bool {
+    let (mut reads, mut writes) = (Touched::default(), Touched::default());
+    reads.reads(reader, locals);
+    writes.writes(writer, locals);
+    reads.meets(&writes)
+}
+
+/// Whether it matters if the indices in `place` are evaluated before or after
+/// `other`. C does not say when it evaluates them.
+pub fn indices_depend_on(place: &Expr, other: &Expr, locals: &[Local]) -> bool {
+    let (mut reads, mut writes) = (Touched::default(), Touched::default());
+    indices(place).into_iter().for_each(|i| reads.reads(i, locals));
+    writes.writes(other, locals);
+    reads.meets(&writes)
 }
