@@ -313,7 +313,7 @@ fn compile(src: &str, name: usize) -> Option<String> {
     let clang = Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success());
     // GCC looks for it when it optimises, before and after inlining
     let mut builds = vec![("cc", "-O0"), ("cc", "-O2")];
-    builds.extend(clang.then_some(("clang", "-fsyntax-only")));
+    builds.extend(clang.then_some(("clang", "-O0")));
     let complaint = builds.into_iter().find_map(|(cc, how)| {
         let out = Command::new(cc)
             .args(["-std=c11", "-pedantic", "-Wall", "-Wextra", "-Werror", "-Wno-type-limits"])
