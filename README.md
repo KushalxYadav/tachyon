@@ -100,8 +100,8 @@ exact constant. `println("{}", v)` prints `12.5 m/s`.
 
 Value semantics, no heap, no pointers in the language. Mutation is visible at
 **both ends** (`fn f(mut p: T)` / `f(mut x)`), and the **Law of Exclusivity**
-forbids aliasing a `mut` argument within the same call (disjoint struct fields
-are fine):
+forbids aliasing a `mut` argument for as long as the call runs, also through a
+static that the called function uses itself (disjoint struct fields are fine):
 
 ```
 error[E3001]: overlapping access to `pid` violates the Law of Exclusivity
@@ -367,6 +367,7 @@ source ─▶ lexer ─▶ parser ─▶ AST ─▶ checker ─▶ typed HIR ─
 | `src/lexer.rs`, `src/parser.rs` | LL(1) recursive descent; units after literals/types; nesting-bounded |
 | `src/units.rs` | exact dimension/scale algebra and unit display |
 | `src/check/` | name resolution, bidirectional typing with flexible literals, units, `mut`/exclusivity, exhaustiveness |
+| `src/exclusive.rs` | exclusivity of statics passed `mut`, across calls |
 | `src/bounds.rs` | proof that every array index is in range |
 | `src/realtime.rs` | call graph, Tarjan SCC, loop/FFI rules, stack frame model and worst-case chains |
 | `src/fsm.rs` | state-set dataflow analysis for transition legality |
@@ -404,7 +405,8 @@ cargo test
   leave a function in a state that its `where` clause rules out. `FSM_CASES=N`.
 * **Bounds, constants, exclusivity, units** (`tests/soundness.rs`): accepted
   indices are executed for every loop value; constants must equal their
-  run-time value; `mut` arguments must behave like copy-in/copy-out; unit
+  run-time value; `mut` arguments must behave like copy-in/copy-out, also when
+  functions pass statics on to each other; unit
   checking must agree with an independent model. `SOUND_CASES=N` scales them.
 * **Data races, real-time rules** (`tests/soundness.rs`): the race proof must
   agree with fully expanded execution traces, and forbidden loops and calls

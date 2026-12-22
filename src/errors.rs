@@ -110,7 +110,9 @@ catalog! {
     "E3001" => "exclusivity violation":
         "Law of Exclusivity: while a place is passed as `mut`, no other argument of the same\n\
          call may access an overlapping place (`swap(mut a, mut a)`, `update(mut s, s.x)`).\n\
-         Disjoint struct fields (`f(mut s.a, s.b)`) are allowed.",
+         Disjoint struct fields (`f(mut s.a, s.b)`) are allowed. A static that is passed\n\
+         `mut` may not be used by its own name either while the call runs: not by the\n\
+         called function, nor by a function that another argument calls.",
     "E3002" => "mutation of an immutable place":
         "Only `let mut` bindings and `mut` parameters may be assigned or passed as `mut`.",
     "E3003" => "`mut` marker mismatch":

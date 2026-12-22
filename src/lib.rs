@@ -14,6 +14,7 @@ pub mod concurrency;
 pub mod diag;
 pub mod driver;
 pub mod errors;
+pub mod exclusive;
 pub mod fsm;
 pub mod hir;
 pub mod lexer;

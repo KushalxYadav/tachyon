@@ -367,6 +367,8 @@ struct Func {
     params: Vec<(String, T, bool)>,
     ret: T,
     body: Block,
+    /// The statics that it uses, itself or through other functions.
+    uses: Vec<String>,
 }
 
 // ------------------------------------------------------------ interpreter
@@ -927,6 +929,8 @@ struct Gen<'r> {
     can_return: bool,
     /// Variables an operand must not mention: they are passed `mut` alongside.
     taboo: Vec<String>,
+    /// Statics used by the functions that the current one calls.
+    uses: Vec<String>,
 }
 
 fn sub(t: T) -> &'static [(&'static str, T)] {
@@ -1029,7 +1033,8 @@ impl Gen<'_> {
     }
 
     fn call(&mut self, t: T, d: u32) -> Option<X> {
-        let fits: Vec<usize> = (0..self.fns.len()).filter(|&i| self.fns[i].ret == t).collect();
+        let free = |f: &Func| !f.uses.iter().any(|g| self.taboo.contains(g));
+        let fits: Vec<usize> = (0..self.fns.len()).filter(|&i| self.fns[i].ret == t && free(&self.fns[i])).collect();
         if fits.is_empty() {
             return None;
         }
@@ -1038,13 +1043,16 @@ impl Gen<'_> {
         let kept = self.taboo.len();
         let mut muts = Vec::new();
         for (t, _) in params.iter().filter(|p| p.1) {
-            // statics stay out: the callee may use them directly
-            let ps: Vec<Place> = self.places(*t, true).into_iter().filter(|p| p.root != "G" && p.root != "H").collect();
+            // a static can be passed if the callee does not use it by its own name
+            let ps = self.places(*t, true);
+            let ps: Vec<Place> = ps.into_iter().filter(|p| !self.fns[f].uses.contains(&p.root)).collect();
             if ps.is_empty() {
                 self.taboo.truncate(kept);
                 return None;
             }
-            let p = self.r.pick(&ps).clone();
+            let statics: Vec<Place> = ps.iter().filter(|p| p.root == "G" || p.root == "H").cloned().collect();
+            let any = statics.is_empty() || self.r.one_in(2);
+            let p = self.r.pick(if any { &ps } else { &statics }).clone();
             self.taboo.push(p.root.clone());
             muts.push(p);
         }
@@ -1056,6 +1064,7 @@ impl Gen<'_> {
             )
             .collect();
         self.taboo.truncate(kept);
+        self.uses.extend(self.fns[f].uses.iter().cloned());
         Some(X::Call(f, args))
     }
 
@@ -1465,6 +1474,9 @@ impl Gen<'_> {
             Var { name: "H".into(), ty: T::I32, mutable: true, index: false },
             Var { name: "G".into(), ty: T::S, mutable: true, index: false },
         ];
+        if self.r.one_in(3) {
+            self.vars.clear(); // can be called with them
+        }
         self.ret = *self.r.pick(&TYPES[..14]);
         let mut params = Vec::new();
         for i in 0..self.r.below(4) {
@@ -1482,7 +1494,11 @@ impl Gen<'_> {
             self.stmt(3, &mut stmts);
         }
         stmts.push(St::Return(self.expr(self.ret, 2)));
-        self.fns.push(Func { params, ret: self.ret, body: Block { stmts, tail: None } });
+        let body = Block { stmts, tail: None };
+        let mut uses = std::mem::take(&mut self.uses);
+        let text = format!("{:?}", body);
+        uses.extend(["G", "H"].iter().filter(|g| text.contains(&format!("root: \"{}\"", g))).map(|g| g.to_string()));
+        self.fns.push(Func { params, ret: self.ret, body, uses });
     }
 }
 
@@ -1587,6 +1603,7 @@ fn program(seed: u64) -> (Files, String) {
         params: vec![("a".into(), T::Opt, false)],
         ret: T::Res,
         body: Block { stmts: vec![St::Expr(X::Match(boxed(X::Read(a)), arms))], tail: None },
+        uses: vec![],
     };
     let mut g = Gen {
         r: &mut r,
@@ -1597,6 +1614,7 @@ fn program(seed: u64) -> (Files, String) {
         in_loop: false,
         can_return: true,
         taboo: vec![],
+        uses: vec![],
     };
     for _ in 0..6 {
         g.func();

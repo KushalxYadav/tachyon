@@ -115,7 +115,8 @@ pub fn indices(e: &Expr) -> Vec<&Expr> {
 }
 
 /// What an expression reads or writes: variables of this function, and whether
-/// it is anything shared (a static or behind a reference).
+/// it is a static. A `mut` parameter is a variable like any other: no static
+/// or other parameter can be the same place (E3001).
 #[derive(Default)]
 struct Touched {
     locals: Vec<usize>,
@@ -127,26 +128,26 @@ impl Touched {
         (self.shared && other.shared) || self.locals.iter().any(|l| other.locals.contains(l))
     }
 
-    fn add(&mut self, root: Root, locals: &[Local]) {
+    fn add(&mut self, root: Root) {
         match root {
-            Root::Local(id) if !locals[id].by_ref => self.locals.push(id),
-            _ => self.shared = true,
+            Root::Local(id) => self.locals.push(id),
+            Root::Static(_) => self.shared = true,
         }
     }
 
     fn reads(&mut self, e: &Expr, locals: &[Local]) {
         match e.kind {
-            ExprKind::Local(id) if locals[id].mutable || locals[id].by_ref => self.add(Root::Local(id), locals),
-            ExprKind::Static(id) => self.add(Root::Static(id), locals),
+            ExprKind::Local(id) if locals[id].mutable || locals[id].by_ref => self.add(Root::Local(id)),
+            ExprKind::Static(id) => self.add(Root::Static(id)),
             _ => {}
         }
         visit_children(e, &mut |c| self.reads(c, locals));
     }
 
-    fn writes(&mut self, e: &Expr, locals: &[Local]) {
+    fn writes(&mut self, e: &Expr) {
         let mut target = |x: &Expr| {
             if let Some(p) = place_of(x) {
-                self.add(p.root, locals);
+                self.add(p.root);
             }
         };
         match &e.kind {
@@ -158,7 +159,7 @@ impl Touched {
             }
             _ => {}
         }
-        visit_children(e, &mut |c| self.writes(c, locals));
+        visit_children(e, &mut |c| self.writes(c));
     }
 }
 
@@ -166,7 +167,7 @@ impl Touched {
 fn writes_what_is_read(writer: &Expr, reader: &Expr, locals: &[Local]) -> bool {
     let (mut reads, mut writes) = (Touched::default(), Touched::default());
     reads.reads(reader, locals);
-    writes.writes(writer, locals);
+    writes.writes(writer);
     reads.meets(&writes)
 }
 
@@ -175,6 +176,6 @@ fn writes_what_is_read(writer: &Expr, reader: &Expr, locals: &[Local]) -> bool {
 pub fn indices_depend_on(place: &Expr, other: &Expr, locals: &[Local]) -> bool {
     let (mut reads, mut writes) = (Touched::default(), Touched::default());
     indices(place).into_iter().for_each(|i| reads.reads(i, locals));
-    writes.writes(other, locals);
+    writes.writes(other);
     reads.meets(&writes)
 }

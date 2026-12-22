@@ -96,8 +96,8 @@ fn shared(mut k: u32) {
     HEAD = HEAD + 1;
     if k < 8 {
         LOG[k] = 1;
-        HEAD = 9; // `k` may be `HEAD`
-        LOG[k] = 1; //~ E3005
+        HEAD = HEAD + adc() as u32; // `k` cannot be `HEAD` (E3001)
+        LOG[k] = 1;
     }
 }
 

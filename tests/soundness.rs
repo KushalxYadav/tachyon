@@ -537,6 +537,336 @@ fn exclusivity_makes_references_indistinguishable_from_copies() {
     eprintln!("exclusivity: {} of {} accepted, {} run", legal, n, accepted.len());
 }
 
+// ------------------------------------------------------------ exclusivity of statics
+
+/// Two statics `A` and `B` of type `Q { a, b, c: Array<i32, 2> }`: 4 cells each.
+const WHOLE: [&str; 5] = [".a", ".b", ".c[0]", ".c[1]", ""];
+
+/// Something of type `i32` (`part` < 4) or `Q` (4).
+#[derive(Clone, Copy)]
+struct Spot {
+    /// A static (0, 1), or a parameter or the local of the function (2..).
+    base: usize,
+    part: usize,
+}
+
+enum Val {
+    Lit(i32),
+    Read(Spot),
+    /// A call of an earlier function.
+    Call(Box<Call>),
+}
+
+struct Call {
+    func: usize,
+    args: Vec<(bool, Val)>,
+}
+
+enum Act {
+    /// `spot = spot * 3 + value;`
+    Update(Spot, Val),
+    Run(Call),
+}
+
+struct Fun {
+    /// (`mut`, whether it is a `Q`)
+    params: Vec<(bool, bool)>,
+    steps: Vec<Act>,
+    ret: Val,
+}
+
+/// The name for a base that is a parameter `p0`.., or `l`, a local `Q`.
+fn spot_text(f: &Fun, s: Spot) -> String {
+    let base = match s.base {
+        0 => "A".to_string(),
+        1 => "B".to_string(),
+        n if n - 2 < f.params.len() => format!("p{}", n - 2),
+        _ => "l".to_string(),
+    };
+    let whole = s.base < 2 || s.base - 2 >= f.params.len() || f.params[s.base - 2].1;
+    if whole {
+        base + WHOLE[s.part]
+    } else {
+        base
+    }
+}
+
+/// A place of the given type; `write`: that may be written.
+fn gen_spot(r: &mut Rng, f: &Fun, whole: bool, write: bool) -> Spot {
+    loop {
+        // a static is what this test is about
+        let base = if r.below(5) < 2 { r.below(2) } else { 2 + r.below(f.params.len() + 1) };
+        let (is_mut, is_q) = if base < 2 { (true, true) } else { *f.params.get(base - 2).unwrap_or(&(true, true)) };
+        if (write && !is_mut) || (whole && !is_q) {
+            continue;
+        }
+        return Spot { base, part: if whole { 4 } else { r.below(4) } };
+    }
+}
+
+fn gen_val(r: &mut Rng, f: &Fun, earlier: &[Fun], d: u32) -> Val {
+    match r.below(6) {
+        0 | 1 => Val::Lit(r.below(9) as i32),
+        2 | 3 if d > 0 && !earlier.is_empty() => Val::Call(Box::new(gen_call(r, f, earlier, d - 1))),
+        _ => Val::Read(gen_spot(r, f, false, false)),
+    }
+}
+
+fn gen_call(r: &mut Rng, f: &Fun, earlier: &[Fun], d: u32) -> Call {
+    let func = r.below(earlier.len());
+    let args = earlier[func].params.iter().map(|&(is_mut, is_q)| {
+        let v = if is_mut || is_q { Val::Read(gen_spot(r, f, is_q, is_mut)) } else { gen_val(r, f, earlier, d) };
+        (is_mut, v)
+    });
+    Call { func, args: args.collect() }
+}
+
+fn val_text(f: &Fun, v: &Val) -> String {
+    match v {
+        Val::Lit(n) => n.to_string(),
+        Val::Read(s) => spot_text(f, *s),
+        Val::Call(c) => call_text(f, c),
+    }
+}
+
+fn call_text(f: &Fun, c: &Call) -> String {
+    let args = c.args.iter().map(|(m, v)| format!("{}{}", if *m { "mut " } else { "" }, val_text(f, v)));
+    format!("f{}({})", c.func, args.collect::<Vec<_>>().join(", "))
+}
+
+/// Runs a function on `mem`: `A`, `B`, then the memory of each frame.
+struct Machine<'a> {
+    funs: &'a [Fun],
+    mem: Vec<i32>,
+    /// Cells that are passed `mut` in the calls now running.
+    held: Vec<std::ops::Range<usize>>,
+    /// Something held was used by another name.
+    broken: bool,
+}
+
+impl Machine<'_> {
+    fn cells(&self, frame: &[usize], s: Spot) -> std::ops::Range<usize> {
+        let start = if s.base < 2 { 4 * s.base } else { frame[s.base - 2] };
+        match s.part {
+            4 => start..start + 4,
+            p => start + p..start + p + 1,
+        }
+    }
+
+    /// The cells of a place of `f` that is used now.
+    fn touch(&mut self, f: &Fun, frame: &[usize], mut s: Spot) -> std::ops::Range<usize> {
+        // a parameter that is an `i32` has one cell
+        if s.base >= 2 && f.params.get(s.base - 2).is_some_and(|p| !p.1) {
+            s.part = 0;
+        }
+        let cells = self.cells(frame, s);
+        self.broken |= self.held.iter().any(|h| overlap(h.clone(), cells.clone()));
+        cells
+    }
+
+    fn val(&mut self, f: &Fun, frame: &[usize], v: &Val) -> i32 {
+        match v {
+            Val::Lit(n) => *n,
+            Val::Read(s) => {
+                let c = self.touch(f, frame, *s);
+                self.mem[c.start]
+            }
+            Val::Call(c) => self.call(f, frame, c),
+        }
+    }
+
+    /// Copies `mut` arguments in and out, so that references play no part.
+    fn call(&mut self, f: &Fun, frame: &[usize], c: &Call) -> i32 {
+        let g = &self.funs[c.func];
+        // by the rule, the other arguments may not use what is passed `mut`
+        let places: Vec<Option<std::ops::Range<usize>>> = c
+            .args
+            .iter()
+            .map(|(m, v)| if let (true, Val::Read(s)) = (m, v) { Some(self.touch(f, frame, *s)) } else { None })
+            .collect();
+        let mut inner = Vec::new();
+        for (i, (_, v)) in c.args.iter().enumerate() {
+            let others = places.iter().enumerate().filter(|(j, _)| *j != i).filter_map(|(_, p)| p.clone());
+            let others: Vec<_> = others.collect();
+            let cells = match (v, &places[i]) {
+                (_, Some(p)) => Some(p.clone()),
+                (Val::Read(s), None) => Some(self.touch(f, frame, *s)),
+                _ => None,
+            };
+            if let Some(cells) = &cells {
+                self.broken |= others.iter().any(|o| overlap(o.clone(), cells.clone()));
+            }
+            let n = self.held.len();
+            self.held.extend(others);
+            inner.push(match (v, cells) {
+                (Val::Read(_), Some(cells)) => self.mem[cells].to_vec(),
+                _ => vec![self.val(f, frame, v)],
+            });
+            self.held.truncate(n);
+        }
+        let top = self.mem.len();
+        let mut new = Vec::new();
+        for v in &inner {
+            new.push(self.mem.len());
+            self.mem.extend(v);
+        }
+        new.push(self.mem.len());
+        self.mem.extend([1, 2, 3, 4]);
+        let n = self.held.len();
+        self.held.extend(places.iter().flatten().cloned());
+        let out = self.body(g, &new);
+        self.held.truncate(n);
+        for ((p, at), v) in places.iter().zip(&new).zip(&inner) {
+            if let Some(p) = p {
+                let copy = self.mem[*at..*at + v.len()].to_vec();
+                self.mem[p.clone()].copy_from_slice(&copy);
+            }
+        }
+        self.mem.truncate(top);
+        out
+    }
+
+    fn body(&mut self, f: &Fun, frame: &[usize]) -> i32 {
+        for s in &f.steps {
+            match s {
+                Act::Update(s, v) => {
+                    let c = self.touch(f, frame, *s).start;
+                    let old = self.mem[c];
+                    let v = self.val(f, frame, v);
+                    self.mem[c] = old.wrapping_mul(3).wrapping_add(v);
+                }
+                Act::Run(c) => {
+                    self.call(f, frame, c);
+                }
+            }
+        }
+        self.val(f, frame, &f.ret)
+    }
+}
+
+/// Functions pass places in statics on to each other. The compiler must refuse
+/// exactly the programs in which something that is passed `mut` is used in
+/// another way before the call returns, and in the others a reference must be
+/// indistinguishable from a copy.
+#[test]
+fn a_static_passed_mut_has_no_other_name() {
+    let mut r = Rng(0x57_a71c);
+    let (n, mut accepted) = (cases(6000), 0);
+    let mut src = String::new();
+    let (mut main, mut want) = (String::new(), String::new());
+    let head = "struct Q { a: i32, b: i32, c: Array<i32, 2> }
+static mut A: Q = Q { a: 0, b: 0, c: [0; 2] };
+static mut B: Q = Q { a: 0, b: 0, c: [0; 2] };
+";
+    let mut run = 0;
+    for case in 0..n {
+        let mut funs: Vec<Fun> = Vec::new();
+        for _ in 0..2 + r.below(3) {
+            let params = (0..r.below(3)).map(|_| (r.below(2) == 0, r.below(3) == 0)).collect();
+            let mut f = Fun { params, steps: Vec::new(), ret: Val::Lit(0) };
+            for _ in 0..1 + r.below(2) {
+                let s = if r.below(3) > 0 && !funs.is_empty() {
+                    Act::Run(gen_call(&mut r, &f, &funs, 1))
+                } else {
+                    Act::Update(gen_spot(&mut r, &f, false, true), gen_val(&mut r, &f, &funs, 1))
+                };
+                f.steps.push(s);
+            }
+            f.ret = gen_val(&mut r, &f, &funs, 1);
+            funs.push(f);
+        }
+        let mut text = String::new();
+        for (i, f) in funs.iter().enumerate() {
+            let ps =
+                f.params.iter().enumerate().map(|(i, (m, q))| {
+                    format!("{}p{}: {}", if *m { "mut " } else { "" }, i, if *q { "Q" } else { "i32" })
+                });
+            text += &format!("fn f{}({}) -> i32 {{ ", i, ps.collect::<Vec<_>>().join(", "));
+            text += "let mut l = Q { a: 1, b: 2, c: [3, 4] }; ";
+            for s in &f.steps {
+                text += &match s {
+                    Act::Update(s, v) => {
+                        let s = spot_text(f, *s);
+                        format!("{} = {} * 3 + {}; ", s, s, val_text(f, v))
+                    }
+                    Act::Run(c) => format!("{}; ", call_text(f, c)),
+                };
+            }
+            text += &format!("return {}; }}\n", val_text(f, &f.ret));
+        }
+        // every function runs once, with arguments of its own
+        let mut out = String::new();
+        let mut broken = false;
+        let mut mem: Vec<i32> = (1..=8).collect();
+        for f in &funs {
+            let mut frame = Vec::new();
+            for (_, q) in &f.params {
+                frame.push(mem.len());
+                mem.extend(&[5, 6, 7, 8][..if *q { 4 } else { 1 }]);
+            }
+            frame.push(mem.len());
+            mem.extend([1, 2, 3, 4]);
+            let mut m = Machine { funs: &funs, mem, held: Vec::new(), broken: false };
+            let v = m.body(f, &frame);
+            broken |= m.broken;
+            mem = m.mem;
+            mem.truncate(8);
+            let shown: Vec<String> = std::iter::once(v).chain(mem.iter().copied()).map(|v| v.to_string()).collect();
+            out += &(shown.join(" ") + "\n");
+        }
+        let cs = codes(&format!("{}{}", head, text));
+        assert!(cs.iter().all(|c| *c == "E3001"), "unexpected {:?} for\n{}", cs, text);
+        assert_eq!(!cs.is_empty(), broken, "refused = {}, broken = {}:\n{}", !cs.is_empty(), broken, text);
+        if broken {
+            continue;
+        }
+        accepted += 1;
+        if run < 400 {
+            run += 1;
+            src += &rename(&text, case);
+            main +=
+                &format!("fn t{}() {{ A = Q {{ a: 1, b: 2, c: [3, 4] }}; B = Q {{ a: 5, b: 6, c: [7, 8] }};\n", case);
+            for (i, f) in funs.iter().enumerate() {
+                main += "  { let mut q0 = Q { a: 5, b: 6, c: [7, 8] }; let mut q1 = q0; let mut i0 = 5; let mut i1 = 5; q0 = q1; q1 = q0; i0 = i1; i1 = i0;\n";
+                let args =
+                    f.params.iter().enumerate().map(|(i, (m, q))| {
+                        format!("{}{}{}", if *m { "mut " } else { "" }, if *q { "q" } else { "i" }, i)
+                    });
+                let call = format!("f{}_{}({})", case, i, args.collect::<Vec<_>>().join(", "));
+                main += &format!("  let v = {}; println(\"{{}} {{}} {{}} {{}} {{}} {{}} {{}} {{}} {{}}\", v, A.a, A.b, A.c[0], A.c[1], B.a, B.b, B.c[0], B.c[1]); }}\n", call);
+            }
+            main += "}\n";
+            want += &out;
+        }
+    }
+    assert!(accepted * 10 > n && accepted * 10 < n * 9, "{} of {} programs accepted", accepted, n);
+    let calls: String = main
+        .lines()
+        .filter_map(|l| l.strip_prefix("fn t"))
+        .fold(String::new(), |s, l| s + &format!("t{} ", l.split(' ').next().unwrap().to_string() + ";"));
+    let got = compile_and_run("statics", &format!("{}{}{}fn main() {{ {} }}\n", head, src, main, calls));
+    for (i, (g, w)) in got.lines().zip(want.lines()).enumerate() {
+        assert_eq!(g, w, "line {} of the output", i);
+    }
+    assert_eq!(got.lines().count(), want.lines().count());
+    eprintln!("statics: {} of {} programs accepted", accepted, n);
+}
+
+/// The functions `f0`.. as `f<case>_0`..
+fn rename(text: &str, case: usize) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find('f') {
+        let digit = rest[i + 1..].starts_with(|c: char| c.is_ascii_digit());
+        out += &rest[..=i];
+        if digit {
+            out += &format!("{}_", case);
+        }
+        rest = &rest[i + 1..];
+    }
+    out + rest
+}
+
 // ------------------------------------------------------------ units
 
 /// Independent unit model: base exponents [kg m s A K rad] and the scale's

@@ -1,0 +1,58 @@
+// A static passed `mut` must not be used by its own name during the call.
+struct S { a: i32, b: i32, c: Array<i32, 4> }
+impl S {
+    fn step(mut self) { self.a = self.a + 1; }
+    fn cheat(mut self) { self.a = STATE.b; }
+}
+static mut STATE: S = S { a: 0, b: 0, c: [0; 4] };
+static mut N: i32 = 0;
+static mut LOG: RingBuf<i32, 4> = RingBuf::new();
+
+fn set(mut k: i32) { k = 1; }
+fn direct(mut k: i32) { k = 1; N = 2; }
+fn reads(mut k: i32) { k = N; }
+fn deep(mut k: i32) { k = 1; middle(); }
+fn middle() { bottom(); }
+fn bottom() { N = 3; }
+fn uses_b(mut k: i32) { k = STATE.b; }
+fn uses_all(mut k: i32) { let s = STATE; k = s.a; }
+fn uses_c(mut k: i32, i: i32) { k = STATE.c.get(i).unwrap_or(0); }
+fn on(mut k: i32) { set(mut k); }
+fn again(mut k: i32) { both(mut k, mut N); }
+fn both(mut a: i32, mut b: i32) { a = b; }
+fn down(mut k: i32, n: i32) { if n > 0 { down(mut N, n - 1); } } //~ E3001
+fn next() -> i32 { N = N + 1; return N; }
+fn last() -> i32 { return LOG.latest().unwrap_or(0); }
+fn take(mut k: i32, v: i32) { k = v; }
+fn give(v: i32, mut k: i32) { k = v; }
+
+fn main() {
+    set(mut N);
+    on(mut N);
+    direct(mut N); //~ E3001
+    reads(mut N); //~ E3001
+    deep(mut N); //~ E3001
+    again(mut N); //~ E3001
+    let mut n = 0;
+    direct(mut n);
+    deep(mut n);
+    again(mut n);
+    uses_b(mut STATE.a);
+    uses_b(mut STATE.b); //~ E3001
+    uses_all(mut STATE.a); //~ E3001
+    uses_c(mut STATE.a, 1);
+    uses_c(mut STATE.c[2], 1); //~ E3001
+    STATE.step();
+    STATE.cheat(); //~ E3001
+    take(mut N, next()); //~ E3001
+    take(mut N, last());
+    give(next(), mut N); //~ E3001
+    give(1 + next() * 2, mut N); //~ E3001
+    give(last(), mut N);
+    take(mut n, next());
+    LOG.push(next());
+    LOG.push(last()); //~ E3001
+    LOG.push(set_and(2));
+    N = next();
+}
+fn set_and(v: i32) -> i32 { set(mut N); return v; }
