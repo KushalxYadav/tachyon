@@ -6,9 +6,8 @@
 //! conditions. Everything else (fields, elements, statics, results of calls)
 //! can have any value of its type.
 //!
-//! A `mut` parameter may be a static, or another `mut` parameter, under a new
-//! name. What is known about one lasts until the next call or the next write
-//! through a static or a `mut` parameter.
+//! A `mut` parameter is like any other variable: while the function runs, no
+//! one else can change what it refers to (`exclusive.rs`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -193,28 +192,13 @@ impl Flow<'_> {
         }
     }
 
-    /// Something behind a reference or in a static may have changed.
-    fn forget_shared(&mut self) {
-        self.writes += 1;
-        if let Some(env) = &mut self.st {
-            env.retain(|id, _| !self.locals[*id].by_ref);
-        }
-    }
-
     /// The place `e` gets a new value: `iv`, if it is an integer.
     fn write(&mut self, e: &Expr, iv: Iv) {
-        self.writes += 1;
-        let Some(p) = place_of(e) else { return };
-        match p.root {
-            Root::Local(id) => {
-                if self.locals[id].by_ref {
-                    self.forget_shared();
-                }
-                if p.path.is_empty() {
-                    self.set(id, iv);
-                }
+        if let Some(Place { root: Root::Local(id), path }) = place_of(e) {
+            self.writes += 1;
+            if path.is_empty() {
+                self.set(id, iv);
             }
-            Root::Static(_) => self.forget_shared(),
         }
     }
 
@@ -339,7 +323,6 @@ impl Flow<'_> {
                 for a in args.iter().filter(|a| a.mutable) {
                     self.write(&a.expr, full(&a.expr.ty));
                 }
-                self.forget_shared();
                 any
             }
             ExprKind::Builtin(b, xs) => {

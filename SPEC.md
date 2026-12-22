@@ -345,6 +345,10 @@ There is no `unwrap`: no operation in Tachyon can panic.
   overlap any place accessed by another argument (or by the receiver of a
   mutating method). Places overlap when one is a prefix of the other;
   distinct fields of a struct are disjoint, as are distinct constant indices.
+  A static that is passed `mut` may not be used by its own name either while the
+  call runs: not by the called function, nor by a function that another argument
+  calls, directly or through further calls. A `mut` parameter is therefore the
+  only name of its memory in the function.
 * **Bounds.** `a[i]` on `Array<T, N>` must be *proven* in bounds at compile
   time (`E3005`); otherwise use `.get(i)` / `.set(i, v)`. A constant index out
   of range is `E3004`.
@@ -369,10 +373,9 @@ evaluation order:
 * **Loops.** A `for` variable is within its bounds, which need not be constant.
   What holds for other variables must hold in every iteration:
   `while i < 8 { s = s + a[i]; i = i + 1; }` is accepted.
-* **References.** A `mut` argument has any value after the call. As a `mut`
-  parameter can stand for a static, or for the same variable as another `mut`
-  parameter, what is known about one is lost with every call and every write
-  to a static or to another one.
+* **References.** A `mut` argument has any value after the call. A `mut`
+  parameter is followed like any other variable: nothing else can change it
+  while the function runs (`E3001`).
 
 Relations between two variables are not followed: `if n <= 8 { if i < n {..} }`
 proves `i < 8`, `if i < n { if n <= 8 {..} }` does not. Fields and statics can
@@ -589,10 +592,7 @@ fn filter() {
   section, so the hooks need not be compiler barriers themselves. With a C
   compiler that has no `<stdatomic.h>`, define `TYRT_FENCE()` as such a barrier;
   the generated file refuses to compile without one.
-* Scope: one core, interrupt masking as the only lock, and the exclusivity
-  rule applies per call expression (a callee may also read a static that was
-  passed to it `mut`; the C output never uses `restrict`, so this stays
-  well-defined).
+* Scope: one core, and interrupt masking as the only lock.
 
 ### 7.3 Execution time
 
@@ -710,6 +710,15 @@ them. The types must be the same, not just the same size: where `int32_t` is
 `long`, as with `arm-none-eabi-gcc`, a function declared to return `i32` must be
 defined with `int32_t`, not `int`. Without the macro the header does not mention
 these functions.
+
+`tyc` cannot check what C code does with the pointers of `mut` parameters. The
+proofs rely on C code to keep the Law of Exclusivity too:
+
+* pointers that it passes to one `ty_<name>` function do not overlap;
+* it does not keep a pointer that an `extern "C"` function received after that
+  function returns;
+* an `extern "C"` function does not call back a Tachyon function that uses a
+  static which is passed `mut` in a call that is still running.
 
 ## 9. Code generation (C11)
 

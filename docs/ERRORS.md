@@ -145,7 +145,7 @@ An expression that always leaves the function or loop (`return`, `break`, `conti
 
 ### E3001 — exclusivity violation
 
-Law of Exclusivity: while a place is passed as `mut`, no other argument of the same call may access an overlapping place (`swap(mut a, mut a)`, `update(mut s, s.x)`). Disjoint struct fields (`f(mut s.a, s.b)`) are allowed.
+Law of Exclusivity: while a place is passed as `mut`, no other argument of the same call may access an overlapping place (`swap(mut a, mut a)`, `update(mut s, s.x)`). Disjoint struct fields (`f(mut s.a, s.b)`) are allowed. A static that is passed `mut` may not be used by its own name either while the call runs: not by the called function, nor by a function that another argument calls.
 
 ### E3002 — mutation of an immutable place
 

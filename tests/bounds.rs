@@ -1,7 +1,7 @@
 //! Bounds proofs (E3005) of random programs against a reference interpreter.
 //!
 //! The programs change integer variables of every type in branches, loops,
-//! calls and through references, some of which name the same static. An index
+//! calls and through references, which can refer to a static. An index
 //! that is out of range when the interpreter runs the program must have been
 //! refused by the compiler. Then every refused index is clamped, which makes
 //! the program valid, and the compiled C must behave like the interpreter,
@@ -74,7 +74,8 @@ fn literal(r: &mut Rng, k: usize) -> i128 {
 
 /// `(name, element kind, length)`; the last one is a static.
 const ARRAYS: [(&str, usize, i128); 3] = [("xs", 0, 8), ("ys", 2, 5), ("GA", 0, 6)];
-/// The static `G`, and the parameters `r0` and `r1` that may refer to it.
+/// The static `G`, and the `mut` parameters `r0` and `r1`. `r0` can refer to `G`
+/// if the program does not use that by its own name.
 const G: usize = 0;
 const SHARED: usize = 1;
 
@@ -134,6 +135,7 @@ struct Gen {
     /// Variables in scope.
     scope: Vec<usize>,
     sites: usize,
+    uses_g: bool,
 }
 
 const OPS: [&str; 10] = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"];
@@ -234,7 +236,7 @@ impl Gen {
                 let x = X(ak, E::StepElem(a, s, i, Box::new(by)));
                 return if ak == k { x } else { X(k, E::Cast(Box::new(x))) };
             }
-            15 if k == 1 => E::Tick,
+            15 if k == 1 && self.uses_g => E::Tick,
             _ => return self.atom(k),
         };
         X(k, e)
@@ -363,6 +365,7 @@ struct Program {
     locals: Vec<(usize, i128)>,
     body: Vec<S>,
     sites: usize,
+    uses_g: bool,
 }
 
 fn gen_program(seed: usize) -> Program {
@@ -372,7 +375,11 @@ fn gen_program(seed: usize) -> Program {
         vars: vec![shared("G", 1), shared("r0", 1), shared("r1", 1)],
         scope: vec![G, SHARED, SHARED + 1],
         sites: 0,
+        uses_g: !seed.is_multiple_of(3),
     };
+    if !g.uses_g {
+        g.scope.remove(0);
+    }
     for _ in 0..5 {
         g.r.below(2);
     }
@@ -395,7 +402,7 @@ fn gen_program(seed: usize) -> Program {
         let s = g.s(3, false);
         body.push(s);
     }
-    Program { vars: g.vars, params, locals, body, sites: g.sites }
+    Program { vars: g.vars, params, locals, body, sites: g.sites, uses_g: g.uses_g }
 }
 
 // ------------------------------------------------------------ source text
@@ -597,10 +604,6 @@ fn render(p: &Program, n: usize, clamped: &HashSet<Site>, before: String) -> (St
     let shown: Vec<&str> =
         p.locals.iter().map(|l| t.name(l.0)).chain(["r0", "r1", "xs[0]", "xs[3]", "xs[7]"]).collect();
     t.out += &format!("println(\"{}\", {}, ys[4]);\n}}\n", ["{}"; 9].join(" "), shown.join(", "));
-    // all three names for the same static
-    t.out += &format!("fn g{n}(mut r: u32, {}) {{ f{n}(mut r, mut G, {}); }}\n", ps.join(", "), {
-        p.params.iter().map(|v| t.name(*v).to_string()).collect::<Vec<_>>().join(", ")
-    });
     (t.out, t.spans)
 }
 
@@ -828,17 +831,17 @@ fn arith(op: &str, a: i128, b: i128, k: usize) -> i128 {
     wrap(v, k)
 }
 
-/// How the shared variables are bound: apart, `r0` = `G`, or all to `G`.
-type Input = (usize, Vec<i128>);
+/// Whether `r0` is `G`, and the values of `G`, `r0`, `r1` and the parameters.
+type Input = (bool, Vec<i128>);
 
 fn inputs(p: &Program, r: &mut Rng) -> Input {
     let mut v: Vec<i128> = (0..3).map(|_| literal(r, 1)).collect();
     v.extend(p.params.iter().map(|v| literal(r, p.vars[*v].kind)));
-    (r.below(3), v)
+    (!p.uses_g && r.below(2) == 0, v)
 }
 
 /// Runs the program; `None` for the output if it does not end.
-fn run<'a>(p: &'a Program, clamped: &'a HashSet<Site>, (mode, vals): &Input) -> (Run<'a>, Option<String>) {
+fn run<'a>(p: &'a Program, clamped: &'a HashSet<Site>, (same, vals): &Input) -> (Run<'a>, Option<String>) {
     let mut run = Run {
         p,
         clamped,
@@ -849,8 +852,7 @@ fn run<'a>(p: &'a Program, clamped: &'a HashSet<Site>, (mode, vals): &Input) -> 
         seen: HashSet::new(),
         bad: HashSet::new(),
     };
-    run.at[SHARED] = [SHARED, G, G][*mode];
-    run.at[SHARED + 1] = [SHARED + 1, SHARED + 1, G][*mode];
+    run.at[SHARED] = if *same { G } else { SHARED };
     run.cells[..3].copy_from_slice(&vals[..3]);
     p.params.iter().zip(&vals[3..]).for_each(|(v, x)| run.cells[*v] = *x);
     p.locals.iter().for_each(|(v, x)| run.cells[*v] = *x);
@@ -934,13 +936,9 @@ fn check(first: usize, count: usize, compile_every: usize) -> Stats {
         for _ in 0..6 {
             let input = inputs(&p, &mut r);
             let (_, Some(out)) = run(&p, &refused, &input) else { continue };
-            let (mode, v) = &input;
+            let (same, v) = &input;
             let args = v[3..].iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
-            let call = match mode {
-                0 => format!("f{n}(mut a, mut b, {args})"),
-                1 => format!("f{n}(mut G, mut b, {args})"),
-                _ => format!("g{n}(mut G, {args})"),
-            };
+            let call = format!("f{n}(mut {}, mut b, {args})", if *same { "G" } else { "a" });
             calls += &format!("a = {}; b = {}; G = {}; GA = [0; 6]; {}; show();\n", v[1], v[2], v[0], call);
             want += &out;
             t.compared += 1;
