@@ -1,0 +1,89 @@
+// One PID controller and one low-pass filter, used for two axes that differ in
+// unit and in number type. Run: tyc run examples/generic_control.ty
+
+/// The first value that a sensor gives starts the filter.
+struct LowPass<T: Float[1], [U]> { alpha: T, last: Option<T[U]> }
+
+impl LowPass<T, [U]> {
+    @realtime
+    fn new(alpha: T) -> LowPass<T, [U]> { return LowPass { alpha: alpha, last: None }; }
+
+    @realtime
+    fn feed(mut self, x: T[U]) -> T[U] {
+        let before = self.last.unwrap_or(x);
+        let y = before + self.alpha * (x - before);
+        self.last = Some(y);
+        return y;
+    }
+}
+
+/// `E` is the unit of the error and `O` that of the output.
+struct Pid<T: Float[1], [E], [O]> {
+    kp: T[O/E],
+    ki: T[O/(E*s)],
+    kd: T[O*s/E],
+    limit: T[O],
+    sum: T[E*s],
+    before: T[E],
+}
+
+impl Pid<T, [E], [O]> {
+    @realtime
+    fn new(kp: T[O/E], ki: T[O/(E*s)], kd: T[O*s/E], limit: T[O]) -> Pid<T, [E], [O]> {
+        return Pid { kp: kp, ki: ki, kd: kd, limit: limit, sum: 0.0[E*s], before: 0.0[E] };
+    }
+
+    @realtime
+    fn step(mut self, err: T[E], dt: T[s]) -> T[O] {
+        self.sum += err * dt;
+        let slope = (err - self.before) / dt;
+        self.before = err;
+        return clamp(self.kp * err + self.ki * self.sum + self.kd * slope, -self.limit, self.limit);
+    }
+}
+
+/// The largest distance between two neighbours, for a check of the result.
+@realtime
+fn largest_step<T: Float, const N>(xs: Array<T, N>) -> T {
+    let mut most = xs[0] - xs[0];
+    for i in 1..N { most = max(most, abs(xs[i] - xs[i - 1])); }
+    return most;
+}
+
+const DT: f32[s] = 0.1[s];
+const MASS: f32[kg] = 1.5[kg];
+const TURN: f64[deg/(s*V)] = 12.0[deg/(s*V)];
+
+@realtime
+@stack_max(1024)
+fn fly(mut heights: Array<f32[m], 50>, mut headings: Array<f64[deg], 50>) {
+    let mut lift = Pid::<f32, [m], [N]>::new(6.0[N/m], 0.05[N/(m*s)], 6.0[N*s/m], 20.0[N]);
+    let mut rudder = Pid::<f64, [deg], [V]>::new(0.2[V/deg], 0.0[V/(deg*s)], 0.0[V*s/deg], 5.0[V]);
+    let mut height_filter = LowPass::<f32, [m]>::new(0.8);
+    let mut heading_filter = LowPass::<f64, [deg]>::new(0.5);
+
+    let mut height = 0.0[m] as f32;
+    let mut climb = 0.0[m/s] as f32;
+    let mut heading = 90.0[deg] as f64;
+    for i in 0..50 {
+        let thrust = lift.step(10.0[m] - height_filter.feed(height), DT);
+        climb += thrust / MASS * DT;
+        height += climb * DT;
+
+        let volts = rudder.step(-heading_filter.feed(heading), DT as f64);
+        heading += volts * TURN * (DT as f64);
+
+        heights[i] = height;
+        headings[i] = heading;
+    }
+}
+
+fn main() {
+    let mut heights = [0.0[m] as f32; 50];
+    let mut headings = [0.0[deg] as f64; 50];
+    fly(mut heights, mut headings);
+    for i in 0..5 {
+        println("t = {}: height {}, heading {}", (i * 10 + 10) as f32 * DT, heights[i * 10 + 9], headings[i * 10 + 9]);
+    }
+    println("largest steps: {}, {}", largest_step(heights), largest_step(headings));
+}

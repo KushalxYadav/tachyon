@@ -69,6 +69,7 @@ fn main() {
     let b: u8 = larger(1, 2);
     let c: f32[m] = larger(1.0[m], 2.0[m]);
     let d: f64 = square(1.5);
+    let dd = norm(3, 4) + 0.5 + mean([1, 2]);
     let e = parity(3 as u64) && sign(-2.5[m/s]) == 1;
     let g = rate(3.0[m], 0.5[s]) + 1.0[m/s];
     let h: f32[m*s] = area(1.0[m], 2.0[s]);

@@ -17,6 +17,10 @@ fn sum<T: Num, const N>(a: Array<T, N>) -> T { //~ E4301
 @realtime fn calls<T>(x: T) -> T { return plain(x); } //~ E4002
 fn plain<T>(x: T) -> T { return x; }
 
+static mut COUNT: u32 = 0;
+@isr(priority = 2) fn tick() { COUNT += 1; }
+fn count<T: Int[1]>(x: T) { COUNT += x as u32; } //~ E4201
+
 fsm M initial(A) { state A -> B; state B -> A; }
 fn go<T>(mut m: M, x: T) { m -> B; } //~ E4101
 
@@ -28,6 +32,9 @@ fn main() {
     sum([1; 200]);
     again(1);
     calls(1);
+    count(1 as u8);
+    count(2);
+    critical { count(3 as i64); }
     let mut m = M::new();
     go(mut m, 1);
 }

@@ -425,6 +425,7 @@ struct Gen<'a> {
     cost: usize,
     /// The program gets a type error at this expression, counting down.
     bug: Option<usize>,
+    with_errors: bool,
     planted: bool,
 }
 
@@ -616,6 +617,13 @@ impl Gen<'_> {
                 let (a, b) = (self.num(k, mul(u, v), d), self.num(k, v, d));
                 toks!["(", a, " / ", b, ")"]
             }
+            6 if self.class_of(k) == Class::Float && small(mul(u, u)) && self.r.chance(50) => {
+                toks!["sqrt(abs(", self.num(k, mul(u, u), d), "))"]
+            }
+            6 if self.class_of(k) == Class::Int && u == ONE => {
+                let op = self.r.pick(&[" & ", " | ", " ^ "]);
+                toks!["(", self.num(k, u, d), op, self.num(k, u, d), ")"]
+            }
             6 if signed => {
                 let f = self.r.pick(&["(-", "abs("]);
                 toks![f, self.num(k, u, d), ")"]
@@ -749,12 +757,19 @@ impl Gen<'_> {
             }
         }
         let f = &self.fns[i];
-        let fits = match a.t {
-            Kind::T => f.class.holds(self.class),
-            Kind::Named(k) => f.class.has(k) && (has_units(a.t) || f.pure_units && a.u == ONE && a.v == ONE),
+        let (class, pure_units) = (f.class, f.pure_units);
+        let mut fits = match a.t {
+            Kind::T => class.holds(self.class),
+            Kind::Named(k) => class.has(k),
         };
+        if !fits && self.with_errors && self.r.chance(10) {
+            // another planted error: an argument that breaks the bound
+            self.planted = true;
+            fits = true;
+        }
+        let fits = fits && (has_units(a.t) || pure_units && a.u == ONE && a.v == ONE);
         // a type without units in place of the caller's `T` must do as well
-        let keeps = !self.pure_units || f.pure_units && a.u[2..] == [0, 0] && a.v[2..] == [0, 0];
+        let keeps = !self.pure_units || pure_units && a.u[2..] == [0, 0] && a.v[2..] == [0, 0];
         (fits && keeps && small(a.u) && small(a.v)).then_some(a)
     }
 
@@ -1001,6 +1016,7 @@ fn programs(seed: usize, bug: bool) -> Option<(String, String)> {
         next: 0,
         cost: 0,
         bug,
+        with_errors: bug.is_some(),
         planted: false,
     };
     for _ in 0..5 {

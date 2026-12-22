@@ -305,6 +305,49 @@ Diagnostics point into whichever file holds the problem, reports use
 qualified names (`control::pid::PidController::compute_vertical_accel`), and
 the C output names it `ty_control__pid__PidController__compute_vertical_accel`.
 
+## Generics
+
+One filter, `max` or PID controller serves every number type and unit. Types,
+units and sizes are parameters:
+
+```tachyon
+struct Pid<T: Float[1], [E], [O]> {     // number type, unit of the error, unit of the output
+    kp: T[O/E],
+    ki: T[O/(E*s)],
+    sum: T[E*s],
+}
+
+impl Pid<T, [E], [O]> {
+    @realtime
+    fn step(mut self, err: T[E], dt: T[s]) -> T[O] {
+        self.sum += err * dt;
+        return self.kp * err + self.ki * self.sum;
+    }
+}
+
+fn mean<T: Float[1], const N>(xs: Array<T, N>) -> T { .. }
+
+struct Vehicle { altitude: Pid<f32, [m], [N]>, heading: Pid<f64, [deg], [V]> }
+```
+
+A generic item is checked once for all arguments, so its units are right for
+every unit it can be used with:
+
+```
+error[E2003]: unit mismatch: expected `T`, found `T[unit(T)]`
+ --> demo.ty:1:35
+  |
+1 | fn sq<T: Num>(a: T) -> T { return a * a; }
+  |                                   ^^^^^ return value has unit `unit(T)^2`
+  |
+  = note: `T` may have any unit, written `unit(T)` here
+  = help: for numbers without a unit, declare `T: Num[1]` or `T: Float[1]`
+```
+
+Each use with new arguments then becomes an ordinary C function, and array
+bounds, stack, execution time and state machines are proven for each of them.
+See SPEC §2.4 and `examples/generic_control.ty`.
+
 ## Quick start
 
 ```bash
@@ -352,6 +395,7 @@ definition whose types differ from the declaration in Tachyon (SPEC §8).
 | `examples/altitude_hold_sim.ty` | closed-loop simulation: 100 Hz `@task`, verified FSM mission, stack budget |
 | `examples/imu_attitude.ty` (+ `.c` HAL stub) | trusted FFI with declared stack cost, `RingBuf` smoothing, `deg`↔`rad`, `Result` faults |
 | `examples/adc_isr.ty` (+ `.c` hardware stand-in) | an ADC interrupt filling a `static mut` ring buffer drained by a task, proven race-free |
+| `examples/generic_control.ty` | one PID controller and one filter for two axes with different units and number types |
 | `examples/drone/main.ty` (+ `control/`, `flight/`) | the altitude-hold simulation split into modules (`import`, `pub`) with methods (`impl`) |
 
 ## Architecture
@@ -366,7 +410,8 @@ source ─▶ lexer ─▶ parser ─▶ AST ─▶ checker ─▶ typed HIR ─
 |---|---|
 | `src/lexer.rs`, `src/parser.rs` | LL(1) recursive descent; units after literals/types; nesting-bounded |
 | `src/units.rs` | exact dimension/scale algebra and unit display |
-| `src/check/` | name resolution, bidirectional typing with flexible literals, units, `mut`/exclusivity, exhaustiveness |
+| `src/check/` | name resolution, bidirectional typing with flexible literals, units, `mut`/exclusivity, exhaustiveness, generics (`generics.rs`) |
+| `src/symbols.rs` | the open parameters of generic definitions |
 | `src/exclusive.rs` | exclusivity of statics passed `mut`, across calls |
 | `src/bounds.rs` | proof that every array index is in range |
 | `src/realtime.rs` | call graph, Tarjan SCC, loop/FFI rules, stack frame model and worst-case chains |
@@ -392,6 +437,10 @@ cargo test
   over modules that import each other, must print what a reference interpreter
   computes, under GCC, Clang and the sanitizers; untyped literals must take the
   type of their context. `PROGRAM_CASES=N` scales both.
+* **Generics** (`tests/generics.rs`): random generic programs must print the same
+  as copies of them written out without generics. With a type error planted, the
+  generic definition must be refused, or be right for every use of it.
+  `GENERICS_CASES=N`.
 * **C interface** (`tests/ffi.rs`): random functions pass structs, enums, state
   machines and containers to and from clients in C and C++ that are written from
   the generated header alone, and definitions that do not match their Tachyon
@@ -447,7 +496,9 @@ and saturating float→int casts).
 Tachyon v0.1 is a complete, working vertical slice, not a production
 toolchain. Known limits, by design or not yet done:
 
-* No user generics, traits or closures. Modules are files imported by path
+* Generics have built-in bounds only (`Num`, `Signed`, `Int`, `Float`): there are
+  no traits, and enums and state machines cannot be generic (SPEC §2.4). There
+  are no closures. Modules are files imported by path
   (SPEC §2.2), with no package manager or separate compilation; methods are
   plain `impl` blocks without dynamic dispatch (SPEC §2.3).
 * Shared state is `static mut` with interrupt masking as the only lock, on a

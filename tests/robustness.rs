@@ -19,6 +19,9 @@ fn sources() -> Vec<(String, String)> {
         }
     }
     out.sort();
+    // `FUZZ_ONLY=generics` works on the files with such a name
+    let only = std::env::var("FUZZ_ONLY").unwrap_or_default();
+    out.retain(|(name, _)| name.contains(&only));
     out
 }
 
@@ -77,7 +80,40 @@ const SNIPPETS: &[&str] = &[
     "Some(",
     "None",
     "..",
+    "::<f32[m]>",
+    "::<4>",
+    "<T: Num, [U], const N>",
+    ": Num[1]",
+    "[U]",
+    "Array<T, N>",
 ];
+
+/// Put a copy of one token of the program in the place of another. Unlike a
+/// random edit, this often gives a program that parses.
+fn move_token(s: &mut String, rng: &mut Lcg) {
+    let mut tokens: Vec<(usize, usize)> = Vec::new();
+    let mut word = false;
+    for (i, c) in s.char_indices() {
+        let w = c.is_alphanumeric() || c == '_';
+        match tokens.last_mut() {
+            Some(t) if w && word => t.1 = i + c.len_utf8(),
+            _ if !c.is_whitespace() => tokens.push((i, i + c.len_utf8())),
+            _ => {}
+        }
+        word = w;
+    }
+    // mostly a word for a word
+    for _ in 0..8 {
+        let mut pick = || tokens[rng.next() as usize % tokens.len()];
+        let (a, b) = (pick(), pick());
+        let is_word = |t: (usize, usize)| s[t.0..t.1].starts_with(|c: char| c.is_alphanumeric());
+        if is_word(a) == is_word(b) && s[a.0..a.1] != s[b.0..b.1] {
+            let new = s[b.0..b.1].to_string();
+            s.replace_range(a.0..a.1, &new);
+            return;
+        }
+    }
+}
 
 fn char_boundary(s: &str, mut i: usize) -> usize {
     while i < s.len() && !s.is_char_boundary(i) {
@@ -111,7 +147,7 @@ fn random_edits_never_panic() {
                     break;
                 }
                 let pos = char_boundary(&s, (rng.next() as usize) % s.len());
-                match rng.next() % 3 {
+                match rng.next() % 6 {
                     0 => {
                         let end = char_boundary(&s, pos + 1 + (rng.next() as usize) % 8);
                         s.replace_range(pos..end, "");
@@ -120,6 +156,7 @@ fn random_edits_never_panic() {
                         let snip = SNIPPETS[(rng.next() as usize) % SNIPPETS.len()];
                         s.insert_str(pos, snip);
                     }
+                    3..=5 => move_token(&mut s, &mut rng),
                     _ => {
                         let end = char_boundary(&s, pos + 1 + (rng.next() as usize) % 4);
                         let snip = SNIPPETS[(rng.next() as usize) % SNIPPETS.len()];
@@ -148,10 +185,10 @@ fn verified_mutants_compile() {
             let pos = char_boundary(&s, (rng.next() as usize) % s.len().max(1));
             let end = char_boundary(&s, pos + 1 + (rng.next() as usize) % 6);
             let snip = SNIPPETS[(rng.next() as usize) % SNIPPETS.len()];
-            if rng.next().is_multiple_of(2) {
-                s.replace_range(pos..end, "");
-            } else {
-                s.replace_range(pos..end, snip);
+            match rng.next() % 4 {
+                0 => s.replace_range(pos..end, ""),
+                1 => s.replace_range(pos..end, snip),
+                _ => move_token(&mut s, &mut rng),
             }
             let a = analyze("m.ty", &s, &Options::default());
             let Some(p) = &a.program else { continue };
@@ -250,4 +287,46 @@ fn module_mutations_never_panic() {
             assert!(r.is_ok(), "panic on mutated module {:?}:\n{}", target, s);
         }
     }
+}
+
+/// Programs whose types or instances double at each level must not take time
+/// or memory in proportion.
+#[test]
+fn doubling_is_bounded() {
+    let check = |src: String| {
+        let start = std::time::Instant::now();
+        let a = analyze("double.ty", &src, &Options::default());
+        if let Some(p) = &a.program {
+            let _ = generate(p, &CodegenOptions::default());
+        }
+        let text = a.file.render_all(&a.diags);
+        assert!(start.elapsed().as_secs() < 20, "too slow:\n{}", src);
+        assert!(text.len() < 20_000, "the messages are too long:\n{}", text);
+        a.diags.items.iter().map(|d| d.code.to_string()).collect::<Vec<_>>()
+    };
+    let level = |f: &dyn Fn(usize) -> String| (0..40).map(f).collect::<String>();
+    let main = "fn main() { let x: Option<S0> = None; f0(1); }\n";
+
+    // a plain struct with two of the next one
+    let s = level(&|k| format!("struct S{} {{ x: S{}, y: S{} }}\n", k, k + 1, k + 1));
+    let clean: [&str; 0] = [];
+    assert_eq!(check(format!("{}struct S40 {{ x: i32 }}\nfn f0(x: i32) {{}}\n{}", s, main)), clean);
+
+    // a type argument that doubles
+    let p = "struct P<A, B> { a: A, b: B }\nstruct S0 { x: i32 }\n";
+    let f = level(&|k| format!("fn f{}<T>(x: T) {{ f{}(P {{ a: x, b: x }}); }}\n", k, k + 1));
+    assert_eq!(check(format!("{}{}fn f40<T>(x: T) {{}}\n{}", p, f, main)), clean);
+
+    // two instances of the next function for each instance
+    let f = level(&|k| {
+        format!("fn f{}<T>(x: T) {{ f{n}(P {{ a: x, b: 1 }}); f{n}(P {{ a: x, b: true }}); }}\n", k, n = k + 1)
+    });
+    assert_eq!(check(format!("{}{}fn f40<T>(x: T) {{}}\n{}", p, f, main)), ["E2020"]);
+
+    // the same for structs
+    let s = level(&|k| {
+        format!("struct Q{}<T> {{ a: Option<Q{n}<P<T, i32>>>, b: Option<Q{n}<P<T, bool>>> }}\n", k, n = k + 1)
+    });
+    let tail = "struct Q40<T> { x: T }\nfn f0(x: i32) { let q: Option<Q0<i32>> = None; }\n";
+    assert_eq!(check(format!("{}{}{}{}", p, s, tail, main)), ["E2020"]);
 }

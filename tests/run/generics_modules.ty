@@ -1,0 +1,38 @@
+// Generic items of another module, and generic methods.
+import lib::filt as f;
+
+struct Imu { ax: f::LowPass<f32, [m/s^2]>, n: Array<Side, SIZE> }
+const SIZE: i32 = 3;
+enum Side { L, R }
+const K: Pair<f32[m], i32> = Pair { a: 1.5[m], b: 2 };
+static mut P: Pair<u8, bool> = Pair { b: true, a: 9 };
+struct Pair<A, B> { a: A, b: B }
+impl Pair<A, B> {
+    fn swap(self) -> Pair<B, A> { return Pair { a: self.b, b: self.a }; }
+    fn with<C>(self, c: C) -> Pair<A, Pair<B, C>> { return Pair { a: self.a, b: Pair { a: self.b, b: c } }; }
+    fn to_first<C: Num[1]>(self, c: C) -> C { return c * 2; }
+}
+struct Plain { v: i32 }
+impl Plain { fn add<T: Int[1]>(self, t: T) -> i32 { return self.v + t as i32; } fn zero<T>(t: T) -> T { return t; } }
+fn div<T: Num>(a: T, b: T) -> Result<T, i32> { if b == b - b { return Err(1); } return Ok(a); }
+fn first<T, const N>(xs: Array<Option<T>, N>, d: T) -> T {
+    for i in 0..N { match xs[i] { Some(v) => { return v; } None => {} } }
+    return d;
+}
+fn zeros<const N>() -> Array<i16, N> { return [0; N]; }
+
+fn main() {
+    let mut imu = Imu { ax: f::LowPass::new(0.5, 0.0[m/s^2]), n: [Side::L; SIZE] };
+    println("{} {}", imu.ax.feed(4.0[m/s^2]), imu.ax.feed(4.0[m/s^2]));
+    let mut l = f::LowPass::<f64, [deg]>::new(0.25, 0.0[deg]);
+    println("{} {}", l.feed(8.0[deg]), f::pick(div(3[m], 1[m]), 4[m]));
+    let r: Result<i64, bool> = Err(true);
+    println("{} {}", f::pick(r, 7), f::pick::<u8, i8>(Err(1), 200));
+    println("{} {} {} {}", K.swap().a, K.swap().swap().a, P.swap().b, K.with(true).b.b);
+    println("{} {}", K.to_first::<f32>(1.25), Plain { v: 3 }.add(4 as u8));
+    println("{} {}", first([None, Some(2.5)], 1.0), first([None], Plain::zero(3)));
+    let z: Array<i16, 5> = zeros();
+    println("{} {}", z.len(), zeros::<7>().len());
+    let p: Pair<Option<f32>, Array<u8, 2>> = Pair { a: None, b: [1, 2] };
+    println("{} {}", p.a.is_none(), p.b[1]);
+}

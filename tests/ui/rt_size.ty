@@ -1,0 +1,11 @@
+// The size of a type does not wrap around, however large the type is.
+@realtime @stack_max(64)
+fn f() -> bool { //~ E4005
+    let a: Option<Array<Array<Array<u8, 2147483648>, 2147483648>, 2147483648>> = None;
+    return a.is_none();
+}
+@realtime @stack_max(64)
+fn g() -> bool { //~ E4005
+    let a: Option<Array<RingBuf<Array<f64, 2147483648>, 1073741824>, 2>> = None;
+    return a.is_none();
+}
