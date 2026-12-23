@@ -470,6 +470,20 @@ ending in one) may be a statement, a branch, a block tail or the operand of
 `return`. Where a value is needed, as in a condition or an argument, it is an
 error (`E2018`).
 
+A function that calls itself, directly or through others, must be able to return
+without doing so (`E2022`):
+
+```
+fn sum(n: i32) -> i32 { return n + sum(n - 1); }                            // E2022
+fn sum(n: i32) -> i32 { if n <= 0 { return 0; } return n + sum(n - 1); }    // ok
+```
+
+An endless loop is not a way to return, nor is a call of a function that never
+returns, such as C's `exit` or `abort`. A path does not count if its condition can
+never hold: because it is a constant, or by the ranges of section 5.1. Whether
+recursion that can end does end is not checked. Real-time functions may not be
+recursive at all (section 7).
+
 Patterns: `_`, a binding name, integer/bool literals, `Some(p)`, `None`,
 `Ok(p)`, `Err(p)`, `Enum::Variant`, `Fsm::State` or a bare state/variant name.
 
@@ -926,7 +940,9 @@ proofs rely on C code to keep the Law of Exclusivity too:
   `-std=c11 -pedantic -Wall -Wextra -Werror` under GCC and Clang
   (`-Wno-type-limits -Wno-tautological-compare` are passed so that comparisons
   the *user* writes, such as `u >= 0` on an unsigned value or the NaN check
-  `x != x`, are not fatal).
+  `x != x`, are not fatal). What these compilers report as infinite recursion is
+  an error in Tachyon (`E2022`, section 4), unless it takes a contradiction that
+  only they see, such as `a < b && a >= b`.
 * Integer arithmetic is lowered through tiny `static inline` helpers with
   defined semantics (wrapping, total division, saturating float→int casts),
   so arithmetic in the generated C contains no undefined behaviour. Only the

@@ -8,10 +8,13 @@
 //!
 //! A `mut` parameter is like any other variable: while the function runs, no
 //! one else can change what it refers to (`exclusive.rs`).
+//!
+//! The same analysis finds functions that cannot return, for `recursion.rs`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::{BinOp, UnOp};
+use crate::check::Checker;
 use crate::diag::{Diagnostic, Diags, Span};
 use crate::hir::*;
 
@@ -174,9 +177,32 @@ struct Flow<'a> {
     report: bool,
     reported: HashSet<Span>,
     diags: &'a mut Diags,
+    /// For `can_return`: the functions whose calls never come back. More code
+    /// is then known to be dead than for the index proof, which also covers
+    /// code that a constant disables.
+    stuck: Option<&'a [bool]>,
+    /// Whether a `return` or a `?` can leave the function.
+    returned: bool,
 }
 
-impl Flow<'_> {
+impl<'a> Flow<'a> {
+    fn new(prog: &'a Program, f: &'a FnDef, body: &Block, diags: &'a mut Diags) -> Flow<'a> {
+        Flow {
+            prog,
+            locals: &f.locals,
+            st: None,
+            loops: Vec::new(),
+            heads: HashMap::new(),
+            marks: marks(prog, body),
+            writes: 0,
+            report: false,
+            reported: HashSet::new(),
+            diags,
+            stuck: None,
+            returned: false,
+        }
+    }
+
     fn get(&self, id: usize) -> Iv {
         let all = full(&self.locals[id].ty);
         self.st.as_ref().and_then(|env| env.get(&id)).copied().unwrap_or(all)
@@ -312,7 +338,7 @@ impl Flow<'_> {
                 self.place(place);
                 any
             }
-            ExprKind::Call(_, args) => {
+            ExprKind::Call(callee, args) => {
                 for a in args {
                     if a.mutable {
                         self.place(&a.expr);
@@ -322,6 +348,9 @@ impl Flow<'_> {
                 }
                 for a in args.iter().filter(|a| a.mutable) {
                     self.write(&a.expr, full(&a.expr.ty));
+                }
+                if self.stuck.is_some_and(|s| s[*callee]) {
+                    self.st = None;
                 }
                 any
             }
@@ -373,7 +402,13 @@ impl Flow<'_> {
             ExprKind::Block(b) => self.block(b),
             ExprKind::Return(v) => {
                 self.all(v.as_deref());
+                self.returned |= self.st.is_some();
                 self.st = None;
+                any
+            }
+            ExprKind::Try(x) => {
+                self.eval(x);
+                self.returned |= self.st.is_some();
                 any
             }
             ExprKind::Break | ExprKind::Continue => {
@@ -405,6 +440,10 @@ impl Flow<'_> {
     fn matching(&mut self, s: &Expr, arms: &[Arm], any: Iv) -> Iv {
         let truth = |v: bool| arms.iter().any(|a| matches!(a.pat, Pat::Bool(b) if b == v));
         let (mut yes, mut no, mut rest) = (None, None, None);
+        let variant = match self.constant(s) {
+            Some(ConstVal::Enum(v)) => Some(v),
+            _ => None,
+        };
         let mut iv = any;
         if s.ty == Type::Bool && (truth(true) || truth(false)) {
             (yes, no) = self.cond(s);
@@ -429,6 +468,7 @@ impl Flow<'_> {
                     iv = miss.unwrap_or(iv);
                     hit
                 }
+                Pat::Enum(v) if variant.is_some() => rest.take_if(|_| variant == Some(*v)),
                 p => {
                     let st = join(rest.clone(), join(yes.clone(), no.clone()));
                     if p.irrefutable() {
@@ -456,14 +496,44 @@ impl Flow<'_> {
         full(&c.ty)
     }
 
+    /// The value of a constant expression, for `can_return`.
+    fn constant(&self, e: &Expr) -> Option<ConstVal> {
+        self.stuck.and_then(|_| Checker::const_eval_in(self.prog, e, true))
+    }
+
+    /// The outcome of a condition that is a constant expression, or compares a
+    /// variable with itself. That says nothing if it is a float (NaN), or an
+    /// element whose index may differ.
+    fn decided(&self, c: &Expr) -> Option<bool> {
+        if let (ExprKind::Binary(op, l, r), Some(_)) = (&c.kind, self.stuck) {
+            let float = matches!(l.ty, Type::Num(k, _) if k.is_float());
+            let own = |p: &Place| matches!(p.root, Root::Local(_)) && !p.path.contains(&PathElem::Index(None));
+            if !float && place_of(l).filter(own).is_some_and(|p| Some(p) == place_of(r)) {
+                return match op {
+                    BinOp::Eq | BinOp::Le | BinOp::Ge => Some(true),
+                    BinOp::Ne | BinOp::Lt | BinOp::Gt => Some(false),
+                    _ => None,
+                };
+            }
+        }
+        match (&c.kind, self.constant(c)) {
+            (ExprKind::Bool(b), _) => Some(*b),
+            (_, Some(ConstVal::Bool(b))) => Some(b),
+            _ => None,
+        }
+    }
+
     /// Evaluates a condition; returns the states in which it is true and false.
     fn cond(&mut self, c: &Expr) -> (St, St) {
         if self.st.is_none() {
             return (None, None);
         }
+        match self.decided(c) {
+            Some(true) => return (self.st.take(), None),
+            Some(false) => return (None, self.st.take()),
+            None => {}
+        }
         match &c.kind {
-            ExprKind::Bool(true) => (self.st.take(), None),
-            ExprKind::Bool(false) => (None, self.st.take()),
             ExprKind::Unary(UnOp::Not, x) => {
                 let (t, f) = self.cond(x);
                 (f, t)
@@ -596,9 +666,10 @@ impl Flow<'_> {
     }
 
     /// Analyses a loop until what holds at its top no longer changes. `round`
-    /// runs it once and returns the state in which it ends by itself. Leaves
-    /// the state after the loop.
-    fn repeat(&mut self, body: &Block, mut round: impl FnMut(&mut Self) -> St) {
+    /// runs it once and returns the state in which it ends by itself. If it runs
+    /// at least `once`, it only does so after an iteration. Leaves the state
+    /// after the loop.
+    fn repeat(&mut self, body: &Block, once: bool, mut round: impl FnMut(&mut Self) -> St) {
         let key: *const Block = body;
         let Head { st, mut rounds } = self.heads.remove(&key).unwrap_or_default();
         let mut head = join(st, self.st.take());
@@ -607,7 +678,9 @@ impl Flow<'_> {
             self.st = head.clone();
             let done = round(self);
             let exits = self.loops.pop().unwrap();
-            let next = join(head.clone(), join(self.st.take(), exits.conts));
+            let again = join(self.st.take(), exits.conts);
+            let done = done.filter(|_| again.is_some() || !once || self.stuck.is_none());
+            let next = join(head.clone(), again);
             if next == head {
                 self.heads.insert(key, Head { st: head, rounds });
                 self.st = join(done, exits.breaks);
@@ -630,7 +703,7 @@ impl Flow<'_> {
             Stmt::Expr(e) => {
                 self.eval(e);
             }
-            Stmt::While { cond, body, .. } => self.repeat(body, |f| {
+            Stmt::While { cond, body, .. } => self.repeat(body, false, |f| {
                 let (go, done) = f.cond(cond);
                 f.st = go;
                 f.block(body);
@@ -638,7 +711,7 @@ impl Flow<'_> {
             }),
             Stmt::For { var, start, end, body, .. } => {
                 let (a, b) = (self.eval(start), self.eval(end));
-                self.repeat(body, |f| {
+                self.repeat(body, a.1 < b.0, |f| {
                     let done = f.st.clone();
                     if a.0 < b.1 {
                         f.set(*var, (a.0, b.1 - 1));
@@ -649,7 +722,8 @@ impl Flow<'_> {
                     done
                 });
             }
-            Stmt::Loop { max, body, .. } => self.repeat(body, |f| {
+            Stmt::Loop { max: Some(0), .. } if self.stuck.is_some() => {}
+            Stmt::Loop { max, body, .. } => self.repeat(body, true, |f| {
                 let done = max.and(f.st.clone());
                 f.block(body);
                 done
@@ -711,18 +785,7 @@ pub fn verify(prog: &Program, diags: &mut Diags) {
         if !any {
             continue;
         }
-        let mut flow = Flow {
-            prog,
-            locals: &f.locals,
-            st: None,
-            loops: Vec::new(),
-            heads: HashMap::new(),
-            marks: marks(prog, body),
-            writes: 0,
-            report: false,
-            reported: HashSet::new(),
-            diags,
-        };
+        let mut flow = Flow::new(prog, f, body, diags);
         // first settle all loops, then check every index once
         for report in [false, true] {
             flow.report = report;
@@ -731,6 +794,18 @@ pub fn verify(prog: &Program, diags: &mut Diags) {
         }
         diags.in_instance(from, &f.name, f.instance_of);
     }
+}
+
+/// Whether `f` can return, given that the functions in `stuck` never do. If
+/// not, that is certain: only paths that are impossible are left out.
+pub fn can_return(prog: &Program, f: &FnDef, stuck: &[bool]) -> bool {
+    let Some(body) = &f.body else { return false };
+    let mut none = Diags::new();
+    let mut flow = Flow::new(prog, f, body, &mut none);
+    flow.stuck = Some(stuck);
+    flow.st = Some(Env::new());
+    flow.block(body);
+    flow.returned || flow.st.is_some()
 }
 
 #[cfg(test)]

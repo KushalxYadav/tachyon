@@ -1,0 +1,73 @@
+// Recursion that can end is accepted outside real-time code.
+fn fib(n: i32) -> i32 {
+    if n < 2 { return n; }
+    return fib(n - 1) + fib(n - 2);
+}
+fn is_even(n: i32) -> bool { if n == 0 { return true; } return is_odd(n - 1); }
+fn is_odd(n: i32) -> bool { if n == 0 { return false; } return is_even(n - 1); }
+
+// one function of a cycle that can return is enough
+fn a(n: i32) { b(n); }
+fn b(n: i32) { c(n); }
+fn c(n: i32) { if n > 0 { a(n - 1); } }
+
+// the way out can be in an operand, a loop, a pattern or a `?`
+fn lazy(n: i32) -> bool { return n > 0 && lazy(n - 1); }
+fn children(n: i32) {
+    for i in 1..5 {
+        if 4 * n + i > 100 { break; }
+        children(4 * n + i);
+    }
+}
+fn maybe_no_child(n: i32, count: i32) { for i in 0..count { maybe_no_child(n - 1, i); } }
+fn down(n: i32) { while n > 0 { down(n - 1); return; } }
+fn unwrap(x: Option<i32>) -> i32 {
+    return match x { Some(v) => unwrap(if v > 0 { Some(v - 1) } else { None }), None => 0 };
+}
+fn question(x: Option<i32>) -> Option<i32> {
+    let v = x?;
+    return question(if v > 0 { Some(v - 1) } else { None });
+}
+fn retry(n: i32) -> i32 {
+    loop {
+        if n > 3 { return n; }
+        return retry(n + 1);
+    }
+}
+
+// a condition that can go both ways, although the constant in it is known
+const DEBUG: bool = true;
+fn trace_down(n: i32) { if DEBUG && n < 1 { return; } trace_down(n - 1); }
+fn not_a_number(x: f32) { if x == x { return; } not_a_number(x); }
+fn changed(n: i32) { let mut m = 0; while m < n { m = m + 1; } if m > 3 { return; } changed(n + 1); }
+
+// never returning is fine without recursion
+fn step(n: i32) -> i32 { return n + 1; }
+fn run() { let mut n = 0; loop { n = step(n); } }
+fn start() { println("start"); run(); }
+
+// one type ends what the default body of the trait only passes on
+trait Walk {
+    fn there(self, n: i32) -> i32 { return self.back(n); }
+    fn back(self, n: i32) -> i32;
+}
+struct Leaf { n: i32 }
+struct Stem { leaf: Leaf }
+impl Walk for Leaf { fn back(self, n: i32) -> i32 { if n > self.n { return n; } return self.there(n + 1); } }
+impl Walk for Stem { fn back(self, n: i32) -> i32 { return self.leaf.there(n); } }
+
+fn main() {
+    println("{} {}", fib(10), is_even(7));
+    c(3);
+    children(0);
+    maybe_no_child(3, 2);
+    down(3);
+    println("{} {} {}", lazy(3), unwrap(Some(2)), retry(0));
+    println("{}", question(Some(2)).is_none());
+    trace_down(3);
+    not_a_number(0.0);
+    changed(1);
+    a(2);
+    println("{}", Stem { leaf: Leaf { n: 3 } }.there(0));
+    if fib(3) > 10 { start(); }
+}

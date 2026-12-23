@@ -132,6 +132,11 @@ catalog! {
          `mut`, and promises at least as much: `@realtime` if the trait has it, limits for\n\
          `@stack_max` and `@wcet_max` that are no higher, and `where` clauses that accept every\n\
          state the trait allows and leave none that it excludes.",
+    "E2022" => "recursion that can never return":
+        "A function that calls itself, directly or through others, needs a path that returns\n\
+         without doing so. Here every path leads to that call again, or to an endless loop or C's\n\
+         `exit` or `abort`. Conditions that cannot be true, or cannot be false, are taken into\n\
+         account. Return before the recursive call, or use `loop` for work that never ends.",
     // ---- memory safety ---------------------------------------------------
     "E3001" => "exclusivity violation":
         "Law of Exclusivity: while a place is passed as `mut`, no other argument of the same\n\

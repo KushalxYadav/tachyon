@@ -153,6 +153,10 @@ Each use of a generic item with new arguments makes a new instance of it. An ite
 
 An `impl Trait for Type` block defines every function of the trait that has no default, and no others. Each takes and returns what the trait says, with the same `mut`, and promises at least as much: `@realtime` if the trait has it, limits for `@stack_max` and `@wcet_max` that are no higher, and `where` clauses that accept every state the trait allows and leave none that it excludes.
 
+### E2022 — recursion that can never return
+
+A function that calls itself, directly or through others, needs a path that returns without doing so. Here every path leads to that call again, or to an endless loop or C's `exit` or `abort`. Conditions that cannot be true, or cannot be false, are taken into account. Return before the recursive call, or use `loop` for work that never ends.
+
 ## Memory safety
 
 ### E3001 — exclusivity violation

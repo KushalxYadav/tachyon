@@ -198,7 +198,7 @@ impl<'a> Collect<'a> {
 
 // ------------------------------------------------------------------ Tarjan
 
-struct Tarjan<'g> {
+pub(crate) struct Tarjan<'g> {
     graph: &'g [Vec<usize>],
     index: Vec<Option<usize>>,
     low: Vec<usize>,
@@ -210,7 +210,9 @@ struct Tarjan<'g> {
 }
 
 impl<'g> Tarjan<'g> {
-    fn run(graph: &'g [Vec<usize>]) -> (Vec<usize>, usize) {
+    /// The component of each node and the number of components, which are
+    /// numbered so that edges never lead to a higher one.
+    pub(crate) fn run(graph: &'g [Vec<usize>]) -> (Vec<usize>, usize) {
         let n = graph.len();
         let mut t = Tarjan {
             graph,
@@ -372,15 +374,7 @@ pub fn verify(prog: &Program, target: &Target, stack_size: Option<u64>, diags: &
     }
 
     // Rule 1: recursion (Tarjan SCC over user functions).
-    let graph: Vec<Vec<usize>> = calls
-        .iter()
-        .map(|cs| {
-            let mut v: Vec<usize> = cs.iter().map(|c| c.callee).filter(|&g| !prog.fns[g].is_extern).collect();
-            v.sort_unstable();
-            v.dedup();
-            v
-        })
-        .collect();
+    let graph = call_graph(prog, &calls);
     let (comp, ncomp) = Tarjan::run(&graph);
     let mut comp_size = vec![0usize; ncomp];
     for &c in &comp {
@@ -581,7 +575,19 @@ fn calls_of(per_fn: &[Option<Collect>], prog: &Program, f: &FnDef) -> Vec<CallSi
     per_fn[fid].as_ref().map(|c| c.calls.clone()).unwrap_or_default()
 }
 
-fn find_cycle(graph: &[Vec<usize>], comp: &[usize], start: usize) -> Vec<usize> {
+/// The Tachyon functions that each function calls.
+pub(crate) fn call_graph(prog: &Program, calls: &[Vec<CallSite>]) -> Vec<Vec<usize>> {
+    let own = |cs: &Vec<CallSite>| {
+        let mut v: Vec<usize> = cs.iter().map(|c| c.callee).filter(|&g| !prog.fns[g].is_extern).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    calls.iter().map(own).collect()
+}
+
+/// A shortest way from `start` back to itself, for a `start` that has one.
+pub(crate) fn find_cycle(graph: &[Vec<usize>], comp: &[usize], start: usize) -> Vec<usize> {
     // BFS inside the SCC from `start` back to `start`.
     let c = comp[start];
     let mut prev: HashMap<usize, usize> = HashMap::new();

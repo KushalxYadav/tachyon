@@ -1,0 +1,118 @@
+// A function that calls itself needs a path that returns without doing so.
+extern "C" fn exit(code: i32);
+
+fn direct(x: i32) -> i32 { //~ E2022
+    return direct(x);
+}
+fn both_branches(x: i32) -> i32 { //~ E2022
+    if x > 0 { return both_branches(x - 1); }
+    return both_branches(x + 1);
+}
+fn every_arm(x: Option<i32>) { //~ E2022
+    match x {
+        Some(v) => { every_arm(Some(v - 1)); }
+        None => { every_arm(Some(3)); }
+    }
+}
+fn operand(x: i32) -> i32 { //~ E2022
+    return x * operand(x - 1);
+}
+fn in_condition(x: i32) -> bool { //~ E2022
+    if in_condition(x - 1) { return true; }
+    return false;
+}
+
+// through others; each cycle is reported once
+fn ping(n: i32) { pong(n + 1); } //~ E2022
+fn pong(n: i32) { ping(n - 1); }
+
+fn one(n: i32) -> i32 { return two(n); } //~ E2022
+fn two(n: i32) -> i32 {
+    if n > 9 { return three(n); }
+    return one(n);
+}
+fn three(n: i32) -> i32 { return one(n) + 1; } //~ E2022
+// not on the cycle itself
+fn enters(n: i32) -> i32 { return one(n); }
+
+// loops that run at least once, or never
+fn children(n: i32) { //~ E2022
+    for i in 0..4 { children(4 * n + i); }
+}
+fn at_most(n: i32) { //~ E2022
+    loop(max = 3) { at_most(n); }
+}
+fn never_runs(n: i32) { //~ E2022
+    for i in 0..0 { return; }
+    loop(max = 0) { return; }
+    while false { return; }
+    never_runs(n);
+}
+
+// The other paths do not return either: the recursion ends, but no call of
+// the function ever does.
+fn then_forever(n: i32) { //~ E2022
+    if n > 0 { then_forever(n - 1); }
+    loop { println("tick"); }
+}
+fn work(n: i32) { //~ E2022
+    loop { if n > 100 { restart(); } }
+}
+fn restart() { println("again"); work(0); }
+fn count_down(n: i32) { //~ E2022
+    if n == 0 { exit(0); }
+    count_down(n - 1);
+}
+fn stop() { exit(1); }
+fn until_stop(n: i32) { //~ E2022
+    if n == 0 { stop(); return; }
+    until_stop(n - 1);
+}
+
+// conditions with only one outcome
+enum Mode { Fly, Test }
+struct Config { debug: bool, depth: i32 }
+const DEBUG: bool = false;
+const MODE: Mode = Mode::Fly;
+const LIMIT: f32 = 2.5;
+const CONFIG: Config = Config { debug: false, depth: 4 };
+
+fn literal(n: i32) { if true { literal(n); } } //~ E2022
+fn flag(n: i32) { if DEBUG { return; } flag(n); } //~ E2022
+fn mode(n: i32) { match MODE { Mode::Test => { return; } _ => { mode(n); } } } //~ E2022
+fn limit(n: i32) { if LIMIT * 2.0 < 1.0 { return; } limit(n); } //~ E2022
+fn config(n: i32) { if CONFIG.debug || CONFIG.depth > 4 { return; } config(n); } //~ E2022
+fn unsigned(n: u32) { if n >= 0 { unsigned(n - 1); } } //~ E2022
+fn itself(n: i32) { if n != n { return; } itself(n); } //~ E2022
+fn known(n: i32) { let m = clamp(n, 0, 9); if m < 10 { known(m); } } //~ E2022
+
+// methods, and each generic function where it is used
+struct Node { id: i32 }
+impl Node {
+    fn visit(self, depth: i32) { //~ E2022
+        self.visit(depth + 1);
+    }
+}
+fn again<T>(x: T) { again(x); } //~ E2022
+fn enough<T: Num>(x: T, n: i32) -> T {
+    if n <= 0 { return x; }
+    return enough(x + x, n - 1);
+}
+
+// functions of traits, with a default body or without
+trait Walk {
+    fn walk(self, n: i32) -> i32 { return n + self.walk(n - 1); } //~ E2022
+    fn there(self, n: i32) -> i32 { return self.back(n); }
+    fn back(self, n: i32) -> i32;
+}
+impl Walk for Node {
+    fn back(self, n: i32) -> i32 { return self.there(n + 1); } //~ E2022
+}
+
+fn main() {
+    again(1);
+    again(true);
+    let w = Node { id: 1 };
+    println("{} {}", w.walk(1), w.there(1));
+    println("{}", enough(1.5, 3));
+}
