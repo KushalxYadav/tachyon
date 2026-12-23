@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast;
 use crate::diag::{Diagnostic, Diags, Span};
 use crate::hir::*;
+use crate::index::{Index, CURSOR};
 use crate::symbols;
 use crate::units::{Scale, Unit};
 use generics::{GArg, Generics, Owner};
@@ -14,6 +15,7 @@ use generics::{GArg, Generics, Owner};
 mod calls;
 mod expr;
 mod generics;
+mod ide;
 mod pat;
 mod traits;
 
@@ -138,6 +140,8 @@ pub struct Checker<'a> {
     pub(crate) methods: HashMap<(TypeName, String), usize>,
     pub(crate) method_info: HashMap<usize, MethodInfo>,
     pub(crate) g: Generics,
+    /// What names stand for, if an editor wants to know.
+    pub(crate) ix: Option<Index>,
 }
 
 pub(crate) struct MethodInfo {
@@ -170,6 +174,11 @@ pub fn check(prog: &ast::Program, diags: &mut Diags) -> Program {
 
 /// Type-check a whole program made of modules (module 0 is the root).
 pub fn check_modules(mods: &[Module], diags: &mut Diags) -> Program {
+    check_and_index(mods, diags, None).0
+}
+
+/// The same, and completes an index of the names in the program.
+pub fn check_and_index(mods: &[Module], diags: &mut Diags, index: Option<Index>) -> (Program, Option<Index>) {
     let mut c = Checker {
         d: diags,
         p: Program::default(),
@@ -188,9 +197,10 @@ pub fn check_modules(mods: &[Module], diags: &mut Diags) -> Program {
         methods: HashMap::new(),
         method_info: HashMap::new(),
         g: Generics::default(),
+        ix: index,
     };
     c.run(mods);
-    c.p
+    (c.p, c.ix)
 }
 
 /// Closest candidate by edit distance, for "did you mean" hints.
@@ -601,6 +611,7 @@ impl<'a> Checker<'a> {
         let info = &self.method_info[&fid];
         let (m, public) = (info.module, info.public);
         self.check_visible(m, public, "method", name);
+        self.note(name.span, self.p.fns[fid].name_span, None);
         Some(fid)
     }
 
@@ -653,7 +664,11 @@ impl<'a> Checker<'a> {
     // ================================================================ module-aware resolution
     /// Resolve a module name used as a path qualifier, reporting E1009.
     pub(crate) fn resolve_alias(&mut self, alias: &ast::Ident) -> Option<usize> {
+        if ide::is_cursor(alias) {
+            self.complete_value(alias.span);
+        }
         if let Some(m) = self.module_alias(&alias.name) {
+            self.note_alias(alias);
             return Some(m);
         }
         let mut d = Diagnostic::error("E1009", alias.span, format!("`{}` is not an imported module", alias.name));
@@ -690,6 +705,7 @@ impl<'a> Checker<'a> {
         let t = self.type_names.get(&key).copied()?;
         let public = self.pub_types.contains(&key);
         self.check_visible(m, public, if matches!(t, TypeName::Trait(_)) { "trait" } else { "type" }, name);
+        self.note_type(name, t);
         Some(t)
     }
 
@@ -699,6 +715,14 @@ impl<'a> Checker<'a> {
         let f = self.fn_names.get(&key).copied()?;
         let public = self.pub_values.contains(&key);
         self.check_visible(m, public, "function", name);
+        let def = match (self.p.fns.get(f), self.g.fn_names.get(&key)) {
+            (Some(def), _) => Some(def.name_span),
+            (_, Some(&g)) => self.g.fns.get(g).map(|g| g.sig.name_span),
+            _ => None,
+        };
+        if let Some(def) = def {
+            self.note(name.span, def, None);
+        }
         Some(f)
     }
 
@@ -709,6 +733,7 @@ impl<'a> Checker<'a> {
         let id = self.static_names.get(&key).copied()?;
         let public = self.pub_values.contains(&key);
         self.check_visible(m, public, "static", name);
+        self.note(name.span, self.p.statics[id].span, None);
         Some(id)
     }
 
@@ -761,17 +786,26 @@ impl<'a> Checker<'a> {
         let c = self.const_names.get(&key).copied()?;
         let public = self.pub_values.contains(&key);
         self.check_visible(m, public, "constant", name);
+        self.note(name.span, self.p.consts[c].span, None);
         Some(c)
     }
 
     /// Resolve the leading type of a path (`T` or `module::T`); returns the
     /// type and the number of segments it used.
     pub(crate) fn type_prefix(&mut self, segs: &[ast::Ident]) -> Option<(TypeName, usize)> {
+        match segs {
+            [a] | [a, _] if ide::is_cursor(a) => self.complete_value(a.span),
+            [m, b, ..] if ide::is_cursor(b) => self.complete_path(std::slice::from_ref(m), false),
+            _ => {}
+        }
         if let Some(GArg::Type(t)) = self.param(&segs.first()?.name) {
-            return self.type_name_of(t).map(|tn| (tn, 1)); // `Self`
+            let tn = self.type_name_of(t); // `Self`
+            self.note_param(&segs[0].name, segs[0].span);
+            return tn.map(|tn| (tn, 1));
         }
         if segs.len() >= 2 {
             if let Some(m) = self.module_alias(&segs[0].name) {
+                self.note_alias(&segs[0]);
                 return self.type_in(m, &segs[1]).map(|t| (t, 2));
             }
         }
@@ -1102,8 +1136,19 @@ impl<'a> Checker<'a> {
         match &u.kind {
             ast::UnitExprKind::One => Some(Unit::DIMENSIONLESS),
             ast::UnitExprKind::Name(n) => match (self.param(n), Unit::named(n)) {
-                (Some(GArg::Unit(u)), _) => Some(*u),
-                (_, Some(u)) => Some(u),
+                (Some(GArg::Unit(unit)), _) => {
+                    let unit = *unit;
+                    self.note_param(n, u.span);
+                    Some(unit)
+                }
+                (_, Some(unit)) => {
+                    self.note_unit(n, u.span);
+                    Some(unit)
+                }
+                (_, None) if n == CURSOR => {
+                    self.complete_unit(u.span);
+                    None
+                }
                 (p, None) => {
                     if p.is_some() {
                         self.err(
@@ -1184,8 +1229,12 @@ impl<'a> Checker<'a> {
                         return None;
                     }
                 };
-                if let (None, Some(GArg::Len(n))) = (module, self.param(&name.name)) {
-                    return Some(*n);
+                if ide::is_cursor(name) {
+                    self.complete_size(name.span);
+                }
+                if let (None, Some(&GArg::Len(n))) = (module, self.param(&name.name)) {
+                    self.note_param(&name.name, name.span);
+                    return Some(n);
                 }
                 let m = match module {
                     Some(alias) => self.resolve_alias(alias)?,
@@ -1240,6 +1289,9 @@ impl<'a> Checker<'a> {
                 );
             }
             let Some(m) = self.resolve_alias(alias) else { return Type::Error };
+            if ide::is_cursor(name) {
+                self.complete_type(Some(m), name.span);
+            }
             return match self.type_in(m, name) {
                 Some(TypeName::Generic(g)) => self.generic_type(g, args, t.span),
                 Some(TypeName::Trait(_)) => self.trait_as_type(name),
@@ -1267,6 +1319,9 @@ impl<'a> Checker<'a> {
                     Type::Error
                 }
             };
+        }
+        if ide::is_cursor(name) {
+            self.complete_type(None, name.span);
         }
         let nargs_err = |c: &mut Self, n: usize| {
             c.err(Diagnostic::error(
@@ -1302,6 +1357,7 @@ impl<'a> Checker<'a> {
             if !args.is_empty() {
                 return nargs_err(self, 0);
             }
+            self.note_param(&name.name, name.span);
             return self.param_type(p, name, unit.as_ref());
         }
         if let Some(ue) = unit {
@@ -1360,7 +1416,7 @@ impl<'a> Checker<'a> {
                 let b = ty_arg(self, &args[1]);
                 Type::Result(Box::new(a), Box::new(b))
             }
-            other => match self.type_names.get(&(self.cur, other.to_string())).copied() {
+            other => match self.type_in(self.cur, name) {
                 Some(TypeName::Generic(g)) => self.generic_type(g, args, t.span),
                 Some(TypeName::Trait(_)) => self.trait_as_type(name),
                 Some(tn) => {
@@ -1742,6 +1798,7 @@ impl<'a> Checker<'a> {
             if matches!(ty, Type::Void) {
                 self.err(Diagnostic::error("E2001", p.ty.span, "parameters cannot have type `()`"));
             }
+            self.note_variable(&p.name, &ty, p.mutable, LocalKind::Param, false);
             ps.push(ParamSig { name: p.name.name.clone(), ty: ty.clone(), mutable: p.mutable, span: p.span });
             locals.push(Local {
                 name: p.name.name.clone(),
@@ -1801,6 +1858,9 @@ impl<'a> Checker<'a> {
         for c in clauses {
             let shown = c.place.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(".");
             let base = &c.place[0];
+            if ide::is_cursor(base) {
+                self.complete_parameter(def);
+            }
             let Some(param) = def.params.iter().position(|p| p.name == base.name) else {
                 let mut d =
                     Diagnostic::error("E1001", base.span, format!("no parameter `{}` in this function", base.name))
@@ -1812,6 +1872,7 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let mut ty = def.params[param].ty.clone();
+            self.note(base.span, def.locals[param].span, Some(&ty));
             let mut path = Vec::new();
             for f in &c.place[1..] {
                 let field = match &ty {
@@ -1829,6 +1890,9 @@ impl<'a> Checker<'a> {
                     ty = Type::Error;
                     break;
                 };
+                if let Type::Struct(i) = ty {
+                    self.note_member(f, self.p.structs[i].span, Some(&t));
+                }
                 path.push(PathElem::Field(k));
                 ty = t;
             }
@@ -2064,6 +2128,7 @@ impl<'a> Checker<'a> {
         for sp in spans {
             self.err(no_value(sp));
         }
+        self.note_types(&b);
         let fx = std::mem::take(&mut self.fx);
         let f = &mut self.p.fns[fid];
         f.locals = fx.locals;

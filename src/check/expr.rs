@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::generics::GArg;
-use super::{join_kind, no_value, num_unit, suggest, Checker, Compat, LoopCtx, Site, TypeName};
+use super::{ide, join_kind, no_value, num_unit, suggest, Checker, Compat, LoopCtx, Site, TypeName};
 use crate::ast::{self, BinOp, UnOp};
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
@@ -97,6 +97,9 @@ impl<'a> Checker<'a> {
                     );
                 }
                 let diverges = e.ty == Type::Never;
+                // the type of `P { .. }` is plain to see
+                let plain = matches!(init.kind, ast::ExprKind::StructLit(..));
+                self.note_variable(name, &lty, *mutable, LocalKind::Let, ty.is_none() && !plain);
                 let id = self.declare(&name.name, lty, *mutable, LocalKind::Let, name.span);
                 (Stmt::Let(id, e), diverges)
             }
@@ -162,6 +165,7 @@ impl<'a> Checker<'a> {
                     _ => None,
                 };
                 self.fx.scopes.push(HashMap::new());
+                self.note_variable(var, &vty, false, LocalKind::ForVar, false);
                 let v = self.declare(&var.name, vty, false, LocalKind::ForVar, var.span);
                 self.fx.loops.push(LoopCtx::default());
                 let bd = self.block(body, Some(&Type::Void));
@@ -305,7 +309,11 @@ impl<'a> Checker<'a> {
     fn path(&mut self, path: &[ast::Ident], sp: Span, expected: Option<&Type>, allow_state: bool) -> Expr {
         if path.len() == 1 {
             let name = &path[0].name;
+            if ide::is_cursor(&path[0]) {
+                self.complete_value(sp);
+            }
             if let Some(id) = self.lookup(name) {
+                self.note_local(&path[0], id);
                 let ty = self.fx.locals[id].ty.clone();
                 if ty == Type::Void {
                     self.err(Diagnostic::error(
@@ -318,6 +326,7 @@ impl<'a> Checker<'a> {
                 return mk(ExprKind::Local(id), ty, sp);
             }
             if let Some(p) = self.param(name).cloned() {
+                self.note_param(name, path[0].span);
                 return match p {
                     GArg::Len(n) => {
                         let e = match symbols::length_param(n) {
@@ -354,6 +363,7 @@ impl<'a> Checker<'a> {
                 };
             }
             if self.fn_names.contains_key(&(self.cur, name.clone())) {
+                self.fn_in(self.cur, &path[0]);
                 self.err(
                     Diagnostic::error("E2011", sp, format!("`{}` is a function, not a value", name))
                         .help("functions are not first-class values; call it with `(...)`"),
@@ -369,9 +379,14 @@ impl<'a> Checker<'a> {
             self.err(d);
             return error_expr(sp);
         }
+        let (last, prefix) = path.split_last().unwrap();
+        if ide::is_cursor(last) {
+            self.complete_path(prefix, false);
+        }
         // `module::CONST`
         if path.len() == 2 {
             if let Some(m) = self.module_alias(&path[0].name) {
+                self.note_alias(&path[0]);
                 let (a, b) = (&path[0], &path[1]);
                 if let Some(id) = self.const_in(m, b) {
                     self.const_value(id);
@@ -419,6 +434,7 @@ impl<'a> Checker<'a> {
         }
         let tname = path[..used].iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
         let b = &path[used];
+        self.note_member(b, self.span_of(tn), None);
         match tn {
             TypeName::Enum(i) => match self.p.enums[i].variants.iter().position(|v| *v == b.name) {
                 Some(v) => mk(ExprKind::EnumVariant(i, v), Type::Enum(i), sp),
@@ -799,6 +815,10 @@ impl<'a> Checker<'a> {
                 return None;
             }
         }
+        self.note_member(sname, self.p.fsms[fid].span, None);
+        if ide::is_cursor(sname) {
+            self.complete_state(fid);
+        }
         let Some(si) = self.p.fsms[fid].state_index(&sname.name) else {
             let mut d =
                 Diagnostic::error("E1001", sname.span, format!("fsm `{}` has no state `{}`", fsm_name, sname.name));
@@ -813,12 +833,16 @@ impl<'a> Checker<'a> {
 
     fn field(&mut self, base: &ast::Expr, name: &ast::Ident, sp: Span) -> Expr {
         let b = self.expr(base, None);
+        if ide::is_cursor(name) {
+            self.complete_member(&b.ty);
+        }
         match &b.ty {
             Type::Struct(i) => {
                 let i = *i;
                 match self.p.structs[i].fields.iter().position(|(n, _)| *n == name.name) {
                     Some(fi) => {
                         let ty = self.p.structs[i].fields[fi].1.clone();
+                        self.note_member(name, self.p.structs[i].span, Some(&ty));
                         mk(ExprKind::Field(Box::new(b), fi), ty, sp)
                     }
                     None => {
@@ -931,7 +955,12 @@ impl<'a> Checker<'a> {
                 early = values;
                 if i.is_none() {
                     let decl = self.generic_fields(g);
+                    let owner = self.span_of(TypeName::Generic(g));
+                    if fields.iter().any(|f| ide::is_cursor(&f.0)) {
+                        self.complete_field(owner, &decl, fields);
+                    }
                     for ((n, f), v) in fields.iter().zip(&early) {
+                        self.note_member(n, owner, None);
                         if v.is_none() {
                             self.expr(f, None);
                         }
@@ -963,12 +992,17 @@ impl<'a> Checker<'a> {
             }
         };
         let decl = self.p.structs[si].fields.clone();
+        let owner = self.p.structs[si].span;
+        if fields.iter().any(|f| ide::is_cursor(&f.0)) {
+            self.complete_field(owner, &decl, fields);
+        }
         let mut vals: Vec<Option<Expr>> = vec![None; decl.len()];
         let mut written = Vec::new();
         for ((fname, fexpr), early) in fields.iter().zip(early) {
             match decl.iter().position(|(n, _)| *n == fname.name) {
                 Some(fi) => {
                     let fty = decl[fi].1.clone();
+                    self.note_member(fname, owner, Some(&fty));
                     let mut v = early.unwrap_or_else(|| self.expr(fexpr, Some(&fty)));
                     self.coerce(&mut v, &fty, Site::Field);
                     if vals[fi].is_some() {

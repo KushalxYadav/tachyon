@@ -83,6 +83,12 @@ pub(crate) struct GenStruct {
     bad_bounds: bool,
 }
 
+impl GenStruct {
+    pub fn name_span(&self) -> Span {
+        self.decl.name.span
+    }
+}
+
 /// Where a function is declared, if not on its own.
 #[derive(Clone)]
 pub(crate) struct Owner {
@@ -1226,6 +1232,7 @@ impl<'a> Checker<'a> {
         if !matches!(tn, TypeName::Trait(_)) {
             self.check_visible(m, public, "method", name);
         }
+        self.note(name.span, self.g.fns[gf].sig.name_span, None);
         Some(gf)
     }
 

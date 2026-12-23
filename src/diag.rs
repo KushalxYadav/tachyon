@@ -166,6 +166,30 @@ impl SourceFile {
         (line + 1, col)
     }
 
+    /// Line and column as editors count them: from 0, in UTF-16 units.
+    pub fn utf16_position(&self, pos: u32) -> (usize, usize) {
+        let mut pos = (pos.saturating_sub(self.base) as usize).min(self.text.len());
+        while !self.text.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        let line = self.line_starts.partition_point(|s| *s <= pos) - 1;
+        (line, self.text[self.line_starts[line]..pos].encode_utf16().count())
+    }
+
+    /// The offset of such a position; the end of the line, or of the text, if
+    /// it is behind that.
+    pub fn utf16_offset(&self, line: usize, col: usize) -> u32 {
+        let Some(&start) = self.line_starts.get(line) else { return self.base + self.text.len() as u32 };
+        let mut units = 0;
+        let text = self.line_text(line + 1);
+        let at = text.char_indices().find(|(_, c)| {
+            let here = units >= col;
+            units += c.len_utf16();
+            here
+        });
+        self.base + (start + at.map_or(text.len(), |a| a.0)) as u32
+    }
+
     /// Text of a 1-based line, without its trailing newline.
     pub fn line_text(&self, line: usize) -> &str {
         let start = self.line_starts[line - 1];
@@ -343,6 +367,20 @@ mod tests {
         assert_eq!(f.line_col(5), (2, 3));
         assert_eq!(f.line_col(8), (4, 1));
         assert_eq!(f.line_text(2), "cde");
+    }
+
+    #[test]
+    fn utf16_positions() {
+        let f = SourceFile::new("t.ty", "aä🚀b\r\nc\n");
+        for (offset, at) in
+            [(0, (0, 0)), (1, (0, 1)), (3, (0, 2)), (7, (0, 4)), (8, (0, 5)), (10, (1, 0)), (12, (2, 0))]
+        {
+            assert_eq!(f.utf16_position(offset), at);
+            assert_eq!(f.utf16_offset(at.0, at.1), offset);
+        }
+        assert_eq!(f.utf16_position(5), (0, 2)); // inside a character
+        assert_eq!(f.utf16_offset(0, 99), 8);
+        assert_eq!(f.utf16_offset(9, 0), 12);
     }
 
     #[test]

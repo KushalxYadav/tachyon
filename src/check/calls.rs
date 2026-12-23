@@ -3,7 +3,7 @@
 use super::expr::{error_expr, mk};
 use super::generics::{GArg, Given};
 use super::traits::{Found, ImplFn};
-use super::{join_kind, suggest, Checker, Site, TypeName};
+use super::{ide, join_kind, suggest, Checker, Site, TypeName};
 use crate::ast;
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
@@ -157,8 +157,16 @@ impl<'a> Checker<'a> {
             Some(GArg::Type(t)) if path.len() == 2 => Some(t.clone()),
             _ => None,
         };
+        let (last, prefix) = path.split_last().unwrap();
+        if ide::is_cursor(last) {
+            match prefix {
+                [] => self.complete_value(last.span),
+                _ => self.complete_path(prefix, false),
+            }
+        }
         if let Some(t) = &on {
             self.no_generic_args(&path[0].name, given(0));
+            self.note_param(&path[0].name, path[0].span);
             let last = &path[1];
             match self.param_method(t, last) {
                 Found::Fn(gf) => {
@@ -745,6 +753,9 @@ impl<'a> Checker<'a> {
         expected: Option<&Type>,
     ) -> Expr {
         let mut r = self.expr(recv, None);
+        if ide::is_cursor(name) {
+            self.complete_member(&r.ty);
+        }
         let mut found = self.param_method(&r.ty, name);
         if let (Found::Nothing, Some(tn)) = (&found, self.type_name_of(&r.ty)) {
             // user-defined methods (`impl` blocks) on structs, enums and fsms;
