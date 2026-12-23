@@ -427,6 +427,19 @@ definition whose types differ from the declaration in Tachyon (SPEC §8).
 | `tyc run f.ty [--link hal.c] [--trace]` | build and run on the host |
 | `tyc stack-check f.ty [--cc CC]` | compare the frame model with `CC -fstack-usage` |
 | `tyc explain E4101` | explain an error code ([index](docs/ERRORS.md)) |
+| `tyc lsp` | a language server for editors |
+
+## Editor
+
+The [extension for VS Code](editors/vscode) shows errors while you type, the types
+and units that are not written, and above each real-time function its proven stack
+and time. It suggests names that fit the place, renames without changing the
+meaning, and runs programs.
+
+![A unit error in the editor](editors/vscode/images/editor.png)
+
+All of it comes from the compiler: `tyc lsp` speaks the Language Server Protocol,
+so other editors can use it too.
 
 ## Examples
 
@@ -461,6 +474,9 @@ source ─▶ lexer ─▶ parser ─▶ AST ─▶ checker ─▶ typed HIR ─
 | `src/fsm.rs` | state-set dataflow analysis for transition legality |
 | `src/codegen.rs` | C11 emission: monomorphised containers, defined-semantics integer helpers, ordered evaluation |
 | `src/diag.rs`, `src/errors.rs` | rustc-style diagnostics and the stable error catalog |
+| `src/index.rs`, `src/check/ide.rs` | what every name stands for, recorded while checking |
+| `src/lsp/` | the language server: JSON, which files form a program, answers to an editor |
+| `editors/vscode/` | the VS Code extension: colours, commands, and a client of the server |
 
 ## Testing
 
@@ -535,6 +551,11 @@ cargo test
   `qemu-system-arm`, and is skipped without them.
 * **Stack model check**: every example and run test is compiled with
   `-fstack-usage` (GCC, and Clang when present); the model must dominate.
+* **Language server** (`tests/lsp.rs`): every name in every program must be known.
+  Renamed programs must give the same C code but for names, a name that is taken
+  out must be suggested in its place, and whatever is typed gets an answer that
+  does not depend on what was there before. `LSP_CASES=N`. The colours of the
+  extension are compared with the language in `editors/vscode/test`.
 * **Robustness**: deterministic mutation fuzzing of the whole corpus (no
   panics, no stack overflows, no type error that shows only in some instance of
   a generic item); `cargo test --release -- --ignored` additionally

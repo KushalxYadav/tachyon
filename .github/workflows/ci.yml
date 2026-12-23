@@ -34,3 +34,21 @@ jobs:
           cargo run --release -- run examples/altitude_hold_sim.ty
           cargo run --release -- run examples/sensors.ty
           cargo run --release -- run examples/imu_attitude.ty --link examples/imu_attitude.c
+
+  vscode:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm test
+      - run: npm run package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tachyon-vscode
+          path: editors/vscode/*.vsix

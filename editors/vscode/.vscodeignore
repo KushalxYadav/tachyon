@@ -1,0 +1,9 @@
+**
+!package.json
+!README.md
+!CHANGELOG.md
+!language-configuration.json
+!dist/extension.js
+!syntaxes/**
+!images/icon.png
+!images/file.svg
