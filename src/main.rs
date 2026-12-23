@@ -21,6 +21,7 @@ USAGE:
                      -fstack-usage report for the generated code
     tyc parse  <file.ty>
     tyc explain <CODE>
+    tyc lsp          a language server for editors, on standard input and output
     tyc --version
 
 TARGETS (stack frame model): cortex-m (default), host";
@@ -92,6 +93,8 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--trace" => a.trace = true,
+            // the only way, but editors like to say so
+            "--stdio" if a.cmd == "lsp" => {}
             s if s.starts_with('-') && a.cmd != "explain" => {
                 return Err(format!("error: unknown option `{}`\n\n{}", s, USAGE))
             }
@@ -300,6 +303,10 @@ fn run() -> Result<(), ExitCode> {
             }
         }
         "stack-check" => stack_check(a),
+        "lsp" => match tachyon::lsp::serve() {
+            0 => Ok(()),
+            _ => Err(ExitCode::from(1)),
+        },
         other => {
             eprintln!("error: unknown command `{}`\n\n{}", other, USAGE);
             Err(ExitCode::from(2))

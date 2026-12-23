@@ -974,6 +974,15 @@ proofs rely on C code to keep the Law of Exclusivity too:
 | `tyc run f.ty [--link hal.c] [--trace]` | build and run on the host; `--trace` echoes `trace()` records |
 | `tyc stack-check f.ty [--cc CC]` | compare the frame model with `CC -O2 -fstack-usage` |
 | `tyc explain E2002` | explain an error code |
+| `tyc lsp` | a server for the Language Server Protocol 3.17, on standard input and output |
+
+The language server checks the text in the editor, not the files on disk. A module
+is checked as a part of the programs that import it: their main files are looked for
+in the directories above it, up to the open folder. Besides the standard requests it
+answers `tachyon/emitC` and `tachyon/report`, with a `textDocument`, by the C code
+and by the stack and time reports as text, and `tachyon/main` by the `uri` of the
+main file. The `initializationOptions` are `target`, `cpuMhz` and `stackSize`, which
+mean the same as the options of `tyc check`.
 
 ## 11. Diagnostics
 

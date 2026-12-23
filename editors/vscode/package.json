@@ -1,0 +1,139 @@
+{
+  "name": "tachyon",
+  "displayName": "Tachyon",
+  "description": "Tachyon (.ty) for robotics and hard real-time systems: errors while you type, types and units on hover, stack and time bounds above each function.",
+  "version": "0.1.0",
+  "publisher": "KushalxYadav",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KushalxYadav/tachyon.git",
+    "directory": "editors/vscode"
+  },
+  "bugs": "https://github.com/KushalxYadav/tachyon/issues",
+  "icon": "images/icon.png",
+  "categories": ["Programming Languages", "Linters", "Snippets"],
+  "keywords": ["tachyon", "embedded", "robotics", "real-time", "units"],
+  "engines": { "vscode": "^1.85.0" },
+  "main": "./dist/extension.js",
+  "activationEvents": ["workspaceContains:**/*.ty"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In a folder that is not trusted, `tyc` is not started, so there are colours but no errors.",
+      "restrictedConfigurations": ["tachyon.path", "tachyon.runArguments"]
+    },
+    "virtualWorkspaces": {
+      "supported": "limited",
+      "description": "Only colours: the compiler needs files on disk."
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "tachyon",
+        "aliases": ["Tachyon"],
+        "extensions": [".ty"],
+        "configuration": "./language-configuration.json",
+        "icon": { "light": "./images/file.svg", "dark": "./images/file.svg" }
+      }
+    ],
+    "grammars": [
+      { "language": "tachyon", "scopeName": "source.tachyon", "path": "./syntaxes/tachyon.tmLanguage.json" },
+      {
+        "scopeName": "markdown.tachyon.codeblock",
+        "path": "./syntaxes/markdown.json",
+        "injectTo": ["text.html.markdown"],
+        "embeddedLanguages": { "meta.embedded.block.tachyon": "tachyon" }
+      }
+    ],
+    "commands": [
+      { "command": "tachyon.run", "title": "Run Program", "category": "Tachyon", "icon": "$(play)" },
+      { "command": "tachyon.report", "title": "Show Stack and Time Report", "category": "Tachyon" },
+      { "command": "tachyon.showC", "title": "Show Generated C", "category": "Tachyon" },
+      { "command": "tachyon.restart", "title": "Restart Language Server", "category": "Tachyon" }
+    ],
+    "menus": {
+      "editor/title/run": [{ "command": "tachyon.run", "when": "resourceLangId == tachyon", "group": "navigation" }],
+      "commandPalette": [
+        { "command": "tachyon.run", "when": "editorLangId == tachyon" },
+        { "command": "tachyon.report", "when": "editorLangId == tachyon" },
+        { "command": "tachyon.showC", "when": "editorLangId == tachyon" }
+      ]
+    },
+    "configuration": {
+      "title": "Tachyon",
+      "properties": {
+        "tachyon.path": {
+          "type": "string",
+          "default": "tyc",
+          "scope": "machine-overridable",
+          "markdownDescription": "The Tachyon compiler: a command, or the path of the file. `~` and `${workspaceFolder}` can be used."
+        },
+        "tachyon.target": {
+          "type": "string",
+          "enum": ["cortex-m", "host"],
+          "default": "cortex-m",
+          "description": "The processor whose stack and time are estimated."
+        },
+        "tachyon.cpuMhz": {
+          "type": ["number", "null"],
+          "default": null,
+          "exclusiveMinimum": 0,
+          "description": "The clock in MHz. With it, times are shown in µs and the deadlines of all tasks are proven."
+        },
+        "tachyon.stackSize": {
+          "type": ["integer", "null"],
+          "default": null,
+          "exclusiveMinimum": 0,
+          "description": "Bytes of stack that the whole program has. With it, the program is refused if it can need more."
+        },
+        "tachyon.runArguments": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": [],
+          "markdownDescription": "More arguments for `tyc run`, such as `--trace`. A C file with the same name as the program is linked too, unless `--link` is given here."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[tachyon]": { "editor.semanticHighlighting.enabled": true, "editor.tabSize": 4, "editor.insertSpaces": true }
+    },
+    "problemMatchers": [
+      {
+        "name": "tyc",
+        "owner": "tachyon",
+        "source": "tyc",
+        "fileLocation": ["autoDetect", "${workspaceFolder}"],
+        "pattern": [
+          { "regexp": "^(error|warning)\\[(E\\d{4})\\]: (.*)$", "severity": 1, "code": 2, "message": 3 },
+          { "regexp": "^\\s*--> (.*):(\\d+):(\\d+)$", "file": 1, "line": 2, "column": 3 }
+        ]
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "tachyon",
+        "required": ["command", "file"],
+        "properties": {
+          "command": { "type": "string", "enum": ["check", "build", "run"], "description": "What to do with the program." },
+          "file": { "type": "string", "description": "The main file." },
+          "args": { "type": "array", "items": { "type": "string" }, "description": "More arguments for `tyc`." }
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "build": "esbuild src/extension.js --bundle --platform=node --format=cjs --target=node18 --external:vscode --minify --outfile=dist/extension.js",
+    "test": "node --test test/*.test.js",
+    "package": "vsce package --no-dependencies --skip-license",
+    "vscode:prepublish": "npm run build"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "vscode-languageclient": "9.0.1",
+    "vscode-oniguruma": "2.0.1",
+    "vscode-textmate": "9.4.1"
+  }
+}

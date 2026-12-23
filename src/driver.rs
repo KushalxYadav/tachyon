@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::ast;
 use crate::diag::{Diagnostic, Diags, SourceMap};
 use crate::hir::{self, Target};
+use crate::index::Index;
 use crate::{bounds, check, concurrency, exclusive, fsm, lexer, parser, realtime, recursion, wcet};
 
 #[derive(Clone, Debug)]
@@ -64,13 +65,20 @@ pub enum Loader {
     Dir(PathBuf),
     /// In-memory files keyed by relative path (`a/b.ty`), for tests and tools.
     Map(HashMap<String, String>),
+    /// A directory of which some files are open in an editor, which has a newer
+    /// version of them.
+    Open(PathBuf, HashMap<PathBuf, String>),
 }
 
 impl Loader {
     fn load(&self, rel: &str) -> Result<(String, String), String> {
         match self {
             Loader::None => Err("imports are not available for an in-memory source".into()),
-            Loader::Dir(dir) => {
+            Loader::Open(dir, open) if open.contains_key(&dir.join(rel)) => {
+                let p = dir.join(rel);
+                Ok((p.display().to_string(), open[&p].clone()))
+            }
+            Loader::Dir(dir) | Loader::Open(dir, _) => {
                 let p = dir.join(rel);
                 std::fs::read_to_string(&p).map(|t| (p.display().to_string(), t)).map_err(|e| e.to_string())
             }
@@ -156,11 +164,34 @@ pub fn load_modules(name: &str, text: &str, loader: &Loader, diags: &mut Diags) 
 pub fn analyze_here(name: &str, text: &str, loader: &Loader, opts: &Options) -> Analysis {
     let mut diags = Diags::new();
     let (file, mods) = load_modules(name, text, loader, &mut diags);
+    verify(file, &mods, diags, opts, None).0
+}
+
+/// The same, with an index of the names in the program. What the parser can
+/// make sense of is indexed even if there are errors in the syntax.
+pub fn analyze_and_index(name: &str, text: &str, loader: &Loader, opts: &Options) -> (Analysis, Index) {
+    let mut diags = Diags::new();
+    let (file, mods) = load_modules(name, text, loader, &mut diags);
+    let index = Index::new(&mods);
+    let (a, index) = verify(file, &mods, diags, opts, Some(index));
+    let mut index = index.unwrap_or_default();
+    index.trim(&a.file);
+    (a, index)
+}
+
+fn verify(
+    file: SourceMap,
+    mods: &[check::Module],
+    mut diags: Diags,
+    opts: &Options,
+    index: Option<Index>,
+) -> (Analysis, Option<Index>) {
     if diags.has_errors() {
         diags.sort();
-        return Analysis { file, diags, program: None, rt: None, wcet: None };
+        let index = index.and_then(|ix| check::check_and_index(mods, &mut Diags::new(), Some(ix)).1);
+        return (Analysis { file, diags, program: None, rt: None, wcet: None }, index);
     }
-    let program = check::check_modules(&mods, &mut diags);
+    let (program, index) = check::check_and_index(mods, &mut diags, index);
     exclusive::verify(&program, &mut diags);
     bounds::verify(&program, &mut diags);
     let mut rt = None;
@@ -175,5 +206,5 @@ pub fn analyze_here(name: &str, text: &str, loader: &Loader, opts: &Options) -> 
     }
     diags.sort();
     let program = if diags.has_errors() { None } else { Some(program) };
-    Analysis { file, diags, program, rt, wcet }
+    (Analysis { file, diags, program, rt, wcet }, index)
 }

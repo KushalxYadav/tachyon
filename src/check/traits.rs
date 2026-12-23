@@ -10,7 +10,7 @@
 //! bound `Sensor<[U]>` is used for therefore settles `U`.
 
 use super::generics::{has_error, known_of, GArg, GKind, GParam, Generics, Known, Owner};
-use super::{suggest, Checker, TypeName};
+use super::{ide, suggest, Checker, TypeName};
 use crate::ast;
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
@@ -199,6 +199,9 @@ impl<'a> Checker<'a> {
             Some(m) => self.resolve_alias(m)?,
             None => self.cur,
         };
+        if ide::is_cursor(name) {
+            self.complete_bound(b.module.is_some().then_some(m), bound);
+        }
         let tr = match self.type_in(m, name) {
             Some(TypeName::Trait(tr)) => tr,
             found => {
@@ -280,6 +283,12 @@ impl<'a> Checker<'a> {
                 return None;
             }
         }
+        if ide::is_cursor(name) {
+            match imp.of {
+                Some(_) => self.complete_type(imp.module.is_some().then_some(m), name.span),
+                None => self.complete_bound(None, false),
+            }
+        }
         let built_in = imp.module.is_none() && super::RESERVED_TYPES.contains(&name.name.as_str());
         let tn = if built_in { None } else { self.type_in(m, name) };
         if imp.of.is_some() && (built_in || imp.unit.is_some()) || matches!(tn, Some(TypeName::Trait(_))) {
@@ -311,6 +320,7 @@ impl<'a> Checker<'a> {
                 if !self.impl_params_match(g, imp) {
                     return None;
                 }
+                self.note_impl_params(g, imp);
                 if m != self.cur {
                     let params = self.g.structs[g].params.clone();
                     self.param_names_free(&params, Some(name.span));
@@ -393,6 +403,7 @@ impl<'a> Checker<'a> {
                     self.err(d);
                     continue;
                 };
+                self.note_implements(f.name.span, self.g.fns[gf].sig.name_span);
                 if self.g.impls[k].fns.contains_key(name) {
                     let msg = format!("`{}::{}` is defined more than once", decl.target.name, name);
                     self.err(Diagnostic::error("E1002", f.name.span, msg));
@@ -666,7 +677,10 @@ impl<'a> Checker<'a> {
                 self.check_visible(m, false, "trait", &id);
                 Found::Wrong
             }
-            ([(_, gf)], _) => Found::Fn(*gf),
+            ([(_, gf)], _) => {
+                self.note_trait_fn(name, *gf, t);
+                Found::Fn(*gf)
+            }
             _ => {
                 let names: Vec<String> = seen.iter().map(|(tr, _)| self.g.traits[*tr].decl.name.name.clone()).collect();
                 let list = names.iter().map(|n| format!("`{}`", n)).collect::<Vec<_>>().join(" and ");

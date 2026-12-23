@@ -1,6 +1,6 @@
 //! Patterns and exhaustiveness checking.
 
-use super::{suggest, Checker};
+use super::{ide, suggest, Checker};
 use crate::ast;
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
@@ -19,6 +19,9 @@ impl<'a> Checker<'a> {
             ast::PatKind::Wild => Pat::Wild,
             ast::PatKind::Ident(id) => {
                 let n = id.name.as_str();
+                if ide::is_cursor(id) {
+                    self.complete_pattern(ty);
+                }
                 if n == "None" {
                     return match ty {
                         Type::Option(_) => Pat::None,
@@ -28,11 +31,13 @@ impl<'a> Checker<'a> {
                 match ty {
                     Type::Enum(i) => {
                         if let Some(v) = self.p.enums[*i].variants.iter().position(|x| x == n) {
+                            self.note_member(id, self.p.enums[*i].span, None);
                             return Pat::Enum(v);
                         }
                     }
                     Type::Fsm(i) => {
                         if let Some(s) = self.p.fsms[*i].state_index(n) {
+                            self.note_member(id, self.p.fsms[*i].span, None);
                             return Pat::Fsm(s);
                         }
                     }
@@ -57,6 +62,7 @@ impl<'a> Checker<'a> {
                     }
                     return Pat::Wild;
                 }
+                self.note_variable(id, ty, false, LocalKind::PatBind, true);
                 let id = self.declare(n, ty.clone(), false, LocalKind::PatBind, p.span);
                 Pat::Bind(id)
             }
@@ -66,8 +72,14 @@ impl<'a> Checker<'a> {
                     return self.pat_mismatch(p.span, &shown, ty);
                 }
                 let prefix = &segs[..segs.len() - 1];
+                if ide::is_cursor(&segs[segs.len() - 1]) {
+                    self.complete_path(prefix, true);
+                }
                 let resolved = match self.type_prefix(prefix) {
-                    Some((t, used)) if used == prefix.len() => Some(t.to_type()),
+                    Some((t, used)) if used == prefix.len() => {
+                        self.note_member(&segs[used], self.span_of(t), None);
+                        Some(t.to_type())
+                    }
                     _ => None,
                 };
                 let tn = &prefix.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
