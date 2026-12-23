@@ -9,6 +9,7 @@ use crate::diag::Diags;
 use crate::driver::{analyze_and_index, with_stack, Analysis, Loader, Options};
 use crate::index::{Index, Kind};
 use crate::lexer::{self, Tok};
+use crate::package::{self, Mode, Packages};
 
 /// Directories hold programs, not archives: do not read more than this.
 const MAX_FILES: usize = 400;
@@ -53,7 +54,9 @@ pub struct Project {
     /// Files open in the editor, with their text.
     open: HashMap<PathBuf, (u64, String)>,
     changes: u64,
-    imports: HashMap<PathBuf, (Stamp, Vec<PathBuf>)>,
+    imports: HashMap<PathBuf, (Stamp, Vec<Vec<String>>)>,
+    /// By the directory of the manifest, with the files that they depend on.
+    packages: HashMap<PathBuf, (Vec<(PathBuf, Stamp)>, Packages)>,
     checked: HashMap<PathBuf, Checked>,
 }
 
@@ -94,8 +97,24 @@ impl Project {
         }
     }
 
-    /// What a file imports, relative to the directory of the main file.
-    fn imports(&mut self, path: &Path) -> Vec<PathBuf> {
+    /// The packages of the program with this main file.
+    pub fn packages(&mut self, main: &Path) -> Packages {
+        let Some(dir) = package::find(main).filter(|_| main.is_absolute()) else {
+            return Packages::single(main.parent().unwrap_or(Path::new("")).to_path_buf());
+        };
+        if let Some((files, p)) = self.packages.get(&dir) {
+            if files.iter().all(|(f, s)| self.stamp(f) == *s) {
+                return p.clone();
+            }
+        }
+        let p = package::load(&dir, Mode::Look);
+        let files = p.files.iter().map(|f| (f.clone(), self.stamp(f))).collect();
+        self.packages.insert(dir, (files, p.clone()));
+        p
+    }
+
+    /// The paths that a file imports.
+    fn imports(&mut self, path: &Path) -> Vec<Vec<String>> {
         let stamp = self.stamp(path);
         if let Some((s, found)) = self.imports.get(path) {
             if *s == stamp {
@@ -109,14 +128,17 @@ impl Project {
 
     /// Every file that a program with this main file consists of.
     fn program(&mut self, main: &Path) -> Vec<PathBuf> {
-        let dir = main.parent().unwrap_or(Path::new("")).to_path_buf();
+        let packages = self.packages(main);
         let mut out = vec![main.to_path_buf()];
+        let mut owner = vec![0];
         let mut i = 0;
         while i < out.len() && out.len() < MAX_FILES {
-            for rel in self.imports(&out[i].clone()) {
-                let p = dir.join(rel);
+            for path in self.imports(&out[i].clone()) {
+                let place = packages.locate(owner[i], &path.iter().map(String::as_str).collect::<Vec<_>>());
+                let p = packages.file(&place);
                 if !out.contains(&p) {
                     out.push(p);
+                    owner.push(place.package);
                 }
             }
             i += 1;
@@ -135,6 +157,8 @@ impl Project {
     /// The main files of the programs that `path` is a part of; itself if no
     /// other file imports it.
     pub fn roots(&mut self, path: &Path) -> Vec<PathBuf> {
+        let known = self.checked.iter().filter(|(m, c)| *m != path && c.files.iter().any(|(f, _)| f == path));
+        let mut known: Vec<PathBuf> = known.map(|(m, _)| m.clone()).collect();
         let folder = self.folders.iter().filter(|f| path.starts_with(f)).max_by_key(|f| f.as_os_str().len()).cloned();
         let mut dirs: Vec<PathBuf> = Vec::new();
         for d in path.ancestors().skip(1) {
@@ -163,6 +187,11 @@ impl Project {
                 }
             }
         }
+        if out.is_empty() && folder.is_none() {
+            // a file of a downloaded package belongs to the program that led here
+            known.sort();
+            out = known;
+        }
         out.truncate(MAX_ROOTS);
         if out.is_empty() {
             out.push(path.to_path_buf());
@@ -170,7 +199,7 @@ impl Project {
         out
     }
 
-    fn analyze(&self, main: &Path, changed: Option<(&Path, &str)>) -> Option<(Analysis, Index)> {
+    fn analyze(&self, main: &Path, packages: Packages, changed: Option<(&Path, &str)>) -> Option<(Analysis, Index)> {
         let mut open: HashMap<PathBuf, String> = self.open.iter().map(|(p, (_, t))| (p.clone(), t.clone())).collect();
         if let Some((p, t)) = changed {
             open.insert(p.to_path_buf(), t.to_string());
@@ -179,19 +208,19 @@ impl Project {
             Some(t) => t.clone(),
             None => std::fs::read_to_string(main).ok()?,
         };
-        let dir = main.parent().unwrap_or(Path::new("")).to_path_buf();
         let (name, opts) = (main.display().to_string(), self.options.clone());
         // an editor should survive what the compiler does not
-        let job = move || with_stack(move || analyze_and_index(&name, &text, &Loader::Open(dir, open), &opts));
+        let job = move || with_stack(move || analyze_and_index(&name, &text, &Loader::Packages(packages, open), &opts));
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok()
     }
 
     /// The program with this main file, checked in its present state.
     pub fn check(&mut self, main: &Path) -> Option<&Checked> {
-        let files: Vec<(PathBuf, Stamp)> =
-            self.program(main).into_iter().map(|p| (p.clone(), self.stamp(&p))).collect();
+        let packages = self.packages(main);
+        let program = self.program(main).into_iter().chain(packages.files.iter().cloned());
+        let files: Vec<(PathBuf, Stamp)> = program.map(|p| (p.clone(), self.stamp(&p))).collect();
         if self.checked.get(main).is_none_or(|c| c.files != files) {
-            let Some((analysis, index)) = self.analyze(main, None) else {
+            let Some((analysis, index)) = self.analyze(main, packages, None) else {
                 self.checked.remove(main);
                 return None;
             };
@@ -201,15 +230,17 @@ impl Project {
     }
 
     /// The same as if `path` had another text.
-    pub fn check_with(&self, main: &Path, path: &Path, text: &str) -> Option<(Analysis, Index)> {
-        self.analyze(main, Some((path, text)))
+    pub fn check_with(&mut self, main: &Path, path: &Path, text: &str) -> Option<(Analysis, Index)> {
+        let packages = self.packages(main);
+        self.analyze(main, packages, Some((path, text)))
     }
 
     /// The same with several files changed.
     pub fn check_changed(&self, main: &Path, texts: &HashMap<PathBuf, String>) -> Option<(Analysis, Index)> {
         let mut other = Project { options: self.options.clone(), open: self.open.clone(), ..Project::default() };
         other.open.extend(texts.iter().map(|(p, t)| (p.clone(), (0, t.clone()))));
-        other.analyze(main, None)
+        let packages = other.packages(main);
+        other.analyze(main, packages, None)
     }
 
     /// Forget the options and results; the files stay open.
@@ -224,26 +255,25 @@ impl Project {
     }
 }
 
-/// The files that the imports in `text` name, whether it can be parsed or not.
-fn imports_in(text: &str) -> Vec<PathBuf> {
+/// The paths of the imports in `text`, whether it can be parsed or not.
+fn imports_in(text: &str) -> Vec<Vec<String>> {
     let toks = lexer::lex(text, &mut Diags::new());
     let mut out = Vec::new();
     let mut i = 0;
     while i < toks.len() {
         if toks[i].tok == Tok::Import {
-            let mut path = PathBuf::new();
+            let mut path = Vec::new();
             while let Some(Tok::Ident(name)) = toks.get(i + 1).map(|t| &t.tok) {
-                path.push(name);
+                path.push(name.clone());
                 i += 2;
                 if toks.get(i).map(|t| &t.tok) != Some(&Tok::ColonColon) {
                     break;
                 }
             }
-            if path.as_os_str().is_empty() {
+            if path.is_empty() {
                 i += 1;
                 continue;
             }
-            path.set_extension("ty");
             out.push(path);
         } else {
             i += 1;
@@ -258,9 +288,9 @@ mod tests {
 
     #[test]
     fn imports_of_unfinished_files() {
-        let find = |t: &str| imports_in(t).iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" ");
-        assert_eq!(find("import a::b as c; import d; fn f( { import e::f;"), "a/b.ty d.ty e/f.ty");
-        assert_eq!(find("import ; import a:: import b"), "a.ty b.ty");
+        let find = |t: &str| imports_in(t).iter().map(|p| p.join("/")).collect::<Vec<_>>().join(" ");
+        assert_eq!(find("import a::b as c; import d; fn f( { import e::f;"), "a/b d e/f");
+        assert_eq!(find("import ; import a:: import b"), "a b");
         assert_eq!(find("import"), "");
         assert_eq!(find("// import a;\n"), "");
     }

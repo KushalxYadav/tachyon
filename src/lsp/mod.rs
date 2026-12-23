@@ -455,6 +455,19 @@ impl Server {
         }
         let mut out = Vec::new();
         for main in &mains {
+            if let Some(p) = self.project.packages(main).problem {
+                let at = |c: usize| obj([("line", p.line.saturating_sub(1).into()), ("character", c.into())]);
+                let d = obj([
+                    ("range", obj([("start", at(0)), ("end", at(999))])),
+                    ("severity", 1.into()),
+                    ("source", "tachyon".into()),
+                    ("message", p.text.into()),
+                ]);
+                let list = now.entry(p.file).or_default();
+                if !list.contains(&d) {
+                    list.push(d);
+                }
+            }
             let Some(c) = self.project.check(main) else {
                 let text = format!("the compiler failed on `{}`; please report this", main.display());
                 out.push(notification("window/logMessage", obj([("type", 1.into()), ("message", text.into())])));
