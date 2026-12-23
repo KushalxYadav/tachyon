@@ -305,6 +305,31 @@ Diagnostics point into whichever file holds the problem, reports use
 qualified names (`control::pid::PidController::compute_vertical_accel`), and
 the C output names it `ty_control__pid__PidController__compute_vertical_accel`.
 
+### Packages
+
+A project can use code of others, from a git repository or a directory:
+
+```bash
+tyc new drone
+```
+
+```bash
+cd drone && tyc add https://github.com/someone/filters
+```
+
+This finds the latest release (a tag such as `v1.2.0`), and writes it into
+`tachyon.toml` and its commit into `tachyon.lock`, so that everybody builds the same:
+
+```toml
+[dependencies]
+filters = { git = "https://github.com/someone/filters", version = "1.2.0" }
+```
+
+`import filters::lowpass;` then works like a module of your own, and all proofs go
+through it. `tyc run` needs no file here, and no network once the packages are
+there. A library is a directory with `tachyon.toml` (`tyc new filters --lib`); to
+publish it, push it with a tag. See SPEC §2.6.
+
 ## Generics
 
 One filter, `max` or PID controller serves every number type and unit. Types,
@@ -427,6 +452,7 @@ definition whose types differ from the declaration in Tachyon (SPEC §8).
 | `tyc run f.ty [--link hal.c] [--trace]` | build and run on the host |
 | `tyc stack-check f.ty [--cc CC]` | compare the frame model with `CC -fstack-usage` |
 | `tyc explain E4101` | explain an error code ([index](docs/ERRORS.md)) |
+| `tyc new dir`, `add`, `remove`, `update`, `fetch`, `tree` | [packages](#packages) |
 | `tyc lsp` | a language server for editors |
 
 ## Editor
@@ -475,6 +501,7 @@ source ─▶ lexer ─▶ parser ─▶ AST ─▶ checker ─▶ typed HIR ─
 | `src/codegen.rs` | C11 emission: monomorphised containers, defined-semantics integer helpers, ordered evaluation |
 | `src/diag.rs`, `src/errors.rs` | rustc-style diagnostics and the stable error catalog |
 | `src/index.rs`, `src/check/ide.rs` | what every name stands for, recorded while checking |
+| `src/package/` | `tachyon.toml`, the choice of releases, and fetching with `git` |
 | `src/lsp/` | the language server: JSON, which files form a program, answers to an editor |
 | `editors/vscode/` | the VS Code extension: colours, commands, and a client of the server |
 
@@ -551,6 +578,9 @@ cargo test
   `qemu-system-arm`, and is skipped without them.
 * **Stack model check**: every example and run test is compiled with
   `-fstack-usage` (GCC, and Clang when present); the model must dominate.
+* **Packages** (`tests/packages.rs`): in random dependency graphs everybody must get a
+  release that is enough, whatever the order. Git repositories made for the test are
+  added, updated, locked, moved and taken away. `PACKAGES_CASES=N`.
 * **Language server** (`tests/lsp.rs`): every name in every program must be known.
   Renamed programs must give the same C code but for names, a name that is taken
   out must be suggested in its place, and whatever is typed gets an answer that
@@ -573,8 +603,9 @@ toolchain. Known limits, by design or not yet done:
 * Enums and state machines cannot be generic (SPEC §2.4). Only structs, enums and
   state machines can implement a trait, not numbers or containers; a trait cannot
   require another one, and there is no dynamic dispatch, so no list of different
-  sensors (SPEC §2.5). There are no closures. Modules are files imported by path
-  (SPEC §2.2), with no package manager or separate compilation.
+  sensors (SPEC §2.5). There are no closures. Packages come
+  from git repositories or directories (SPEC §2.6). There is no separate compilation, and no
+  central list of packages to search.
 * Shared state is `static mut` with interrupt masking as the only lock, on a
   single core (SPEC §7.2). Hardware access is via `extern "C"`.
 * Execution time is estimated with an abstract per-target cycle model (no

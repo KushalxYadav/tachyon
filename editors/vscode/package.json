@@ -2,7 +2,7 @@
   "name": "tachyon",
   "displayName": "Tachyon",
   "description": "Tachyon (.ty) for robotics and hard real-time systems: errors while you type, types and units on hover, stack and time bounds above each function.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "KushalxYadav",
   "license": "MIT OR Apache-2.0",
   "repository": {

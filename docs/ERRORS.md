@@ -61,7 +61,7 @@ Identifiers containing `__` are reserved for the compiler's C name mangling, and
 
 ### E1009 — unresolved module
 
-An `import` names a module whose file does not exist (`import a::b;` loads `a/b.ty` relative to the root file's directory), or a path uses a module name that was not imported in this file.
+An `import` names a module whose file does not exist (`import a::b;` loads `a/b.ty` relative to the root file's directory, or to that of `tachyon.toml`; if `a` is a package, `b.ty` in that package), or a path uses a module name that was not imported in this file.
 
 ### E1010 — private item
 

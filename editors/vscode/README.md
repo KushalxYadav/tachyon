@@ -44,7 +44,7 @@ cd editors/vscode && npm ci && npm run package
 ```
 
 ```bash
-code --install-extension tachyon-0.1.0.vsix
+code --install-extension tachyon-0.1.1.vsix
 ```
 
 A built `.vsix` is also attached to each run of the
