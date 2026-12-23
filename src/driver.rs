@@ -7,6 +7,7 @@ use crate::ast;
 use crate::diag::{Diagnostic, Diags, SourceMap};
 use crate::hir::{self, Target};
 use crate::index::Index;
+use crate::package::{self, Mode, Packages, Place};
 use crate::{bounds, check, concurrency, exclusive, fsm, lexer, parser, realtime, recursion, wcet};
 
 #[derive(Clone, Debug)]
@@ -68,23 +69,42 @@ pub enum Loader {
     /// A directory of which some files are open in an editor, which has a newer
     /// version of them.
     Open(PathBuf, HashMap<PathBuf, String>),
+    /// The same for a program with packages.
+    Packages(Packages, HashMap<PathBuf, String>),
 }
 
 impl Loader {
-    fn load(&self, rel: &str) -> Result<(String, String), String> {
+    fn packages(&self) -> Packages {
         match self {
-            Loader::None => Err("imports are not available for an in-memory source".into()),
-            Loader::Open(dir, open) if open.contains_key(&dir.join(rel)) => {
-                let p = dir.join(rel);
-                Ok((p.display().to_string(), open[&p].clone()))
-            }
-            Loader::Dir(dir) | Loader::Open(dir, _) => {
-                let p = dir.join(rel);
-                std::fs::read_to_string(&p).map(|t| (p.display().to_string(), t)).map_err(|e| e.to_string())
-            }
-            Loader::Map(m) => m.get(rel).map(|t| (rel.to_string(), t.clone())).ok_or_else(|| "not found".to_string()),
+            Loader::None | Loader::Map(_) => Packages::single(PathBuf::new()),
+            Loader::Dir(dir) | Loader::Open(dir, _) => Packages::single(dir.clone()),
+            Loader::Packages(p, _) => p.clone(),
         }
     }
+
+    fn load(&self, packages: &Packages, at: &Place) -> Result<(String, String), String> {
+        let read = |open: Option<&HashMap<PathBuf, String>>| {
+            let p = packages.file(at);
+            let text = match open.and_then(|o| o.get(&p)) {
+                Some(t) => Ok(t.clone()),
+                None => std::fs::read_to_string(&p).map_err(|e| e.to_string()),
+            };
+            text.map(|t| (p.display().to_string(), t))
+        };
+        match self {
+            Loader::None => Err("imports are not available for an in-memory source".into()),
+            Loader::Dir(_) => read(None),
+            Loader::Open(_, open) | Loader::Packages(_, open) => read(Some(open)),
+            Loader::Map(m) => {
+                let rel = slashes(&at.rel);
+                m.get(&rel).map(|t| (rel, t.clone())).ok_or_else(|| "not found".to_string())
+            }
+        }
+    }
+}
+
+fn slashes(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
 }
 
 /// Lex, parse, type-check and verify a single in-memory source `text`.
@@ -92,11 +112,27 @@ pub fn analyze(name: &str, text: &str, opts: &Options) -> Analysis {
     analyze_with(name, text, Loader::None, opts)
 }
 
-/// Analyze the program rooted at `path`; imports resolve relative to its directory.
+/// Analyze the program rooted at `path`; imports resolve relative to its
+/// directory, or to that of its `tachyon.toml`. The network is not used.
 pub fn analyze_path(path: &Path, opts: &Options) -> Result<Analysis, String> {
+    analyze_package(path, package::for_file(path, Mode::Look), opts)
+}
+
+/// Analyze the program rooted at `path`, which has these packages.
+pub fn analyze_package(path: &Path, mut packages: Packages, opts: &Options) -> Result<Analysis, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read `{}`: {}", path.display(), e))?;
-    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    Ok(analyze_with(&path.display().to_string(), &text, Loader::Dir(dir), opts))
+    if let Some(p) = &packages.problem {
+        return Err(p.to_string());
+    }
+    // names in messages are relative to where the user is
+    if let Ok(here) = std::env::current_dir() {
+        for p in &mut packages.list {
+            if let Ok(short) = p.dir.strip_prefix(&here) {
+                p.dir = short.to_path_buf();
+            }
+        }
+    }
+    Ok(analyze_with(&path.display().to_string(), &text, Loader::Packages(packages, HashMap::new()), opts))
 }
 
 /// Analyze `text` as the root module, loading imports through `loader`.
@@ -118,6 +154,9 @@ pub fn load_modules(name: &str, text: &str, loader: &Loader, diags: &mut Diags) 
     let mut map = SourceMap::new(name);
     let root = parse_file(&mut map, name, text, diags);
     let mut mods = vec![check::Module { name: String::new(), ast: root, imports: Vec::new() }];
+    let packages = loader.packages();
+    // the package of each module
+    let mut owner = vec![0];
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut i = 0;
     while i < mods.len() {
@@ -128,28 +167,36 @@ pub fn load_modules(name: &str, text: &str, loader: &Loader, diags: &mut Diags) 
             .filter_map(|it| if let ast::Item::Import(d) = it { Some(d.clone()) } else { None })
             .collect();
         for imp in imports {
-            let key = imp.path.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::");
-            let target = match index.get(&key) {
+            let path: Vec<&str> = imp.path.iter().map(|s| s.name.as_str()).collect();
+            let place = packages.locate(owner[i], &path);
+            let target = match index.get(&place.name) {
                 Some(&t) => Some(t),
-                None => {
-                    let rel = format!("{}.ty", imp.path.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("/"));
-                    match loader.load(&rel) {
-                        Ok((display, src)) => {
-                            let ast = parse_file(&mut map, &display, &src, diags);
-                            let t = mods.len();
-                            mods.push(check::Module { name: key.clone(), ast, imports: Vec::new() });
-                            index.insert(key.clone(), t);
-                            Some(t)
-                        }
-                        Err(why) => {
-                            diags.push(
-                                Diagnostic::error("E1009", imp.span, format!("cannot find module `{}`", key))
-                                    .note(format!("looked for `{}` relative to the root file ({})", rel, why)),
-                            );
-                            None
-                        }
+                None => match loader.load(&packages, &place) {
+                    Ok((display, src)) => {
+                        let ast = parse_file(&mut map, &display, &src, diags);
+                        let t = mods.len();
+                        mods.push(check::Module { name: place.name.clone(), ast, imports: Vec::new() });
+                        owner.push(place.package);
+                        index.insert(place.name.clone(), t);
+                        Some(t)
                     }
-                }
+                    Err(why) => {
+                        let rel = slashes(&place.rel);
+                        let base = match (place.package, packages.files.is_empty()) {
+                            (0, true) => "relative to the root file".to_string(),
+                            (0, false) => format!("next to `{}`", package::manifest::MANIFEST),
+                            (p, _) => format!("in package `{}`", packages.list[p].name),
+                        };
+                        let msg = format!("cannot find module `{}`", path.join("::"));
+                        let mut d = Diagnostic::error("E1009", imp.span, msg)
+                            .note(format!("looked for `{}` {} ({})", rel, base, why));
+                        if let Some(p) = &packages.problem {
+                            d = d.note(format!("the packages of this program are not known: {}", p));
+                        }
+                        diags.push(d);
+                        None
+                    }
+                },
             };
             if let Some(t) = target {
                 mods[i].imports.push((imp.local_name().clone(), t));

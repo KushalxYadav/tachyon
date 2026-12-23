@@ -58,8 +58,9 @@ catalog! {
          `main`, or have the name of a C keyword.",
     "E1009" => "unresolved module":
         "An `import` names a module whose file does not exist (`import a::b;` loads `a/b.ty`\n\
-         relative to the root file's directory), or a path uses a module name that was not\n\
-         imported in this file.",
+         relative to the root file's directory, or to that of `tachyon.toml`; if `a` is a\n\
+         package, `b.ty` in that package), or a path uses a module name that was not imported\n\
+         in this file.",
     "E1010" => "private item":
         "An item of another module is used but not declared `pub` there. Items are private to\n\
          their module unless marked `pub`.",

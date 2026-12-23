@@ -211,7 +211,7 @@ async function open(kind, uri) {
 /** @param {vscode.ExtensionContext} context */
 async function activate(context) {
   log = vscode.window.createOutputChannel("Tachyon", { log: true });
-  watcher = vscode.workspace.createFileSystemWatcher("**/*.ty");
+  watcher = vscode.workspace.createFileSystemWatcher("**/{*.ty,tachyon.toml,tachyon.lock}");
   status = vscode.window.createStatusBarItem("tachyon", vscode.StatusBarAlignment.Right, 50);
   status.name = "Tachyon";
   status.command = "tachyon.restart";

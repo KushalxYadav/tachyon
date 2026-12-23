@@ -905,8 +905,17 @@ fn entry(a: &Analysis, ix: &Index, c: Candidate, called: bool) -> Entry {
 /// Modules that can be imported after `path`.
 fn modules(p: &mut Project, file: &Path, path: &[String]) -> Vec<Entry> {
     let main = p.roots(file).into_iter().next().unwrap_or(file.to_path_buf());
-    let dir = main.parent().unwrap_or(Path::new("")).join(path.iter().collect::<PathBuf>());
+    let packages = p.packages(&main);
+    let own = packages.list.iter().position(|p| file.starts_with(&p.dir) && !p.name.is_empty()).unwrap_or(0);
     let mut out = Vec::new();
+    let dir = match path.first().and_then(|n| packages.list[own].deps.get(n)) {
+        Some(&d) => packages.list[d].dir.join(path[1..].iter().collect::<PathBuf>()),
+        None => packages.list[own].dir.join(path.iter().collect::<PathBuf>()),
+    };
+    for (name, &d) in packages.list[own].deps.iter().filter(|_| path.is_empty()) {
+        let detail = format!("package, {}", packages.list[d].origin);
+        out.push(Entry { label: name.clone(), kind: 9, detail, docs: String::new(), snippet: None, rank: 0 });
+    }
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let at = e.path();
         let is_dir = at.is_dir();

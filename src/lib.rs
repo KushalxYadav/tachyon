@@ -22,6 +22,7 @@ pub mod index;
 pub mod lexer;
 pub mod lsp;
 pub mod order;
+pub mod package;
 pub mod parser;
 pub mod realtime;
 pub mod recursion;

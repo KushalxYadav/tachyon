@@ -79,7 +79,8 @@ fn step(mut s: v::Vehicle) -> f32[m/s^2] {
 }
 ```
 
-* `import a::b::c;` loads `a/b/c.ty` **relative to the root file's
+* In a package (§2.6), paths start at its `tachyon.toml`. Otherwise
+  `import a::b::c;` loads `a/b/c.ty` **relative to the root file's
   directory**, whichever module contains the import. A missing file is
   `E1009`. Each module is loaded once, so import cycles are allowed.
 * An import binds a local module name: the last path segment, or the name
@@ -322,6 +323,68 @@ stands. States follow the clauses of the function that is called.
 
 In C, and in reports, a function is named after the type, `Lidar::read`; if the
 type has another function of that name, the trait is added: `Lidar::Sensor::read`.
+
+### 2.6 Packages
+
+A directory with a `tachyon.toml` is a package. It can use modules of others:
+
+```toml
+[package]
+name = "drone"
+version = "0.3.0"                 # optional; a release is a tag in git
+c = ["hal/imu.c"]                 # C code for its `extern "C"` functions
+
+[dependencies]
+filters = { git = "https://github.com/someone/filters", version = "1.2.0" }
+motors  = { git = "https://github.com/someone/motors", rev = "<commit, 40 digits>" }
+control = { path = "../control" }
+```
+
+```tachyon
+import filters;                  // lib.ty of the package
+import filters::dsp::lowpass;    // dsp/lowpass.ty of the package
+import flight::mode;             // flight/mode.ty of this one
+```
+
+* A name is one that `import` can use: letters, digits and `_`. The name of a
+  dependency is the one in its own manifest.
+* Imports are relative to the directory of the nearest `tachyon.toml` at or above
+  the main file, not to the main file. In a package, they mean its own modules and
+  its own dependencies: one that only another package asks for cannot be imported.
+* Only `pub` items can be used, as between modules. Everything is checked together,
+  so units, stack, time and states are proven through packages too. In messages and
+  in C, a module has the name of its package in front: `filters::dsp::lowpass::f`.
+* C files of all packages are compiled by `tyc build` and `tyc run`.
+
+**Which release.** `version = "1.2.0"` means the tag `v1.2.0` (or `1.2.0`) or a later
+compatible one: the first number that is not 0 is the same. A program has each
+package once, in the latest release that anybody asks for: the program, a package,
+or any release that is asked for on the way. A newer one that nobody asks for is not
+used, so nothing changes by itself. Incompatible releases, or one name from two
+places, are an error. What the program itself writes for a name decides where that
+package comes from, for all others as well; with `path` or `rev` it is used whatever
+others ask for.
+
+**`tachyon.lock`** has the commits. `tyc` writes it, and it belongs into version
+control with the program. A tag that is moved later has no effect. With `--locked`,
+which is meant for CI, a lock file that does not fit is an error instead of being
+updated.
+
+Packages are downloaded with `git`, once for each commit, to `~/.tachyon` (or
+`$TACHYON_HOME`). Afterwards the network is not needed. Nothing in a package runs
+while it is downloaded or checked. Its C code does run in the program, and is not
+verified. A downloaded package cannot use paths outside of its repository.
+
+| Command | |
+|---|---|
+| `tyc new dir [--lib]` | make a package with a program, or a library |
+| `tyc add address [--version V]` | add the latest release of a git repository, or this one |
+| `tyc add address --rev R` | add a commit, or what a branch or tag is now |
+| `tyc add dir` | add a directory |
+| `tyc remove name` | |
+| `tyc update [name]` | raise releases in `tachyon.toml` to the latest compatible ones |
+| `tyc fetch` | download everything and write the lock file; `check`, `build` and `run` do so too |
+| `tyc tree` | show which package needs which |
 
 ## 3. Types and physical units
 
@@ -974,6 +1037,7 @@ proofs rely on C code to keep the Law of Exclusivity too:
 | `tyc run f.ty [--link hal.c] [--trace]` | build and run on the host; `--trace` echoes `trace()` records |
 | `tyc stack-check f.ty [--cc CC]` | compare the frame model with `CC -O2 -fstack-usage` |
 | `tyc explain E2002` | explain an error code |
+| `tyc new`, `add`, `remove`, `update`, `fetch`, `tree` | packages, §2.6 |
 | `tyc lsp` | a server for the Language Server Protocol 3.17, on standard input and output |
 
 The language server checks the text in the editor, not the files on disk. A module

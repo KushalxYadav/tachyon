@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use tachyon::codegen::{self, CodegenOptions};
-use tachyon::driver::{analyze_path, Analysis, Options};
+use tachyon::driver::{analyze_package, Analysis, Options};
 use tachyon::hir::Target;
+use tachyon::package::{self, commands, Mode};
 
 const USAGE: &str = "\
 tyc — the Tachyon compiler
@@ -21,6 +22,18 @@ USAGE:
                      -fstack-usage report for the generated code
     tyc parse  <file.ty>
     tyc explain <CODE>
+
+    tyc new    <dir> [--lib]        make a program, or a library
+    tyc add    <dir | git address> [--version V | --rev COMMIT]
+    tyc remove <package>
+    tyc update [package]            use the latest compatible releases
+    tyc fetch                       download all packages
+    tyc tree                        show which package needs which
+
+    In a directory with `tachyon.toml`, `check`, `emit-c`, `build` and `run` can go
+    without a file: it is `main.ty`. `--offline` keeps them and `fetch` and `tree`
+    off the network; `--locked` refuses to change `tachyon.lock`.
+
     tyc lsp          a language server for editors, on standard input and output
     tyc --version
 
@@ -40,6 +53,12 @@ struct Args {
     cpu_mhz: Option<f64>,
     stack_size: Option<u64>,
     trace: bool,
+    lib: bool,
+    version: Option<String>,
+    rev: Option<String>,
+    mode: Mode,
+    /// C files of the packages.
+    sources: Vec<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -59,6 +78,11 @@ fn parse_args() -> Result<Args, String> {
         cpu_mhz: None,
         stack_size: None,
         trace: false,
+        lib: false,
+        version: None,
+        rev: None,
+        mode: Mode::Online,
+        sources: Vec::new(),
     };
     while let Some(x) = it.next() {
         let mut val = |name: &str| it.next().ok_or_else(|| format!("error: `{}` expects a value", name));
@@ -93,6 +117,16 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--trace" => a.trace = true,
+            "--lib" if a.cmd == "new" => a.lib = true,
+            "--version" if a.cmd == "add" => a.version = Some(val("--version")?),
+            "--rev" if a.cmd == "add" => a.rev = Some(val("--rev")?),
+            "--offline" | "--locked" if !["new", "add", "remove", "update"].contains(&a.cmd.as_str()) => {
+                let mode = if x == "--offline" { Mode::Offline } else { Mode::Locked };
+                if a.mode != Mode::Online && a.mode != mode {
+                    return Err("error: `--offline` and `--locked` do not go together".into());
+                }
+                a.mode = mode;
+            }
             // the only way, but editors like to say so
             "--stdio" if a.cmd == "lsp" => {}
             s if s.starts_with('-') && a.cmd != "explain" => {
@@ -112,13 +146,19 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
-fn load(a: &Args) -> Result<Analysis, ExitCode> {
-    let Some(file) = &a.file else {
-        eprintln!("{}", USAGE);
-        return Err(ExitCode::from(2));
+fn load(a: &mut Args) -> Result<Analysis, ExitCode> {
+    let file = match &a.file {
+        Some(f) => PathBuf::from(f),
+        None => commands::main_file(a.cmd == "check").map_err(|e| {
+            eprintln!("error: no file is given, and {}\n\n{}", e, USAGE);
+            ExitCode::from(2)
+        })?,
     };
-    let an = match analyze_path(
-        Path::new(file),
+    let packages = package::for_file(&file, a.mode);
+    a.sources = packages.list.iter().flat_map(|p| p.c.clone()).collect();
+    let an = match analyze_package(
+        &file,
+        packages,
         &Options { target: a.target, cpu_mhz: a.cpu_mhz, stack_size: a.stack_size },
     ) {
         Ok(an) => an,
@@ -150,8 +190,12 @@ pub const STRICT_CFLAGS: &[&str] = &[
 fn compile_c(a: &Args, c_path: &Path, exe: &Path, extra: &[&str]) -> Result<(), ExitCode> {
     let mut cmd = Command::new(&a.cc);
     cmd.args(STRICT_CFLAGS).args(extra).args(&a.cflags).arg(c_path);
-    for l in &a.links {
-        cmd.arg(l);
+    // a file can be given and belong to a package as well
+    let mut seen = std::collections::HashSet::new();
+    for l in a.links.iter().map(PathBuf::from).chain(a.sources.iter().cloned()) {
+        if seen.insert(std::fs::canonicalize(&l).unwrap_or(l.clone())) {
+            cmd.arg(l);
+        }
     }
     cmd.arg("-lm").arg("-o").arg(exe);
     match cmd.status() {
@@ -174,7 +218,7 @@ fn work_dir() -> PathBuf {
 }
 
 fn run() -> Result<(), ExitCode> {
-    let a = match parse_args() {
+    let mut a = match parse_args() {
         Ok(a) => a,
         Err(msg) => {
             eprintln!("{}", msg);
@@ -224,7 +268,7 @@ fn run() -> Result<(), ExitCode> {
             Ok(())
         }
         "check" => {
-            let an = load(&a)?;
+            let an = load(&mut a)?;
             if a.stack_report {
                 if let (Some(p), Some(rt)) = (&an.program, &an.rt) {
                     print!("{}", tachyon::realtime::report(p, rt));
@@ -239,7 +283,7 @@ fn run() -> Result<(), ExitCode> {
             Ok(())
         }
         "emit-c" => {
-            let an = load(&a)?;
+            let an = load(&mut a)?;
             let p = an.program.as_ref().unwrap();
             let c = codegen::generate(p, &CodegenOptions::default());
             match &a.out {
@@ -262,7 +306,7 @@ fn run() -> Result<(), ExitCode> {
             Ok(())
         }
         "build" | "run" => {
-            let an = load(&a)?;
+            let an = load(&mut a)?;
             let p = an.program.as_ref().unwrap();
             if a.cmd == "run" && p.main.is_none() {
                 eprintln!("error: `{}` has no `fn main()` to run", an.file.name);
@@ -302,6 +346,28 @@ fn run() -> Result<(), ExitCode> {
                 }
             }
         }
+        "new" | "add" | "remove" | "update" | "fetch" | "tree" => {
+            let what = a.file.as_deref();
+            let done = match (a.cmd.as_str(), what) {
+                ("new", Some(dir)) => commands::new(dir, a.lib),
+                ("add", Some(x)) => commands::add(x, a.version.as_deref(), a.rev.as_deref()),
+                ("remove", Some(x)) => commands::remove(x),
+                ("update", x) => commands::update(x),
+                ("fetch", None) => commands::fetch(a.mode),
+                ("tree", None) => commands::tree(a.mode),
+                (cmd, _) => Err(format!("`tyc {}` is not used like this\n\n{}", cmd, USAGE)),
+            };
+            match done {
+                Ok(text) => {
+                    println!("{}", text);
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    Err(ExitCode::from(1))
+                }
+            }
+        }
         "stack-check" => stack_check(a),
         "lsp" => match tachyon::lsp::serve() {
             0 => Ok(()),
@@ -318,7 +384,7 @@ fn run() -> Result<(), ExitCode> {
 /// `-fstack-usage` numbers for the generated code (host target).
 fn stack_check(mut a: Args) -> Result<(), ExitCode> {
     a.target = Target::HOST;
-    let an = load(&a)?;
+    let an = load(&mut a)?;
     let p = an.program.as_ref().unwrap();
     let rt = an.rt.as_ref().unwrap();
     let c = codegen::generate(p, &CodegenOptions { emit_main: false });

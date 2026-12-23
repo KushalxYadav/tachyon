@@ -1,5 +1,11 @@
 # Changes
 
+## 0.1.1
+
+Packages: mistakes in `tachyon.toml` are shown there, packages are suggested after
+`import`, and their files belong to the program that uses them. Changes of
+`tachyon.toml` and `tachyon.lock` count at once.
+
 ## 0.1.0
 
 The first version: colours, errors, costs of real-time functions, types and units,
