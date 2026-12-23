@@ -1,0 +1,90 @@
+// The operand of `return` may itself always leave (SPEC section 4). Nothing
+// follows it in C: a bare `return;` would not compile where a value is due.
+enum Dir { Up, Down, Hold }
+struct P { x: i32, y: i32 }
+static mut LOG: i32 = 0;
+
+fn note(d: i32) { LOG = LOG * 10 + d; }
+
+fn block(n: i32) -> i32 { return { return n; }; }
+fn twice(n: i32) -> i32 { return return n; }
+fn thrice(n: i32) -> i32 { return return { return n + 1; }; }
+fn tail(n: i32) -> i32 { return { note(n); return n * 2 } }
+fn dead_value(n: i32) -> i32 { return { return n; 5 }; }
+
+fn by_if(n: i32) -> i32 {
+    return if n < 0 { return -1; } else if n == 0 { return 0; } else { return 1; };
+}
+
+fn by_match(d: Dir) -> i32 {
+    return match d { Dir::Up => return 1, Dir::Down => { return -1; } Dir::Hold => return return 0 };
+}
+
+fn nested(o: Option<i32>, d: Dir) -> i32 {
+    return match o {
+        Some(v) => if v > 10 {
+            return match d {
+                Dir::Up => { return v + 1; }
+                Dir::Down => if v > 20 { return v - 20; } else { return v - 1; },
+                Dir::Hold => return v,
+            };
+        } else {
+            return { note(v); return -v; };
+        },
+        None => match d { Dir::Hold => return 0, _ => { return 100; } },
+    };
+}
+
+// only some branches leave: the others still give the value to return
+fn partly(n: i32) -> i32 {
+    return if n > 5 { return 5; } else { match n { 0 => return 50, 1 => 10, _ => n } };
+}
+
+fn record(n: i32) -> P { return if n > 0 { return P { x: n, y: 1 }; } else { return P { x: 0, y: n }; }; }
+fn maybe(n: i32) -> Option<i32> { return if n > 0 { return Some(n); } else { return None; }; }
+fn tried(n: i32) -> Option<i32> { return { let v = maybe(n)?; return Some(v * 2); }; }
+fn same<T: Num>(a: T, b: T) -> T { return if a > b { return a; } else { return b; }; }
+
+// the operand leaves the loop, or never ends
+fn stops(n: i32) -> i32 {
+    let mut seen = 0;
+    for i in 0..10 {
+        if i == n { return break; }
+        if i == 1 { return { continue; }; }
+        seen += 1;
+    }
+    return seen;
+}
+fn spins(n: i32) -> i32 {
+    let mut i = 0;
+    return { loop { i += 3; if i > n { return i; } } };
+}
+
+// without a value, a `()` operand still needs the `return`
+fn unit(n: i32) {
+    if n == 1 { return note(1); }
+    if n == 2 { return { note(2); }; }
+    if n == 3 { return { note(3); return; }; }
+    if n == 4 { return if n > 0 { return note(4); } else { return; }; }
+    if n == 5 { return if n > 0 { note(5); } else { return; }; }
+    note(9);
+}
+
+fn main() {
+    println("{} {} {} {} {}", block(1), twice(2), thrice(3), tail(4), dead_value(5));
+    println("{} {} {}", by_if(-7), by_if(0), by_if(7));
+    println("{} {} {}", by_match(Dir::Up), by_match(Dir::Down), by_match(Dir::Hold));
+    println("{} {} {}", nested(Some(30), Dir::Up), nested(Some(30), Dir::Down), nested(Some(15), Dir::Down));
+    println("{} {}", nested(Some(15), Dir::Hold), nested(Some(6), Dir::Up));
+    println("{} {}", nested(None, Dir::Hold), nested(None, Dir::Up));
+    println("{} {} {} {}", partly(9), partly(0), partly(1), partly(3));
+    println("{} {}", record(4).x, record(-4).y);
+    println("{} {}", tried(8).unwrap_or(-1), tried(0).unwrap_or(-1));
+    println("{} {}", same(2, 3), same(2.5, 1.5));
+    println("{} {} {}", stops(0), stops(4), spins(10));
+    println("{}", LOG);
+    LOG = 0;
+    for n in 1..7 { unit(n); }
+    println("{}", LOG);
+    return { return; };
+}

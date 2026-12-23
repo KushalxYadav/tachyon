@@ -1,0 +1,54 @@
+// The tail of a block that has left already is never reached and can have any
+// type. In C it is a statement, not the value of the block or the function.
+enum E { A, B }
+struct P { x: i32 }
+static mut LOG: i32 = 0;
+
+fn note(d: i32) { LOG = LOG * 10 + d; }
+fn check(n: i32) -> Result<(), E> { return if n > 0 { Ok(()) } else { Err(E::B) }; }
+
+// the tail of a function
+fn unit(n: i32) -> i32 { return n; note(9) }
+fn record(n: i32) -> i32 { return n; P { x: 9 } }
+fn option(n: i32) -> i32 { return n; Some(9) }
+fn float(n: i32) -> i32 { return n; 9.5 }
+fn text(n: i32) -> i32 { return n; "nine" }
+fn same(n: i32) -> i32 { return n; 9 }
+fn returns(n: i32) -> i32 { return n; return 9 }
+fn branches(n: i32) -> i32 { return n; if n > 0 { note(9) } else { note(8); } }
+fn tried(n: i32) -> Result<P, E> { return Ok(P { x: n }); check(n)? }
+fn spins(n: i32) -> i32 {
+    let mut i = 0;
+    loop { i += 3; if i > n { return i; } }
+    note(9)
+}
+
+// the tail of a branch, where the other branches give a value
+fn by_if(n: i32) -> i32 {
+    let x = if n > 5 { return 5; note(9) } else if n > 3 { return 3; P { x: 9 } } else { n * 2 };
+    return x + 1;
+}
+fn by_match(n: i32) -> i32 {
+    let x = match n { 0 => { return 100; note(9) } 1 => { return 200; 9.5 } _ => n };
+    return x + 1;
+}
+fn by_block(n: i32) -> i32 { return { note(n); if n > 1 { return -n; note(9) } else { n } }; }
+fn operand(n: i32) -> i32 { return { return n; note(9) }; }
+fn in_loop(n: i32) -> i32 {
+    let mut sum = 0;
+    for i in 0..10 {
+        sum += if i == n { break; note(9) } else if i == 1 { continue; Some(9) } else { i };
+    }
+    return sum;
+}
+
+fn main() {
+    println("{} {} {} {} {}", unit(1), record(2), option(3), float(4), text(5));
+    println("{} {} {} {}", same(6), returns(7), branches(8), spins(10));
+    println("{}", match tried(3) { Ok(p) => p.x, Err(_) => -1 });
+    println("{} {} {}", by_if(9), by_if(4), by_if(2));
+    println("{} {} {}", by_match(0), by_match(1), by_match(2));
+    println("{} {} {}", by_block(1), by_block(2), operand(3));
+    println("{} {}", in_loop(4), in_loop(20));
+    println("{}", LOG);
+}
