@@ -44,7 +44,7 @@ cd editors/vscode && npm ci && npm run package
 ```
 
 ```bash
-code --install-extension tachyon-0.1.2.vsix
+code --install-extension tachyon-0.1.3.vsix
 ```
 
 A built `.vsix` is also attached to each run of the
@@ -56,6 +56,7 @@ A built `.vsix` is also attached to each run of the
 |---|---|
 | **Tachyon: Run Program** | also the ▶ button. In a module, runs the program that it is a part of. A C file with the same name as the program is linked |
 | **Tachyon: Run Tests** | those of the package, or of the file if it is in none. A single test can be run from the line above it |
+| **Tachyon: Flash to Board** | for programs made with `tyc new --board` |
 | **Tachyon: Show Stack and Time Report** | what `tyc check --stack-report --wcet-report` prints |
 | **Tachyon: Show Generated C** | follows the changes in the source |
 | **Tachyon: Restart Language Server** | |

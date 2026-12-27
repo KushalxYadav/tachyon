@@ -355,6 +355,29 @@ FAILED stats::median_of_three
 A failed `assert` does not end the test, since nothing after it can crash. Tests are
 left out of the program that you build. See SPEC §2.7.
 
+### Boards
+
+```bash
+tyc new blink --board nucleo-f411re
+```
+
+makes a program for an STM32F4 board: tasks, a button, an LED, and `println` on the
+serial port. In it,
+
+* `tyc run` runs the firmware in an emulator (QEMU), so you can start without a board;
+* `tyc flash` builds it and writes it to the board;
+* `tyc check` proves the deadlines for the clock of that board, and `tyc build` gives
+  the stack exactly the size that is proven;
+* `tyc test` runs the tests on your computer.
+
+Each rate of `@task`s has a hardware timer of its own: there is no operating system and
+no scheduler. Boards: `nucleo-f401re`, `nucleo-f411re`, `nucleo-f446re`,
+`blackpill-f411`, `discovery-f407` and `olimex-h405` (STM32F405, as on many flight
+controllers). You need `arm-none-eabi-gcc`. See SPEC §10.1.
+
+**This has run in the emulator, not yet on real boards.** Clocks and pins were checked
+against the limits in the manuals. Try new hardware without propellers.
+
 ## Generics
 
 One filter, `max` or PID controller serves every number type and unit. Types,
@@ -478,6 +501,7 @@ definition whose types differ from the declaration in Tachyon (SPEC §8).
 | `tyc stack-check f.ty [--cc CC]` | compare the frame model with `CC -fstack-usage` |
 | `tyc explain E4101` | explain an error code ([index](docs/ERRORS.md)) |
 | `tyc test [f.ty] [--only NAME]` | [tests](#tests) of a package or a file |
+| `tyc new dir --board B`, `tyc flash` | [firmware for a board](#boards) |
 | `tyc new dir`, `add`, `remove`, `update`, `fetch`, `tree` | [packages](#packages) |
 | `tyc lsp` | a language server for editors |
 
@@ -528,6 +552,7 @@ source ─▶ lexer ─▶ parser ─▶ AST ─▶ checker ─▶ typed HIR ─
 | `src/diag.rs`, `src/errors.rs` | rustc-style diagnostics and the stable error catalog |
 | `src/index.rs`, `src/check/ide.rs` | what every name stands for, recorded while checking |
 | `src/package/` | `tachyon.toml`, the choice of releases, and fetching with `git` |
+| `src/board/` | firmware: boards, timers and vectors, startup code, and the files of a new project |
 | `src/testing.rs` | `tyc test`: finds and runs tests, and explains failures |
 | `src/lsp/` | the language server: JSON, which files form a program, answers to an editor |
 | `editors/vscode/` | the VS Code extension: colours, commands, and a client of the server |
@@ -605,6 +630,10 @@ cargo test
   `qemu-system-arm`, and is skipped without them.
 * **Stack model check**: every example and run test is compiled with
   `-fstack-usage` (GCC, and Clang when present); the model must dominate.
+* **Boards** (`tests/board.rs`): a new project for every board is tested, proven and run
+  on an emulated STM32F405. Handlers must nest by priority, and C code that breaks the
+  stack must end in `board_fault`. The clock setup runs on simulated registers, and
+  must stay within the limits of each chip.
 * **`tyc test`** (`tests/testing.rs`): what is said about failures, crashes, tests
   without an end, and which tests of a package run.
 * **Packages** (`tests/packages.rs`): in random dependency graphs everybody must get a
