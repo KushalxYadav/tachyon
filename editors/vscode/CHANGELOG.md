@@ -1,5 +1,10 @@
 # Changes
 
+## 0.1.3
+
+Programs for boards: **Tachyon: Run Program** uses the emulator, and **Tachyon: Flash to
+Board** writes the firmware. Costs are shown for the clock of the board.
+
 ## 0.1.2
 
 Tests: run one from the line above it, or all with **Tachyon: Run Tests**.

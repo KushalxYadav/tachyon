@@ -208,7 +208,7 @@ impl Project {
             Some(t) => t.clone(),
             None => std::fs::read_to_string(main).ok()?,
         };
-        let (name, opts) = (main.display().to_string(), self.options.clone());
+        let (name, opts) = (main.display().to_string(), self.options.on(&packages));
         // an editor should survive what the compiler does not
         let job = move || with_stack(move || analyze_and_index(&name, &text, &Loader::Packages(packages, open), &opts));
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok()

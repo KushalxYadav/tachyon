@@ -1074,6 +1074,7 @@ proofs rely on C code to keep the Law of Exclusivity too:
 | `tyc stack-check f.ty [--cc CC]` | compare the frame model with `CC -O2 -fstack-usage` |
 | `tyc explain E2002` | explain an error code |
 | `tyc test [f.ty] [--only NAME]` | run tests, §2.7 |
+| `tyc new dir --board B`, `tyc flash` | firmware for a board, §10.1 |
 | `tyc new`, `add`, `remove`, `update`, `fetch`, `tree` | packages, §2.6 |
 | `tyc lsp` | a server for the Language Server Protocol 3.17, on standard input and output |
 
@@ -1084,6 +1085,57 @@ answers `tachyon/emitC` and `tachyon/report`, with a `textDocument`, by the C co
 and by the stack and time reports as text, and `tachyon/main` by the `uri` of the
 main file. The `initializationOptions` are `target`, `cpuMhz` and `stackSize`, which
 mean the same as the options of `tyc check`.
+
+### 10.1 Boards
+
+`[board]` in `tachyon.toml` makes a package firmware for an STM32F4 board:
+
+```toml
+[board]
+name = "blackpill-f411"
+crystal = 25                                  # MHz; only if yours has another one
+interrupts = { EXTI0 = "button_pressed" }     # an `@isr` function, by its full name
+```
+
+`tyc new dir --board name` makes such a package. `board.ty` and `board/hal.c` in it
+are its own, to be changed: what they declare with `@stack_max` and `@wcet_max` is
+trusted (§8). `tyc check` and editors use the clock of the board (§7.3).
+
+`tyc build` makes `build/<package>.elf` and `.bin` with `arm-none-eabi-gcc` (or `--cc`),
+from the program, the C files of all packages, and generated code:
+
+* **Tasks.** Each different rate has a hardware timer of its own, up to six (TIM5, TIM2,
+  TIM4, TIM9 to TIM11), whose interrupt calls the tasks of that rate. A period is never
+  shorter than declared, and at most 0.02% longer.
+* **Priorities** of tasks and `@isr` functions are those of §7.2, up to 16 levels.
+* **State.** A task with a parameter of struct type `S` gets what `S::new()` returns,
+  which must be a function without parameters. An fsm begins in its initial state.
+* **`main`** runs first, before any task, with the clock at full speed. The tasks start
+  when it ends, or when it calls `board_start_tasks` (`board::start()`). When it has
+  ended, the processor sleeps between interrupts.
+* **Stack.** It has the size proven for the whole program (§7.1), plus 32 bytes for each
+  level and 128 for the start. A `main` without a bound, because it prints for example,
+  gets 6 KiB. The stack is at the start of the memory, so that one that is too deep
+  after all stops the program instead of changing data.
+* **Faults** of C code or the hardware, and interrupts that nobody handles, end in
+  `board_fault` in `board/hal.c`, on a new stack and with interrupts off. Then
+  everything stops.
+* Lines of `EXTI` interrupts are acknowledged before the handler runs. Other interrupts
+  must be switched on in the device, and acknowledged there, by C code.
+
+An interrupt handler that is not connected, a task whose state has no `new`, and a stack
+without a bound (except that of `main`) are errors of `tyc build`.
+
+`tyc run` runs the firmware in `qemu-system-arm`, with an STM32F405 whatever the board;
+`--seconds N` ends it after this time in the program, and `--fast` does not wait for
+the real time. Rates up to 1 kHz are at most 1% too low there, and an instruction takes
+4 ns, so do not measure speed with it. The emulator has timers for three rates and
+serial ports, but no pins, pulses or converter, and does not run the clock setup.
+`tyc flash` builds the firmware and writes it with
+`st-flash`, `openocd` or `dfu-util`, the first of them that succeeds.
+
+The proof of deadlines ignores wait states of flash and buses (§7.3), which matter at
+these clocks: leave a margin, and measure on the board.
 
 ## 11. Diagnostics
 

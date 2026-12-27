@@ -9,13 +9,14 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
+use crate::board::Config;
 use git::{Fetch, Git};
 use manifest::{Dep, Lock, Locked, Manifest, Problem, Source, Version, Want, LOCK, MANIFEST};
 
 pub mod commands;
 pub mod git;
 pub mod manifest;
-mod toml;
+pub(crate) mod toml;
 
 /// A package in a program. `import name::a::b;` is `a/b.ty` in its directory,
 /// and `import name;` is `lib.ty`.
@@ -40,6 +41,8 @@ pub struct Packages {
     pub files: Vec<PathBuf>,
     /// Why some of them are missing.
     pub problem: Option<Problem>,
+    /// The program is firmware for this board.
+    pub board: Option<Config>,
 }
 
 /// Where a module is.
@@ -56,7 +59,7 @@ impl Packages {
     /// Only the modules in this directory.
     pub fn single(dir: PathBuf) -> Packages {
         let own = Package { name: String::new(), dir, deps: BTreeMap::new(), c: vec![], origin: String::new() };
-        Packages { list: vec![own], files: vec![], problem: None }
+        Packages { list: vec![own], files: vec![], problem: None, board: None }
     }
 
     /// The module that `import path;` in a file of package `from` is.
@@ -129,9 +132,11 @@ pub enum Mode {
 /// be found, `problem` says why, and there is only the program itself.
 pub fn load(dir: &Path, mode: Mode) -> Packages {
     let mut files = vec![dir.join(MANIFEST), dir.join(LOCK)];
+    let mut board = None;
     let done = (|| {
         let whole = |file: &str, text| Problem { file: dir.join(file), line: 0, text };
         let root = Manifest::read(dir)?;
+        board = root.board.clone();
         let lock = Lock::read(dir)?;
         let home = git::home().map_err(|e| whole(MANIFEST, e))?;
         let mut git = Git { home, offline: matches!(mode, Mode::Offline | Mode::Look) };
@@ -151,7 +156,7 @@ pub fn load(dir: &Path, mode: Mode) -> Packages {
         Ok(list)
     })();
     match done {
-        Ok(list) => Packages { list, files, problem: None },
+        Ok(list) => Packages { list, files, problem: None, board },
         Err(p) => Packages { files, problem: Some(p), ..Packages::single(dir.to_path_buf()) },
     }
 }

@@ -1,11 +1,15 @@
 //! `tyc` — the Tachyon compiler driver.
 
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
 
+use tachyon::board::{firmware, Board, Config};
 use tachyon::codegen::{self, CodegenOptions};
 use tachyon::driver::{analyze_modules, analyze_package, Analysis, Options};
 use tachyon::hir::Target;
+use tachyon::package::manifest::Manifest;
 use tachyon::package::{self, commands, Mode};
 use tachyon::testing;
 
@@ -28,6 +32,7 @@ USAGE:
     tyc explain <CODE>
 
     tyc new    <dir> [--lib]        make a program, or a library
+    tyc new    <dir> --board NAME   make a program for a board, such as nucleo-f411re
     tyc add    <dir | git address> [--version V | --rev COMMIT]
     tyc remove <package>
     tyc update [package]            use the latest compatible releases
@@ -37,6 +42,9 @@ USAGE:
     In a directory with `tachyon.toml`, `check`, `emit-c`, `build` and `run` can go
     without a file: it is `main.ty`. `--offline` keeps them and `fetch` and `tree`
     off the network; `--locked` refuses to change `tachyon.lock`.
+
+    In a program for a board, `build` makes firmware, `run [--seconds N] [--fast]` runs
+    it in an emulator, and `tyc flash` writes it to the board.
 
     tyc lsp          a language server for editors, on standard input and output
     tyc --version
@@ -64,6 +72,16 @@ struct Args {
     only: Option<String>,
     show_output: bool,
     timeout: u64,
+    /// `new --board`
+    on: Option<String>,
+    /// End the emulator after this many seconds.
+    seconds: Option<f64>,
+    /// Do not slow the emulator down to the real time.
+    fast: bool,
+    cc_given: bool,
+    /// From the manifest.
+    board: Option<Config>,
+    dir: PathBuf,
     /// C files of the packages.
     sources: Vec<PathBuf>,
 }
@@ -92,6 +110,12 @@ fn parse_args() -> Result<Args, String> {
         only: None,
         show_output: false,
         timeout: 60,
+        on: None,
+        seconds: None,
+        fast: false,
+        cc_given: false,
+        board: None,
+        dir: PathBuf::new(),
         sources: Vec::new(),
     };
     while let Some(x) = it.next() {
@@ -99,7 +123,10 @@ fn parse_args() -> Result<Args, String> {
         match x.as_str() {
             "-o" => a.out = Some(val("-o")?),
             "--header" => a.header = Some(val("--header")?),
-            "--cc" => a.cc = val("--cc")?,
+            "--cc" => {
+                a.cc = val("--cc")?;
+                a.cc_given = true;
+            }
             "--link" => a.links.push(val("--link")?),
             "--cflag" => a.cflags.push(val("--cflag")?),
             "--target" => {
@@ -135,6 +162,13 @@ fn parse_args() -> Result<Args, String> {
                 a.timeout = n.ok_or(format!("error: `--timeout` expects seconds, found `{}`", v))?;
             }
             "--lib" if a.cmd == "new" => a.lib = true,
+            "--board" if a.cmd == "new" => a.on = Some(val("--board")?),
+            "--fast" if a.cmd == "run" => a.fast = true,
+            "--seconds" if a.cmd == "run" => {
+                let v = val("--seconds")?;
+                let n = v.parse().ok().filter(|n| *n > 0.0 && *n < 1e6);
+                a.seconds = Some(n.ok_or(format!("error: `--seconds` expects a number, found `{}`", v))?);
+            }
             "--version" if a.cmd == "add" => a.version = Some(val("--version")?),
             "--rev" if a.cmd == "add" => a.rev = Some(val("--rev")?),
             "--offline" | "--locked" if !["new", "add", "remove", "update"].contains(&a.cmd.as_str()) => {
@@ -173,6 +207,11 @@ fn load(a: &mut Args) -> Result<Analysis, ExitCode> {
     };
     let packages = package::for_file(&file, a.mode);
     a.sources = packages.list.iter().flat_map(|p| p.c.clone()).collect();
+    (a.board, a.dir) = (packages.board.clone(), packages.list[0].dir.clone());
+    // names in messages are relative to where the user is
+    if let Some(short) = std::env::current_dir().ok().and_then(|h| a.dir.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        a.dir = short;
+    }
     let an = match analyze_package(
         &file,
         packages,
@@ -190,6 +229,152 @@ fn load(a: &mut Args) -> Result<Analysis, ExitCode> {
         return Err(ExitCode::from(1));
     }
     Ok(an)
+}
+
+fn fail(text: &str) -> ExitCode {
+    eprintln!("error: {}", text);
+    ExitCode::from(1)
+}
+
+impl Args {
+    fn file_has_board(&self) -> bool {
+        let dir = package::find(Path::new(self.file.as_deref().unwrap_or(".")));
+        dir.and_then(|d| Manifest::read(&d).ok()).is_some_and(|m| m.board.is_some())
+    }
+}
+
+struct Firmware {
+    elf: PathBuf,
+    bin: PathBuf,
+}
+
+/// Compile a program and the code around it for its board.
+fn build_firmware(a: &Args, an: &Analysis, c: &Config) -> Result<Firmware, ExitCode> {
+    let (p, rt, b) = (an.program.as_ref().unwrap(), an.rt.as_ref().unwrap(), c.board());
+    let plan = firmware::plan(p, rt, c).map_err(|es| {
+        es.iter().for_each(|e| eprintln!("error: {}", e));
+        ExitCode::from(1)
+    })?;
+    let gcc = if a.cc_given { a.cc.clone() } else { "arm-none-eabi-gcc".to_string() };
+    let build = a.dir.join("build");
+    let name = Manifest::read(&a.dir).map(|m| m.name).unwrap_or("firmware".into());
+    let elf = a.out.as_ref().map_or(build.join(format!("{}.elf", name)), PathBuf::from);
+    let fw = Firmware { bin: elf.with_extension("bin"), elf };
+    let (source, script) = (build.join("firmware.c"), build.join("board.ld"));
+    let written = std::fs::create_dir_all(&build)
+        .and_then(|_| std::fs::write(&source, firmware::source(p, &plan, c)))
+        .and_then(|_| std::fs::write(&script, firmware::linker_script(b, plan.stack)));
+    written.map_err(|e| fail(&format!("cannot write to `{}`: {}", build.display(), e)))?;
+    let mut cmd = Command::new(&gcc);
+    cmd.args(firmware::CFLAGS).args(&a.cflags).arg(&source).args(&a.sources).args(&a.links);
+    cmd.args(["-nostartfiles", "-Wl,--gc-sections", "-T"]).arg(&script).arg("-lm").arg("-o").arg(&fw.elf);
+    match cmd.status() {
+        Ok(s) if s.success() => {}
+        Ok(_) => return Err(fail(&format!("`{}` failed on the program for {}", gcc, b.name))),
+        Err(e) => {
+            return Err(fail(&format!(
+                "cannot run `{}`, the C compiler for the board: {}\nREADME.md says how to get it",
+                gcc, e
+            )))
+        }
+    }
+    let tool = |t: &str| gcc.strip_suffix("gcc").map_or(format!("arm-none-eabi-{}", t), |x| format!("{}{}", x, t));
+    let copied = Command::new(tool("objcopy")).args(["-O", "binary"]).arg(&fw.elf).arg(&fw.bin).status();
+    if !copied.is_ok_and(|s| s.success()) {
+        return Err(fail(&format!("`{}` failed", tool("objcopy"))));
+    }
+    let flash = std::fs::metadata(&fw.bin).map(|m| m.len()).unwrap_or(0);
+    eprintln!("ok: built `{}` for {} ({}, {} MHz)", fw.elf.display(), b.name, b.chip, b.mhz);
+    eprintln!("    flash {} of {} bytes, stack {} bytes", flash, b.flash_kb * 1024, plan.stack);
+    if plan.main_guessed && p.main.is_some() {
+        eprintln!("    the stack of `main` has no proven bound, so it gets 6 KiB of these");
+    }
+    if a.cmd == "run" && plan.rates() > firmware::EMULATED_TIMERS {
+        let n = firmware::EMULATED_TIMERS;
+        eprintln!("warning: the emulator has timers for {} rates of tasks; slower tasks do not run in it", n);
+    }
+    Ok(fw)
+}
+
+/// Run firmware without a board. The chip that is emulated is an STM32F405.
+fn emulate(a: &Args, fw: &Firmware, b: &Board) -> Result<(), ExitCode> {
+    let mut cmd = Command::new("qemu-system-arm");
+    cmd.args(["-M", "olimex-stm32-h405", "-display", "none", "-monitor", "none"]);
+    if b.serial == 2 {
+        cmd.args(["-serial", "null"]);
+    }
+    // one instruction takes 4 ns, and the time does not depend on this computer
+    cmd.args(["-icount", "shift=2,sleep=off", "-serial", "stdio", "-kernel"]).arg(&fw.elf);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        fail(&format!("cannot run `qemu-system-arm`, the emulator: {}\nREADME.md says how to get it", e))
+    })?;
+    if a.seconds.is_none() {
+        eprintln!("running in the emulator; Ctrl+C ends it");
+    }
+    let begin = Instant::now();
+    let mut ticks = 0.0;
+    let mut out = std::io::stdout().lock();
+    let mut from = std::io::BufReader::new(child.stdout.take().unwrap());
+    let ended = loop {
+        let bytes = match from.fill_buf() {
+            Ok(b) if !b.is_empty() => b,
+            _ => break Err(fail("the emulator stopped by itself")),
+        };
+        let special = |b: &u8| [firmware::TICK, firmware::STOPPED].contains(b);
+        let n = bytes.iter().position(special).unwrap_or(bytes.len());
+        if n > 0 {
+            if out.write_all(&bytes[..n]).and_then(|_| out.flush()).is_err() {
+                break Ok(()); // nobody reads this any more
+            }
+            from.consume(n);
+            continue;
+        }
+        let b = bytes[0];
+        from.consume(1);
+        if b == firmware::STOPPED {
+            break Err(fail("the program stopped after a fault: C code or the hardware did something wrong"));
+        }
+        ticks += 1.0;
+        let time = ticks / firmware::TICKS_PER_SECOND;
+        if a.seconds.is_some_and(|s| time >= s) {
+            break Ok(());
+        }
+        // the emulator is ahead: show everything at its time
+        if let Some(wait) = Duration::from_secs_f64(time).checked_sub(begin.elapsed()).filter(|_| !a.fast) {
+            std::thread::sleep(wait);
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    ended
+}
+
+/// Write firmware to a board, with the first tool that there is.
+fn flash(fw: &Firmware) -> Result<(), ExitCode> {
+    let (elf, bin) = (fw.elf.display().to_string(), fw.bin.display().to_string());
+    let program = format!("program {{{}}} verify reset exit", elf);
+    let stm32 = ["-f", "interface/stlink.cfg", "-f", "target/stm32f4x.cfg", "-c", &program];
+    let tools: [(&str, &[&str]); 3] = [
+        ("st-flash", &["--reset", "write", &bin, "0x08000000"]),
+        ("openocd", &stm32),
+        ("dfu-util", &["-a", "0", "-d", "0483:df11", "-s", "0x08000000:leave", "-D", &bin]),
+    ];
+    let mut tried = Vec::new();
+    for (tool, args) in tools {
+        match Command::new(tool).args(args).status() {
+            Ok(s) if s.success() => {
+                eprintln!("ok: written with `{}`", tool);
+                return Ok(());
+            }
+            Ok(_) => tried.push(tool),
+            Err(_) => {}
+        }
+    }
+    Err(fail(&match tried.is_empty() {
+        true => "to write to the board, install `st-flash`, `openocd` or `dfu-util`".to_string(),
+        false => format!("{} could not write to the board: is it connected?", tried.join(" and ")),
+    }))
 }
 
 /// Standard strict flags every generated translation unit must pass.
@@ -323,6 +508,23 @@ fn run() -> Result<(), ExitCode> {
             }
             Ok(())
         }
+        "flash" => {
+            let an = load(&mut a)?;
+            let Some(board) = a.board.clone() else {
+                return Err(fail("this program is not for a board: `tyc new <dir> --board <name>` makes one that is"));
+            };
+            let fw = build_firmware(&a, &an, &board)?;
+            flash(&fw)
+        }
+        "build" | "run" if a.file_has_board() => {
+            let an = load(&mut a)?;
+            let board = a.board.clone().unwrap();
+            let fw = build_firmware(&a, &an, &board)?;
+            if a.cmd == "run" {
+                return emulate(&a, &fw, board.board());
+            }
+            Ok(())
+        }
         "build" | "run" => {
             let an = load(&mut a)?;
             let p = an.program.as_ref().unwrap();
@@ -367,7 +569,7 @@ fn run() -> Result<(), ExitCode> {
         "new" | "add" | "remove" | "update" | "fetch" | "tree" => {
             let what = a.file.as_deref();
             let done = match (a.cmd.as_str(), what) {
-                ("new", Some(dir)) => commands::new(dir, a.lib),
+                ("new", Some(dir)) => commands::new(dir, a.lib, a.on.as_deref()),
                 ("add", Some(x)) => commands::add(x, a.version.as_deref(), a.rev.as_deref()),
                 ("remove", Some(x)) => commands::remove(x),
                 ("update", x) => commands::update(x),

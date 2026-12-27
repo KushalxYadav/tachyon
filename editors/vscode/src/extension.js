@@ -136,7 +136,7 @@ async function mainFile(uri) {
   }
 }
 
-async function run(uri) {
+async function run(uri, command = "run") {
   const at = chosen(uri);
   if (!at) return;
   if (at.scheme !== "file") {
@@ -148,8 +148,10 @@ async function run(uri) {
   // modules may have changed as well
   await vscode.workspace.saveAll(false);
   const file = await mainFile(at);
-  const args = runArguments(file, settings().get("runArguments", []));
-  await vscode.tasks.executeTask(task({ type: "tachyon", command: "run", file }, path.basename(file), tyc, args, file));
+  const flash = command === "flash";
+  const args = flash ? ["flash", file] : runArguments(file, settings().get("runArguments", []));
+  const title = flash ? "flash" : path.basename(file);
+  await vscode.tasks.executeTask(task({ type: "tachyon", command, file }, title, tyc, args, file));
 }
 
 /** Runs one test, those in a file, or without a file those of the package. */
@@ -178,7 +180,7 @@ const tasks = {
   resolveTask(t) {
     const { command, file, args = [] } = t.definition;
     const tyc = compiler();
-    if (!tyc || !["check", "build", "run", "test"].includes(command) || typeof file !== "string") return undefined;
+    if (!tyc || !["check", "build", "run", "test", "flash"].includes(command) || typeof file !== "string") return undefined;
     const folder = typeof t.scope === "object" ? t.scope : vscode.workspace.workspaceFolders?.[0];
     const at = path.resolve(folder?.uri.fsPath ?? "", file.replaceAll("${workspaceFolder}", folder?.uri.fsPath ?? ""));
     const all = command === "run" ? runArguments(at, args) : [command, at, ...args];
@@ -246,8 +248,9 @@ async function activate(context) {
     watcher,
     status,
     vscode.window.onDidChangeActiveTextEditor(update),
-    vscode.commands.registerCommand("tachyon.run", run),
+    vscode.commands.registerCommand("tachyon.run", (uri) => run(uri)),
     vscode.commands.registerCommand("tachyon.test", test),
+    vscode.commands.registerCommand("tachyon.flash", (uri) => run(uri, "flash")),
     vscode.commands.registerCommand("tachyon.report", (uri) => open("report", uri)),
     vscode.commands.registerCommand("tachyon.showC", (uri) => open("c", uri)),
     vscode.commands.registerCommand("tachyon.restart", restart),

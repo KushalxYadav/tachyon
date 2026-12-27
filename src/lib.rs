@@ -8,6 +8,7 @@
 #![allow(clippy::collapsible_match, clippy::large_enum_variant)]
 
 pub mod ast;
+pub mod board;
 pub mod bounds;
 pub mod check;
 pub mod codegen;

@@ -5,6 +5,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use super::toml::{self, get, quote, Item, Table, Value};
+use crate::board::Config;
 use crate::diag::Diags;
 use crate::lexer::{self, Tok, Token};
 
@@ -108,6 +109,8 @@ pub struct Manifest {
     /// C files that implement its `extern "C"` functions.
     pub c: Vec<String>,
     pub deps: Vec<Dep>,
+    /// The program is firmware for a board.
+    pub board: Option<Config>,
 }
 
 /// A package is named in `import`, so its name is one of a module.
@@ -217,7 +220,7 @@ fn dep(name: &str, item: &Item) -> Res<Dep> {
 impl Manifest {
     pub fn parse(text: &str) -> Res<Manifest> {
         let t = toml::parse(text)?;
-        only(&t, &["package", "dependencies"], "")?;
+        only(&t, &["package", "dependencies", "board"], "")?;
         let p = get(&t, "package").ok_or((0, "there is no `[package]` with a `name`".to_string()))?;
         let pt = table(p, "package")?;
         only(pt, &["name", "version", "c"], "in `[package]`")?;
@@ -247,7 +250,11 @@ impl Manifest {
                 deps.push(dep(k, v)?);
             }
         }
-        Ok(Manifest { name, version, c, deps })
+        let board = match get(&t, "board") {
+            Some(b) => Some(Config::parse(table(b, "board")?).map_err(|(l, e)| (if l == 0 { b.line } else { l }, e))?),
+            None => None,
+        };
+        Ok(Manifest { name, version, c, deps, board })
     }
 
     pub fn read(dir: &Path) -> Result<Manifest, Problem> {

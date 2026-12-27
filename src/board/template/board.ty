@@ -1,0 +1,87 @@
+// What the board can do. The C code behind it is board/hal.c. Both files are
+// yours: change the pins, and add what your board needs.
+
+pub enum Port { A, B, C, D, E }
+
+// @BOARD@ (@CHIP@)
+const LED_PORT: i32 = @LED_PORT_NUMBER@;
+const LED_PIN: i32 = @LED_PIN@;
+const LED_LOW_IS_ON: bool = @LED_LOW@;
+const BUTTON_PORT: i32 = @BUTTON_PORT_NUMBER@;
+const BUTTON_PIN: i32 = @BUTTON_PIN@;
+const BUTTON_LOW_IS_PRESSED: bool = @BUTTON_LOW@;
+
+// The limits are promises about hal.c, which the compiler builds its proofs on.
+extern "C" fn board_pin_mode(port: i32, pin: i32, mode: i32);
+@realtime @stack_max(16) @wcet_max(40) extern "C" fn board_pin_write(port: i32, pin: i32, high: bool);
+@realtime @stack_max(16) @wcet_max(40) extern "C" fn board_pin_read(port: i32, pin: i32) -> bool;
+extern "C" fn board_pwm_start(rate: f32[Hz]);
+@realtime @stack_max(16) @wcet_max(80) extern "C" fn board_pwm_write(channel: i32, high: f32[us]);
+@realtime @stack_max(32) @wcet_max(6000) extern "C" fn board_adc_read(channel: i32) -> f32[V];
+extern "C" fn board_start_tasks();
+extern "C" fn board_sleep();
+
+@realtime
+fn number(p: Port) -> i32 {
+    return match p { Port::A => 0, Port::B => 1, Port::C => 2, Port::D => 3, Port::E => 4 };
+}
+
+// ---- in `main`, before the tasks start
+
+/// Makes the LED and the button ready.
+pub fn prepare() {
+    write_number(LED_PORT, LED_PIN, LED_LOW_IS_ON);
+    board_pin_mode(LED_PORT, LED_PIN, 2);
+    board_pin_mode(BUTTON_PORT, BUTTON_PIN, if BUTTON_LOW_IS_PRESSED { 1 } else { 0 });
+}
+
+pub fn output(p: Port, pin: i32) { board_pin_mode(number(p), pin, 2); }
+pub fn input(p: Port, pin: i32) { board_pin_mode(number(p), pin, 0); }
+/// An input that is high if nothing is connected.
+pub fn input_pull_up(p: Port, pin: i32) { board_pin_mode(number(p), pin, 1); }
+/// For `volts`: channels 0 to 7 are PA0 to PA7, 8 and 9 are PB0 and PB1.
+pub fn analog(p: Port, pin: i32) { board_pin_mode(number(p), pin, 3); }
+/// Pulses on PA6, PA7, PB0 and PB1: 50 Hz for servos, up to 400 Hz for ESCs.
+pub fn start_pulses(rate: f32[Hz]) { board_pwm_start(rate); }
+
+/// Starts the tasks. If you do not call it, they start when `main` ends.
+pub fn start() { board_start_tasks(); }
+/// Waits for the next interrupt.
+pub fn sleep() { board_sleep(); }
+
+// ---- anywhere
+
+@realtime
+pub fn write(p: Port, pin: i32, high: bool) { board_pin_write(number(p), pin, high); }
+@realtime
+pub fn read(p: Port, pin: i32) -> bool { return board_pin_read(number(p), pin); }
+@realtime
+fn write_number(port: i32, pin: i32, high: bool) { board_pin_write(port, pin, high); }
+
+@realtime
+pub fn led(on: bool) { write_number(LED_PORT, LED_PIN, on != LED_LOW_IS_ON); }
+@realtime
+pub fn button() -> bool { return board_pin_read(BUTTON_PORT, BUTTON_PIN) != BUTTON_LOW_IS_PRESSED; }
+
+/// The length of the pulses on output 0 to 3: 1000 to 2000 us for servos and ESCs.
+@realtime
+pub fn pulse(channel: i32, length: f32[us]) { board_pwm_write(channel, length); }
+
+// There is one converter, so a conversion must not be interrupted by another.
+// This makes the compiler prove it: using `volts` in two contexts is a race.
+static mut LAST: f32[V] = 0.0[V];
+
+/// The voltage at an analog pin, from 0 to 3.3 V. NaN if the converter is broken.
+@realtime
+pub fn volts(channel: i32) -> f32[V] {
+    LAST = board_adc_read(channel);
+    return LAST;
+}
+
+@test
+fn the_led_is_a_pin() {
+    led(true);
+    assert(board_pin_read(LED_PORT, LED_PIN) != LED_LOW_IS_ON);
+    led(false);
+    assert(board_pin_read(LED_PORT, LED_PIN) == LED_LOW_IS_ON);
+}
