@@ -17,11 +17,14 @@ pub struct Options {
     pub cpu_mhz: Option<f64>,
     /// Bytes of stack that the whole program shares; enables E4007.
     pub stack_size: Option<u64>,
+    /// Leave out `@test` functions, as in a program that is built. Otherwise
+    /// only the tests of other packages are left out, but not their helpers.
+    pub drop_tests: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { target: Target::CORTEX_M, cpu_mhz: None, stack_size: None }
+        Options { target: Target::CORTEX_M, cpu_mhz: None, stack_size: None, drop_tests: false }
     }
 }
 
@@ -124,7 +127,12 @@ pub fn analyze_package(path: &Path, mut packages: Packages, opts: &Options) -> R
     if let Some(p) = &packages.problem {
         return Err(p.to_string());
     }
-    // names in messages are relative to where the user is
+    shorten(&mut packages);
+    Ok(analyze_with(&path.display().to_string(), &text, Loader::Packages(packages, HashMap::new()), opts))
+}
+
+/// Names in messages are relative to where the user is.
+fn shorten(packages: &mut Packages) {
     if let Ok(here) = std::env::current_dir() {
         for p in &mut packages.list {
             if let Ok(short) = p.dir.strip_prefix(&here) {
@@ -132,7 +140,47 @@ pub fn analyze_package(path: &Path, mut packages: Packages, opts: &Options) -> R
             }
         }
     }
-    Ok(analyze_with(&path.display().to_string(), &text, Loader::Packages(packages, HashMap::new()), opts))
+}
+
+/// Analyze modules of a program, given relative to its directory, without a
+/// main file. The result also has their names in the source map.
+pub fn analyze_modules(
+    files: &[PathBuf],
+    mut packages: Packages,
+    opts: &Options,
+) -> Result<(Analysis, Vec<PathBuf>), String> {
+    if let Some(p) = &packages.problem {
+        return Err(p.to_string());
+    }
+    shorten(&mut packages);
+    let mut places = Vec::new();
+    for f in files {
+        let path = f.with_extension("");
+        let names: Vec<String> = path.iter().map(|c| c.to_string_lossy().into_owned()).collect();
+        places.push(Place { package: 0, rel: f.clone(), name: names.join("::") });
+    }
+    let names = places.iter().map(|p| packages.file(p)).collect();
+    let opts = opts.clone();
+    let a = with_stack(move || {
+        let mut diags = Diags::new();
+        let loader = Loader::Packages(packages, HashMap::new());
+        let (file, mut mods) = load_with("tests", "", &places, &loader, &mut diags);
+        select(&mut mods, &opts);
+        verify(file, &mods, diags, &opts, None).0
+    });
+    Ok((a, names))
+}
+
+/// Leaves out the tests that are not wanted.
+fn select(mods: &mut [check::Module], opts: &Options) {
+    for m in mods {
+        let other = m.package != 0;
+        m.ast.items.retain(|i| match i {
+            ast::Item::Fn(f) if opts.drop_tests => !f.is_test(),
+            ast::Item::Fn(f) if other => !f.is_test_case(),
+            _ => true,
+        });
+    }
 }
 
 /// Analyze `text` as the root module, loading imports through `loader`.
@@ -151,13 +199,35 @@ fn parse_file(map: &mut SourceMap, name: &str, text: &str, diags: &mut Diags) ->
 /// Load the root module and, transitively, every module it imports. Each
 /// module is loaded once, so import cycles are fine.
 pub fn load_modules(name: &str, text: &str, loader: &Loader, diags: &mut Diags) -> (SourceMap, Vec<check::Module>) {
+    load_with(name, text, &[], loader, diags)
+}
+
+/// The same with more modules that need not be imported.
+fn load_with(
+    name: &str,
+    text: &str,
+    more: &[Place],
+    loader: &Loader,
+    diags: &mut Diags,
+) -> (SourceMap, Vec<check::Module>) {
     let mut map = SourceMap::new(name);
     let root = parse_file(&mut map, name, text, diags);
-    let mut mods = vec![check::Module { name: String::new(), ast: root, imports: Vec::new() }];
+    let mut mods = vec![check::Module { name: String::new(), ast: root, package: 0, imports: Vec::new() }];
     let packages = loader.packages();
-    // the package of each module
-    let mut owner = vec![0];
     let mut index: HashMap<String, usize> = HashMap::new();
+    for place in more {
+        match loader.load(&packages, place) {
+            Ok((display, src)) => {
+                let ast = parse_file(&mut map, &display, &src, diags);
+                index.insert(place.name.clone(), mods.len());
+                mods.push(check::Module { name: place.name.clone(), ast, package: place.package, imports: vec![] });
+            }
+            Err(why) => {
+                let msg = format!("cannot read `{}`: {}", packages.file(place).display(), why);
+                diags.push(Diagnostic::error("E1009", crate::diag::Span::DUMMY, msg));
+            }
+        }
+    }
     let mut i = 0;
     while i < mods.len() {
         let imports: Vec<ast::ImportDecl> = mods[i]
@@ -168,15 +238,15 @@ pub fn load_modules(name: &str, text: &str, loader: &Loader, diags: &mut Diags) 
             .collect();
         for imp in imports {
             let path: Vec<&str> = imp.path.iter().map(|s| s.name.as_str()).collect();
-            let place = packages.locate(owner[i], &path);
+            let place = packages.locate(mods[i].package, &path);
             let target = match index.get(&place.name) {
                 Some(&t) => Some(t),
                 None => match loader.load(&packages, &place) {
                     Ok((display, src)) => {
                         let ast = parse_file(&mut map, &display, &src, diags);
                         let t = mods.len();
-                        mods.push(check::Module { name: place.name.clone(), ast, imports: Vec::new() });
-                        owner.push(place.package);
+                        let (name, package) = (place.name.clone(), place.package);
+                        mods.push(check::Module { name, ast, package, imports: Vec::new() });
                         index.insert(place.name.clone(), t);
                         Some(t)
                     }
@@ -210,7 +280,8 @@ pub fn load_modules(name: &str, text: &str, loader: &Loader, diags: &mut Diags) 
 /// Like [`analyze_with`], but on the current thread.
 pub fn analyze_here(name: &str, text: &str, loader: &Loader, opts: &Options) -> Analysis {
     let mut diags = Diags::new();
-    let (file, mods) = load_modules(name, text, loader, &mut diags);
+    let (file, mut mods) = load_modules(name, text, loader, &mut diags);
+    select(&mut mods, opts);
     verify(file, &mods, diags, opts, None).0
 }
 
@@ -218,7 +289,8 @@ pub fn analyze_here(name: &str, text: &str, loader: &Loader, opts: &Options) -> 
 /// make sense of is indexed even if there are errors in the syntax.
 pub fn analyze_and_index(name: &str, text: &str, loader: &Loader, opts: &Options) -> (Analysis, Index) {
     let mut diags = Diags::new();
-    let (file, mods) = load_modules(name, text, loader, &mut diags);
+    let (file, mut mods) = load_modules(name, text, loader, &mut diags);
+    select(&mut mods, opts);
     let index = Index::new(&mods);
     let (a, index) = verify(file, &mods, diags, opts, Some(index));
     let mut index = index.unwrap_or_default();

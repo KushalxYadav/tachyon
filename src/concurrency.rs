@@ -162,7 +162,8 @@ pub fn verify(prog: &Program, diags: &mut Diags) {
         .iter()
         .map(|f| {
             let mut w = Walk { facts: FnFacts::default(), critical: 0 };
-            if let Some(b) = &f.body {
+            // while a test runs, nothing else does
+            if let Some(b) = f.body.as_ref().filter(|_| !f.attrs.test) {
                 w.block(b);
             }
             // calling a handler is already E4204; following the call would only
@@ -188,7 +189,7 @@ pub fn verify(prog: &Program, diags: &mut Diags) {
     // still be called from C (a super-loop, a HAL callback). It is analysed as
     // a background context of its own: callers first, so that a helper used
     // only inside their critical sections stays protected.
-    let mut covered = vec![false; prog.fns.len()];
+    let mut covered: Vec<bool> = prog.fns.iter().map(|f| f.attrs.test).collect();
     let cover = |root: usize, covered: &mut Vec<bool>| {
         let mut stack = vec![root];
         while let Some(f) = stack.pop() {

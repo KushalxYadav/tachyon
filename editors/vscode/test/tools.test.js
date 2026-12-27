@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { findCompiler, runArguments } = require("../src/tools");
+const { findCompiler, runArguments, testArguments } = require("../src/tools");
 
 function folder(t, files) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tachyon-vscode-"));
@@ -34,6 +34,14 @@ test("the compiler is found", (t) => {
   // a directory is no compiler, and the open folder is not searched
   assert.equal(findCompiler("home", { env: { PATH: dir }, home }), undefined);
   assert.equal(findCompiler("tyc", { env: { PATH: `.${path.delimiter}` }, home: at("none"), folder: at("work") }), undefined);
+});
+
+test("tests of a package, a file or alone", (t) => {
+  const dir = folder(t, ["p/tachyon.toml", "p/a/b.ty", "c.ty"]);
+  const at = (p) => path.join(dir, p);
+  assert.deepEqual(testArguments(at("p/a/b.ty")), ["test"]);
+  assert.deepEqual(testArguments(at("c.ty")), ["test", at("c.ty")]);
+  assert.deepEqual(testArguments(at("p/a/b.ty"), "half"), ["test", at("p/a/b.ty"), "--only", "half"]);
 });
 
 test("a C file of the same name is linked", (t) => {

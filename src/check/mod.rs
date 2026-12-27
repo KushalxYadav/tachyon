@@ -61,6 +61,8 @@ pub(crate) struct FnCtx {
     pub in_const: bool,
     /// Loop depth at the entry of each enclosing `critical` block.
     pub critical: Vec<usize>,
+    /// The body of a `@test` function.
+    pub test: bool,
 }
 
 impl Default for FnCtx {
@@ -72,6 +74,7 @@ impl Default for FnCtx {
             loops: Vec::new(),
             in_const: false,
             critical: Vec::new(),
+            test: false,
         }
     }
 }
@@ -117,7 +120,7 @@ pub(crate) const RESERVED_TYPES: &[&str] = &[
 
 pub(crate) const RESERVED_VALUES: &[&str] = &[
     "abs", "min", "max", "clamp", "sqrt", "sin", "cos", "tan", "atan2", "print", "println", "trace", "Some", "None",
-    "Ok", "Err",
+    "Ok", "Err", "assert",
 ];
 
 pub struct Checker<'a> {
@@ -163,13 +166,15 @@ pub struct Module {
     /// `""` for the root, else the import path (`sensors::imu`).
     pub name: String,
     pub ast: ast::Program,
+    /// 0 for the program itself.
+    pub package: usize,
     /// (local name, module index) for every `import` in this module.
     pub imports: Vec<(ast::Ident, usize)>,
 }
 
 /// Type-check a single-file program, producing typed HIR.
 pub fn check(prog: &ast::Program, diags: &mut Diags) -> Program {
-    check_modules(&[Module { name: String::new(), ast: prog.clone(), imports: Vec::new() }], diags)
+    check_modules(&[Module { name: String::new(), ast: prog.clone(), package: 0, imports: Vec::new() }], diags)
 }
 
 /// Type-check a whole program made of modules (module 0 is the root).
@@ -421,7 +426,7 @@ impl<'a> Checker<'a> {
             if fid != usize::MAX && !self.p.fns[fid].is_extern {
                 let f = &self.p.fns[fid];
                 let ok_ret = matches!(f.ret, Type::Void) || f.ret == Type::num(NumKind::I32);
-                if !f.params.is_empty() || !ok_ret || f.attrs.is_task {
+                if !f.params.is_empty() || !ok_ret || f.attrs.is_task || f.attrs.test {
                     let sp = f.name_span;
                     self.err(
                         Diagnostic::error("E2017", sp, "invalid signature for entry point `main`")
@@ -437,7 +442,8 @@ impl<'a> Checker<'a> {
     fn collect_item(&mut self, item: &ast::Item) {
         let cur = self.cur;
         match item {
-            ast::Item::Import(_) | ast::Item::Impl(_) => {}
+            ast::Item::Import(_) => {}
+            ast::Item::Impl(i) => self.no_tests(&i.fns),
             ast::Item::Static(st) => {
                 self.no_attrs(&st.attrs, "static");
                 self.ident_ok(&st.name.name, st.name.span);
@@ -469,6 +475,7 @@ impl<'a> Checker<'a> {
             }
             ast::Item::Trait(t) => {
                 self.no_attrs(&t.attrs, "trait");
+                self.no_tests(&t.fns);
                 if self.declare_type(&t.name, t.public) {
                     self.declare_trait(t);
                 }
@@ -835,6 +842,15 @@ impl<'a> Checker<'a> {
                 a.span,
                 format!("attribute `@{}` is not allowed on {} declarations", a.name.name, what),
             ));
+        }
+    }
+
+    fn no_tests(&mut self, fns: &[ast::FnDecl]) {
+        for a in fns.iter().flat_map(|f| &f.attrs).filter(|a| a.name.name == "test") {
+            self.err(
+                Diagnostic::error("E0102", a.span, "a function of a type or trait cannot be `@test`")
+                    .help("write the test as a function outside of the block"),
+            );
         }
     }
 
@@ -2075,9 +2091,27 @@ impl<'a> Checker<'a> {
                     };
                     out.task_rate_hz = self.rate(rate, "task");
                 }
+                "test" => {
+                    if a.has_parens {
+                        self.err(Diagnostic::error("E0102", a.span, "`@test` takes no arguments"));
+                    }
+                    if is_extern {
+                        self.err(Diagnostic::error("E0102", a.span, "`@test` cannot be applied to extern functions"));
+                        continue;
+                    }
+                    if attrs.len() > 1 {
+                        self.err(
+                            Diagnostic::error("E0102", a.span, "`@test` cannot be combined with other attributes")
+                                .help("call the function that has them from the test"),
+                        );
+                    }
+                    out.test = true;
+                }
                 _ => {
                     let mut d = Diagnostic::error("E0102", a.name.span, format!("unknown attribute `@{}`", n));
-                    if let Some(s) = suggest(n, ["realtime", "stack_max", "task", "isr", "wcet_max"].into_iter()) {
+                    if let Some(s) =
+                        suggest(n, ["realtime", "stack_max", "task", "isr", "wcet_max", "test"].into_iter())
+                    {
                         d = d.help(format!("did you mean `@{}`?", s));
                     }
                     self.err(d);
@@ -2090,7 +2124,7 @@ impl<'a> Checker<'a> {
     pub(crate) fn check_body(&mut self, fid: usize, body: &ast::Block) {
         let f = &self.p.fns[fid];
         let ret = f.ret.clone();
-        let mut fx = FnCtx { locals: f.locals.clone(), ret: ret.clone(), ..FnCtx::default() };
+        let mut fx = FnCtx { locals: f.locals.clone(), ret: ret.clone(), test: f.attrs.test, ..FnCtx::default() };
         for (i, l) in f.locals.iter().enumerate() {
             fx.scopes[0].insert(l.name.clone(), i);
         }

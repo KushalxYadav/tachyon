@@ -335,6 +335,8 @@ pub struct FnAttrs {
     /// `@wcet_max(N)`: fn — verified worst-case execution time budget in
     /// cycles; extern — its declared worst case.
     pub wcet_max: Option<(u64, Span)>,
+    /// `@test`: only there for `tyc test`.
+    pub test: bool,
 }
 
 /// Code that something other than Tachyon code starts: `main`, a task or an
@@ -408,6 +410,13 @@ pub struct FnDef {
     /// Locals; the first `params.len()` entries are the parameters.
     pub locals: Vec<Local>,
     pub body: Option<Block>,
+}
+
+impl FnDef {
+    /// A test itself, not a helper of tests.
+    pub fn is_test_case(&self) -> bool {
+        self.attrs.test && self.params.is_empty() && self.ret == Type::Void && self.instance_of.is_none()
+    }
 }
 
 /// States that a function accepts and leaves behind (`where p.m in A -> B`).
@@ -551,6 +560,8 @@ pub enum ExprKind {
     Builtin(Builtin, Vec<Expr>),
     Print {
         newline: bool,
+        /// Reports a failed `assert`; the text is for `testing::Outcome`.
+        failure: bool,
         pieces: Vec<String>,
         args: Vec<Expr>,
     },

@@ -23,7 +23,7 @@ The parser expected a different token. The message names what was expected.
 
 ### E0102 — invalid attribute
 
-Unknown attribute, attribute on the wrong item, or malformed attribute arguments. Known attributes: @realtime, @stack_max(BYTES), @task(rate = F[Hz]).
+Unknown attribute, attribute on the wrong item, or malformed attribute arguments. Known attributes: @realtime, @stack_max(BYTES), @wcet_max(CYCLES), @task(rate = F[Hz]), @isr(priority = N), @test.
 
 ## Names
 
@@ -286,3 +286,9 @@ With `--cpu-mhz`, every `@task`, and every `@isr` with a `rate`, must be done be
 ### E4303 — interrupt left out of the timing proof
 
 A warning. With `--cpu-mhz`, an `@isr` without a `rate` is assumed never to come. Say how often it can come at most: `@isr(priority = 3, rate = 1[kHz])`.
+
+## Tests
+
+### E4401 — test code outside of a test
+
+`assert`, and functions marked `@test`, can only be used in `@test` functions. They are left out of the program that `tyc build`, `run` and `emit-c` make. In a program, an error is a value: return `Option` or `Result`.

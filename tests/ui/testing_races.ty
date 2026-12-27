@@ -1,0 +1,8 @@
+// Tests run alone, so they cannot race; the rest of the program still can.
+static mut COUNT: i32 = 0;
+static mut OTHER: i32 = 0;
+@isr(priority = 2) fn tick() { COUNT = COUNT + 1; OTHER = 1; }
+fn read() -> i32 { return critical_read(); }
+fn critical_read() -> i32 { let mut v = 0; critical { v = COUNT; } return v; }
+fn careless() -> i32 { return OTHER; } //~ E4201
+@test fn counts() { COUNT = 5; tick(); assert(read() == 6); assert(COUNT == 6); assert(careless() == 1); }

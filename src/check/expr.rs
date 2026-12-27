@@ -299,7 +299,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Operand of a binary operator; fsm state paths are allowed for `==`/`!=`.
-    fn operand(&mut self, e: &ast::Expr, allow_state: bool) -> Expr {
+    pub(crate) fn operand(&mut self, e: &ast::Expr, allow_state: bool) -> Expr {
         if let ast::ExprKind::Path(p) = &e.kind {
             return self.path(p, e.span, None, allow_state);
         }

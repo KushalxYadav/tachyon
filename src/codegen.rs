@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 use crate::ast::{BinOp, UnOp};
 use crate::hir::*;
 use crate::order::{self, Operand};
+use crate::testing;
 
 pub struct CodegenOptions {
     /// Emit `int main(void)` calling `fn main` if present.
@@ -294,7 +295,8 @@ fn user_mangle(cname: &str) -> String {
 /// shortened if need be: `claim` tells names apart.
 fn flat(name: &str) -> String {
     let plain = name.replace("::", "__");
-    if !name.contains('<') {
+    // `tyc test` takes files that cannot be imported, such as `my-test.ty`
+    if plain.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return plain;
     }
     let mut out = String::new();
@@ -378,6 +380,8 @@ struct Gen<'a> {
     // usage
     uses_math: bool,
     uses_stdio: bool,
+    uses_failures: bool,
+    uses_from: bool,
     uses_trace: bool,
     used_consts: HashSet<usize>,
     used_statics: HashSet<usize>,
@@ -876,8 +880,6 @@ impl<'a> Gen<'a> {
                 format!("{} = {}", p, self.cn.states[*fsm][*s])
             }
             ExprKind::Call(fid, args) => {
-                let f = &self.p.fns[*fid];
-                let _ = f;
                 let name = self.cn.fns[*fid].clone();
 
                 // mutable arguments are places: take their address after evaluation
@@ -887,10 +889,16 @@ impl<'a> Gen<'a> {
                         vals[i] = format!("&{}", vals[i]);
                     }
                 }
+                if self.p.fns[*fid].attrs.test && self.p.fns[self.fid].is_test_case() {
+                    self.uses_from = true;
+                    let (lo, hi) = (e.span.lo, e.span.hi);
+                    self.line(&format!("tyrt_from[0] = {}u;", lo));
+                    self.line(&format!("tyrt_from[1] = {}u;", hi));
+                }
                 format!("{}({})", name, vals.join(", "))
             }
             ExprKind::Builtin(b, args) => self.builtin(*b, args, &e.ty),
-            ExprKind::Print { newline, pieces, args } => self.print(*newline, pieces, args),
+            ExprKind::Print { newline, failure, pieces, args } => self.print(*newline, *failure, pieces, args),
             ExprKind::Trace(tag, x) => {
                 self.uses_trace = true;
                 let xs = self.expr(x);
@@ -1226,7 +1234,7 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn print(&mut self, newline: bool, pieces: &[String], args: &[Expr]) -> String {
+    fn print(&mut self, newline: bool, failure: bool, pieces: &[String], args: &[Expr]) -> String {
         self.uses_stdio = true;
         let ops: Vec<Operand> = args.iter().map(Operand::value).collect();
         let vals = self.operands(&ops);
@@ -1241,7 +1249,12 @@ impl<'a> Gen<'a> {
                 match &a.ty {
                     Type::Num(k, u) => {
                         if k.is_float() {
-                            fmt.push_str("%g");
+                            // the sides of a failed comparison can be very close
+                            fmt.push_str(match (failure, k.defaulted()) {
+                                (false, _) => "%g",
+                                (true, NumKind::F32) => testing::EXACT_F32,
+                                (true, _) => testing::EXACT_F64,
+                            });
                             self.uses_math = true;
                             cargs.push(format!("{}((double){})", self.h("tyrt_shown".into()), v));
                         } else if k.is_signed() {
@@ -1276,11 +1289,21 @@ impl<'a> Gen<'a> {
         if newline {
             fmt.push('\n');
         }
+        if failure && !self.p.fns[self.fid].is_test_case() {
+            // in a helper: also say which line of the test called it
+            self.uses_from = true;
+            fmt = fmt.replacen('\n', " %lu %lu\n", 1);
+            cargs.splice(0..0, ["tyrt_from[0]".to_string(), "tyrt_from[1]".to_string()]);
+        }
         if fmt.is_empty() {
             return "((void)0)".into(); // `print("")`; C compilers warn about it
         }
         let mut all = vec![c_str(&fmt)];
         all.extend(cargs);
+        if failure {
+            self.uses_failures = true;
+            return format!("(void)(tyrt_failed() && printf({}) > 0)", all.join(", "));
+        }
         format!("printf({})", all.join(", "))
     }
 
@@ -1868,10 +1891,16 @@ const IEEE_ONLY: &str = "\
 /// Generate the complete C11 translation unit for a verified program.
 pub fn generate(p: &Program, opts: &CodegenOptions) -> String {
     let (p, emit_main) = (p.clone(), opts.emit_main);
-    crate::driver::with_stack(move || generate_here(&p, &CodegenOptions { emit_main }))
+    crate::driver::with_stack(move || generate_here(&p, &CodegenOptions { emit_main }, &[]))
 }
 
-fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
+/// The same with a `main` that runs the test whose number it gets.
+pub fn generate_tests(p: &Program, tests: &[usize]) -> String {
+    let (p, tests) = (p.clone(), tests.to_vec());
+    crate::driver::with_stack(move || generate_here(&p, &CodegenOptions { emit_main: false }, &tests))
+}
+
+fn generate_here(p: &Program, opts: &CodegenOptions, tests: &[usize]) -> String {
     let mut g = Gen {
         cn: CNames::new(p),
         p,
@@ -1879,6 +1908,8 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
         type_seen: HashSet::new(),
         uses_math: false,
         uses_stdio: false,
+        uses_failures: false,
+        uses_from: false,
         uses_trace: false,
         used_consts: HashSet::new(),
         used_statics: HashSet::new(),
@@ -1909,8 +1940,11 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
     if g.uses_math {
         out.push_str("#include <math.h>\n");
     }
-    if g.uses_stdio {
+    if g.uses_stdio || !tests.is_empty() {
         out.push_str("#include <stdio.h>\n");
+    }
+    if !tests.is_empty() {
+        out.push_str("#include <stdlib.h>\n");
     }
     out.push('\n');
     let after_includes = out.len();
@@ -1928,6 +1962,18 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
             out.push_str(d);
         }
         out.push('\n');
+    }
+    if g.uses_failures || !tests.is_empty() {
+        let _ = write!(
+            out,
+            "/* ---- tests: counts a failed `assert`, and says whether to report it ---- */\n\
+             static unsigned long tyrt_failures;\n\
+             static inline bool tyrt_failed(void) {{ return ++tyrt_failures <= {}u; }}\n\n",
+            testing::MAX_REPORTS
+        );
+    }
+    if g.uses_from {
+        out.push_str("/* where the test called a helper */\nstatic unsigned long tyrt_from[2];\n\n");
     }
     if g.uses_trace {
         out.push_str(
@@ -2059,6 +2105,22 @@ fn generate_here(p: &Program, opts: &CodegenOptions) -> String {
             }
         }
     }
+    if !tests.is_empty() {
+        out.push_str("int main(int argc, char **argv) {\n    (void)setvbuf(stdout, NULL, _IOLBF, BUFSIZ);\n");
+        out.push_str("    switch (argc > 1 ? atoi(argv[1]) : -1) {\n");
+        for (i, t) in tests.iter().enumerate() {
+            let _ = writeln!(out, "    case {}: {}(); break;", i, g.cn.fns[*t]);
+        }
+        let _ = write!(
+            out,
+            "    default: return 2;\n    }}\n    if (tyrt_failures > {max}u) {{\n        \
+             printf(\"\\001+%lu\\n\", tyrt_failures - {max}u);\n    }}\n    \
+             return tyrt_failures ? {} : {};\n}}\n",
+            testing::BAD,
+            testing::GOOD,
+            max = testing::MAX_REPORTS,
+        );
+    }
     if out.contains("float") || out.contains("double") {
         out.insert_str(after_includes, IEEE_ONLY);
     }
@@ -2095,6 +2157,8 @@ pub fn header(p: &Program, guard: &str) -> String {
         type_seen: HashSet::new(),
         uses_math: false,
         uses_stdio: false,
+        uses_failures: false,
+        uses_from: false,
         uses_trace: false,
         used_consts: HashSet::new(),
         used_statics: HashSet::new(),

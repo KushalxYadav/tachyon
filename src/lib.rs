@@ -27,5 +27,6 @@ pub mod parser;
 pub mod realtime;
 pub mod recursion;
 pub mod symbols;
+pub mod testing;
 pub mod units;
 pub mod wcet;

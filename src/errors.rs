@@ -27,7 +27,8 @@ catalog! {
         "The parser expected a different token. The message names what was expected.",
     "E0102" => "invalid attribute":
         "Unknown attribute, attribute on the wrong item, or malformed attribute arguments.\n\
-         Known attributes: @realtime, @stack_max(BYTES), @task(rate = F[Hz]).",
+         Known attributes: @realtime, @stack_max(BYTES), @wcet_max(CYCLES),\n\
+         @task(rate = F[Hz]), @isr(priority = N), @test.",
     // ---- names -----------------------------------------------------------
     "E1001" => "undefined name":
         "A variable, constant, function or variant was referenced but never declared in scope.",
@@ -242,7 +243,12 @@ catalog! {
          if the total load is above 100%.",
     "E4303" => "interrupt left out of the timing proof":
         "A warning. With `--cpu-mhz`, an `@isr` without a `rate` is assumed never to come. Say how\n\
-         often it can come at most: `@isr(priority = 3, rate = 1[kHz])`."
+         often it can come at most: `@isr(priority = 3, rate = 1[kHz])`.",
+    // ---- tests -----------------------------------------------------------
+    "E4401" => "test code outside of a test":
+        "`assert`, and functions marked `@test`, can only be used in `@test` functions. They are\n\
+         left out of the program that `tyc build`, `run` and `emit-c` make. In a program, an\n\
+         error is a value: return `Option` or `Result`."
 }
 
 /// The catalog rendered as Markdown (the source of `docs/ERRORS.md`).
@@ -261,6 +267,7 @@ pub fn markdown() -> String {
         ("E41", "Verified finite state machines"),
         ("E42", "Interrupts and shared state"),
         ("E43", "Execution time"),
+        ("E44", "Tests"),
     ];
     for (prefix, title) in groups {
         out.push_str(&format!("\n## {}\n", title));

@@ -238,6 +238,7 @@ impl Server {
         let target = settings.get("target").str().and_then(Target::from_name).unwrap_or(Target::CORTEX_M);
         let stack = positive(settings.get("stackSize")).map(|n| n as u64);
         self.project.reset(Options {
+            drop_tests: false,
             target,
             cpu_mhz: positive(settings.get("cpuMhz")),
             // other targets have no interrupts that share a stack

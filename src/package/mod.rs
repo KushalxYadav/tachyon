@@ -100,6 +100,13 @@ fn normal(p: &Path) -> PathBuf {
     out
 }
 
+/// `file` relative to the package in `dir`.
+pub fn inside(dir: &Path, file: &Path) -> Option<PathBuf> {
+    let here = std::env::current_dir().ok()?;
+    let full = normal(&here.join(file));
+    full.strip_prefix(normal(&here.join(dir))).ok().map(Path::to_path_buf)
+}
+
 /// The directory of the package that a file or directory belongs to.
 pub fn find(at: &Path) -> Option<PathBuf> {
     let at = normal(&std::path::absolute(at).ok()?);

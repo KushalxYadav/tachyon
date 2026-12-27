@@ -450,6 +450,12 @@ impl<'a> Checker<'a> {
                 );
             }
         }
+        if let Some(a) = f.attrs.iter().find(|a| a.name.name == "test" && f.is_test_case()) {
+            self.err(
+                Diagnostic::error("E0102", a.span, "a generic function without parameters cannot be `@test`")
+                    .note("nothing says for which types it should run"),
+            );
+        }
         let mut f = f.clone();
         f.attrs.retain(|a| a.name.name != "task" && a.name.name != "isr");
         let f = &f;

@@ -126,7 +126,7 @@ impl<'a> Checker<'a> {
             ix.inferred.push((name.span, t.clone()));
         }
         let (head, full, owner) = (name.span, name.span, None);
-        ix.define(name.span, Def { kind, name: name.name.clone(), head, full, mutable, ty: shown, owner });
+        ix.define(name.span, Def { kind, name: name.name.clone(), head, full, mutable, test: false, ty: shown, owner });
     }
 
     /// The function of the trait that `gf` is, as `t` has it.

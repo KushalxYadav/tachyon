@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use tachyon::codegen::{self, CodegenOptions};
-use tachyon::driver::{analyze_package, Analysis, Options};
+use tachyon::driver::{analyze_modules, analyze_package, Analysis, Options};
 use tachyon::hir::Target;
 use tachyon::package::{self, commands, Mode};
+use tachyon::testing;
 
 const USAGE: &str = "\
 tyc — the Tachyon compiler
@@ -17,6 +18,9 @@ USAGE:
     tyc emit-c <file.ty> [-o out.c] [--header out.h] [--target T]
     tyc build  <file.ty> [-o exe] [--cc CC] [--link file.c]... [--cflag F]... [--target T]
     tyc run    <file.ty> [--cc CC] [--link file.c]... [--cflag F]... [--trace]
+    tyc test   [file.ty] [--only NAME] [--show-output] [--timeout SECONDS] [--cc CC]
+                     [--link file.c]... [--cflag F]...
+                     run the `@test` functions of a file, or of the whole package
     tyc stack-check <file.ty> [--cc CC] [--cflag F]...
                      compare the frame model (target host) with the C compiler's
                      -fstack-usage report for the generated code
@@ -57,6 +61,9 @@ struct Args {
     version: Option<String>,
     rev: Option<String>,
     mode: Mode,
+    only: Option<String>,
+    show_output: bool,
+    timeout: u64,
     /// C files of the packages.
     sources: Vec<PathBuf>,
 }
@@ -82,6 +89,9 @@ fn parse_args() -> Result<Args, String> {
         version: None,
         rev: None,
         mode: Mode::Online,
+        only: None,
+        show_output: false,
+        timeout: 60,
         sources: Vec::new(),
     };
     while let Some(x) = it.next() {
@@ -117,6 +127,13 @@ fn parse_args() -> Result<Args, String> {
                 }
             }
             "--trace" => a.trace = true,
+            "--only" if a.cmd == "test" => a.only = Some(val("--only")?),
+            "--show-output" if a.cmd == "test" => a.show_output = true,
+            "--timeout" if a.cmd == "test" => {
+                let v = val("--timeout")?;
+                let n = v.parse().ok().filter(|n| *n > 0);
+                a.timeout = n.ok_or(format!("error: `--timeout` expects seconds, found `{}`", v))?;
+            }
             "--lib" if a.cmd == "new" => a.lib = true,
             "--version" if a.cmd == "add" => a.version = Some(val("--version")?),
             "--rev" if a.cmd == "add" => a.rev = Some(val("--rev")?),
@@ -159,7 +176,8 @@ fn load(a: &mut Args) -> Result<Analysis, ExitCode> {
     let an = match analyze_package(
         &file,
         packages,
-        &Options { target: a.target, cpu_mhz: a.cpu_mhz, stack_size: a.stack_size },
+        // `check` is for everything, the others make a program
+        &Options { target: a.target, cpu_mhz: a.cpu_mhz, stack_size: a.stack_size, drop_tests: a.cmd != "check" },
     ) {
         Ok(an) => an,
         Err(e) => {
@@ -368,6 +386,7 @@ fn run() -> Result<(), ExitCode> {
                 }
             }
         }
+        "test" => test(a),
         "stack-check" => stack_check(a),
         "lsp" => match tachyon::lsp::serve() {
             0 => Ok(()),
@@ -378,6 +397,70 @@ fn run() -> Result<(), ExitCode> {
             Err(ExitCode::from(2))
         }
     }
+}
+
+/// Run tests, each in a process of its own.
+fn test(mut a: Args) -> Result<(), ExitCode> {
+    let wrong = |e: String| {
+        eprintln!("error: {}", e);
+        ExitCode::from(2)
+    };
+    let given = a.file.as_ref().map(PathBuf::from);
+    if let Some(f) = given.as_ref().filter(|f| !f.is_file()) {
+        return Err(wrong(format!("there is no file `{}`; to choose tests by name, use `--only`", f.display())));
+    }
+    let packages = package::for_file(given.as_deref().unwrap_or(Path::new("main.ty")), a.mode);
+    let dir = packages.list[0].dir.clone();
+    let files = match &given {
+        Some(f) => {
+            let out = || wrong(format!("`{}` is not in {}", f.display(), dir.display()));
+            vec![package::inside(&dir, f).ok_or_else(out)?]
+        }
+        None if packages.files.is_empty() => {
+            return Err(wrong("there is no `tachyon.toml` here or in a directory above; give a file".into()));
+        }
+        None => testing::files_in(&dir),
+    };
+    a.sources = packages.list.iter().flat_map(|p| p.c.clone()).collect();
+    let (an, names) =
+        analyze_modules(&files, packages, &Options { target: a.target, ..Options::default() }).map_err(wrong)?;
+    eprint!("{}", an.file.render_all(&an.diags));
+    let Some(p) = an.program.as_ref().filter(|_| an.ok()) else { return Err(ExitCode::from(1)) };
+    let tests = testing::cases(p, &an.file, &names, a.only.as_deref());
+    if tests.is_empty() {
+        return match &a.only {
+            Some(n) => Err(wrong(format!("no test has `{}` in its name", n))),
+            None => {
+                println!("no tests; a test is a function `@test fn name() {{ .. }}`");
+                Ok(())
+            }
+        };
+    }
+    let work = work_dir();
+    let (c_path, exe) = (work.join("tests.c"), work.join("tests"));
+    let done = (|| {
+        std::fs::write(&c_path, codegen::generate_tests(p, &tests))
+            .map_err(|e| wrong(format!("cannot write `{}`: {}", c_path.display(), e)))?;
+        compile_c(&a, &c_path, &exe, &[])?;
+        let mut failed = 0;
+        for (i, t) in tests.iter().enumerate() {
+            let o = testing::run(&exe, i, std::time::Duration::from_secs(a.timeout));
+            println!("{} {}", if o.ok() { "ok    " } else { "FAILED" }, p.fns[*t].name);
+            if !o.ok() {
+                failed += 1;
+                print!("{}", o.show(&an.file));
+            } else if a.show_output {
+                print!("{}", o.printed());
+            }
+        }
+        println!("{} passed, {} failed", tests.len() - failed, failed);
+        if failed > 0 {
+            return Err(ExitCode::from(1));
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    done
 }
 
 /// Cross-check the abstract frame model against the C compiler's own

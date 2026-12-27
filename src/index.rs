@@ -42,6 +42,8 @@ pub struct Def {
     /// All of it, with its attributes.
     pub full: Span,
     pub mutable: bool,
+    /// A function that `tyc test` runs.
+    pub test: bool,
     /// The type of a parameter or variable.
     pub ty: Option<String>,
     /// The type or trait that it belongs to.
@@ -130,7 +132,7 @@ impl Index {
     }
 
     fn simple(&mut self, name: &ast::Ident, kind: Kind, full: Span, owner: Option<Span>) {
-        let def = Def { kind, name: name.name.clone(), head: full, full, mutable: false, ty: None, owner };
+        let def = Def { kind, name: name.name.clone(), head: full, full, mutable: false, test: false, ty: None, owner };
         self.define(name.span, def);
     }
 
@@ -165,6 +167,7 @@ impl Index {
             head: Span { lo: full.lo, hi: end },
             full,
             mutable: false,
+            test: owner.is_none() && f.is_test_case(),
             ty: None,
             owner: owner.map(|o| o.span),
         };

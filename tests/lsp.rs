@@ -329,6 +329,8 @@ fn hold<S: Sensor<[m]>>(mut s: S, target: f32[m]) -> f32[N] {
     return min(off «22»* 2.0[N/«23»m], «24»LIMIT);
 }
 
+@test fn climbs() { let mut l = Lidar { height: 1.0[m], count: 0 }; assert(hold(mut l, 2.0[m]) == 2.0[N]); }
+
 fn main() {
     let mut lidar = Lidar { height: 9.0[m], count: 0 };
     let mode = Mode::«31»Fast;
@@ -405,7 +407,7 @@ fn names_lead_to_their_declarations() {
     };
     assert_eq!((refs(&mut c, true), refs(&mut c, false)), (3, 1));
     let v = c.at("textDocument/documentHighlight", FILE, at[&12], vec![]).unwrap();
-    assert_eq!(v.items().len(), 4);
+    assert_eq!(v.items().len(), 5);
     let v = c.ask("workspace/symbol", obj([("query", "read".into())])).unwrap();
     assert_eq!(v.items().len(), 2);
 }
@@ -419,8 +421,10 @@ fn hints_lenses_and_colours() {
     assert_eq!(labels(&v), [": f32[m]", ": Mode", ": Door", ": f32[N]"]);
     let v = c.ask("textDocument/codeLens", obj([("textDocument", doc())])).unwrap();
     let titles: Vec<&str> = v.items().iter().map(|l| l.at("command.title").str().unwrap()).collect();
-    assert_eq!(titles.len(), 3, "{:?}", titles);
-    assert!(titles[0].contains("B of stack") && titles[1].contains("µs") && titles[2] == "▶ Run", "{:?}", titles);
+    assert_eq!(titles.len(), 4, "{:?}", titles);
+    assert!(titles[0].contains("B of stack") && titles[1].contains("µs"), "{:?}", titles);
+    assert_eq!(titles[2..], ["▶ Run Test", "▶ Run"]);
+    assert_eq!(v.items()[2].at("command.arguments").items()[1].str(), Some("climbs"));
     // an error leaves them where they are
     let broken = c.files[FILE].replace("25.0[N]", "25.0[m]");
     c.change(FILE, &broken);
@@ -428,7 +432,12 @@ fn hints_lenses_and_colours() {
     let now: Vec<&str> = v.items().iter().map(|l| l.at("command.title").str().unwrap()).collect();
     assert_eq!(
         now,
-        [&format!("{} · before the error", titles[0]), &format!("{} · before the error", titles[1]), "▶ Run"]
+        [
+            &format!("{} · before the error", titles[0]),
+            &format!("{} · before the error", titles[1]),
+            "▶ Run Test",
+            "▶ Run"
+        ]
     );
     c.change(FILE, &broken.replace("25.0[m]", "25.0[N]"));
     // every coloured piece of text is one whole word
@@ -448,7 +457,7 @@ fn hints_lenses_and_colours() {
     assert!(words.iter().all(|(w, _)| w.chars().all(|c| c.is_alphanumeric() || c == '_') && *w != "self"));
     let v = c.ask("textDocument/documentSymbol", obj([("textDocument", doc())])).unwrap();
     let names: Vec<&str> = v.items().iter().map(|s| s.get("name").str().unwrap()).collect();
-    assert_eq!(names, ["Sensor", "Lidar", "impl Sensor for Lidar", "Mode", "Door", "LIMIT", "hold", "main"]);
+    assert_eq!(names, ["Sensor", "Lidar", "impl Sensor for Lidar", "Mode", "Door", "LIMIT", "hold", "climbs", "main"]);
     assert_eq!(v.items()[4].get("children").items()[0].get("detail").str(), Some("-> Open"));
 }
 

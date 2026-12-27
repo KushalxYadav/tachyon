@@ -1,0 +1,48 @@
+// What `@test` functions can be, and where they and `assert` can be used.
+struct P { x: i32 }
+impl P {
+    @test fn inside(self) {} //~ E0102
+}
+trait Asks {
+    @test fn asked(self); //~ E0102
+}
+@test(1) fn arguments() {} //~ E0102
+@test @realtime fn both() {} //~ E0102
+@test extern "C" fn outside(); //~ E0102
+@test fn which<T: Num>() {} //~ E0102
+@tests fn misspelled() {} //~ E0102
+
+@test fn helper(x: i32) -> i32 { assert(x > 0); return x; }
+@test fn near<T: Num>(a: T, b: T) { assert(a == b, "{} and {}", a, b); }
+@isr(priority = 1) fn tick() {}
+@task(rate = 10.0[Hz]) fn poll() {}
+
+@test fn right() {
+    assert(true);
+    assert(helper(1) == 1 && !false, "text");
+    near(1.0[m], 2.0[m]);
+    tick(); // a test plays the hardware
+    poll();
+    match Some(1) { Some(v) => assert(v == 1), None => assert(false) }
+    let p = P { x: 1 };
+    assert(p.x != 2, "{{}}");
+}
+
+@test fn wrong() {
+    assert(); //~ E1007
+    assert(1); //~ E2001
+    assert(1.0[m] == 1.0[s]); //~ E2002
+    assert(true, 5); //~ E2015
+    assert(true, "{}"); //~ E2015
+    let x = assert(true); //~ E2011
+    let mut b = true;
+    assert(mut b); //~ E3003
+    assert(P { x: 1 } == P { x: 1 }); //~ E2011
+}
+
+fn program(x: i32) {
+    assert(x == 1); //~ E4401
+    helper(x); //~ E4401
+    near(x, 1); //~ E4401
+}
+const C: i32 = helper(1); //~ E4401 //~ E2014
