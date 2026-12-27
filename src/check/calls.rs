@@ -4,11 +4,12 @@ use super::expr::{error_expr, mk};
 use super::generics::{GArg, Given};
 use super::traits::{Found, ImplFn};
 use super::{ide, join_kind, suggest, Checker, Site, TypeName};
-use crate::ast;
+use crate::ast::{self, BinOp, UnOp};
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
 use crate::order;
 use crate::symbols;
+use crate::testing;
 use crate::units::Unit;
 
 impl<'a> Checker<'a> {
@@ -275,6 +276,7 @@ impl<'a> Checker<'a> {
             "Some" | "Ok" | "Err" => return self.ctor(name, args, sp, expected),
             "print" | "println" => return self.print(name == "println", args, sp),
             "trace" => return self.trace(args, sp),
+            "assert" => return self.assert(args, sp),
             _ => {}
         }
         if let (Some(b), 1) = (Builtin::from_name(name), path.len()) {
@@ -369,6 +371,13 @@ impl<'a> Checker<'a> {
         early: Option<Vec<Expr>>,
         sp: Span,
     ) -> Expr {
+        if self.p.fns[fid].attrs.test && !self.fx.test {
+            let at = self.p.fns[fid].name_span;
+            self.err(
+                Diagnostic::error("E4401", sp, format!("`{}` can only be called from a `@test` function", name))
+                    .secondary(at, "declared `@test` here"),
+            );
+        }
         let all_params = self.p.fns[fid].params.clone();
         let skip = usize::from(recv.is_some());
         let params = &all_params[skip..];
@@ -493,10 +502,103 @@ impl<'a> Checker<'a> {
 
     fn print(&mut self, newline: bool, args: &[ast::CallArg], sp: Span) -> Expr {
         let fname = if newline { "println" } else { "print" };
+        match self.format(fname, newline, args, sp) {
+            Some((pieces, args)) => mk(ExprKind::Print { newline, failure: false, pieces, args }, Type::Void, sp),
+            None => error_expr(sp),
+        }
+    }
+
+    /// `assert(cond)` or `assert(cond, "format", ..)`, in a test. If it fails,
+    /// it is reported, and the test goes on: nothing that follows can crash.
+    fn assert(&mut self, args: &[ast::CallArg], sp: Span) -> Expr {
+        if !self.fx.test {
+            self.err(
+                Diagnostic::error("E4401", sp, "`assert` can only be used in a `@test` function")
+                    .note("in a program, an error is a value: return `Option` or `Result`"),
+            );
+            args.iter().for_each(|a| drop(self.expr(&a.expr, None)));
+            return error_expr(sp);
+        }
+        let Some((cond, message)) = args.split_first() else {
+            self.arity("assert", args, 1, sp);
+            return error_expr(sp);
+        };
+        self.reject_mut_markers(std::slice::from_ref(cond), "`assert`");
+        // both sides of a comparison are shown, so each is computed once
+        let mut stmts = Vec::new();
+        let mut shown = Vec::new();
+        self.fx.scopes.push(Default::default());
+        let mut c = match &cond.expr.kind {
+            ast::ExprKind::Binary(op, l, r) if op.is_comparison() => {
+                let states = matches!(op, BinOp::Eq | BinOp::Ne);
+                let (l, r) = (self.operand(l, states), self.operand(r, states));
+                let mut c = self.binary_typed(*op, l, r, cond.expr.span);
+                if let ExprKind::Binary(_, l, r) = &mut c.kind {
+                    let effects = crate::order::has_effects(l) || crate::order::has_effects(r);
+                    for (x, name) in [(l, "left"), (r, "right")] {
+                        self.finish(x);
+                        let plain = match x.kind {
+                            ExprKind::EnumVariant(..) | ExprKind::FsmState(..) => true,
+                            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => true,
+                            _ => matches!(x.ty, Type::Fsm(_)) && !effects,
+                        };
+                        if !plain {
+                            let (ty, at) = (x.ty.clone(), x.span);
+                            let id = self.declare(name, ty.clone(), false, LocalKind::Let, at);
+                            stmts.push(Stmt::Let(id, std::mem::replace(x, mk(ExprKind::Local(id), ty, at))));
+                        }
+                        shown.push((**x).clone());
+                    }
+                }
+                c
+            }
+            _ => self.expr(&cond.expr, Some(&Type::Bool)),
+        };
+        self.fx.scopes.pop();
+        self.coerce(&mut c, &Type::Bool, Site::Cond);
+        let mut pieces = vec![format!("{}{} {}\n", testing::FAILED, sp.lo, sp.hi)];
+        if shown.iter().all(|x| self.printable(&x.ty)) && !shown.is_empty() {
+            pieces[0] += &format!("{}left:  ", testing::DETAIL);
+            pieces.push(format!("\n{}right: ", testing::DETAIL));
+            pieces.push("\n".into());
+        } else {
+            shown.clear();
+        }
+        if !message.is_empty() {
+            let Some((text, values)) = self.format("assert", true, message, sp) else { return error_expr(sp) };
+            let mut text = text.into_iter().map(|t| t.replace('\n', &format!("\n{}", testing::DETAIL)));
+            let last = pieces.last_mut().unwrap();
+            *last += &format!("{}{}", testing::DETAIL, text.next().unwrap());
+            pieces.extend(text);
+            *pieces.last_mut().unwrap() += "\n";
+            shown.extend(values);
+        }
+        if c.ty.is_error() {
+            return error_expr(sp);
+        }
+        let report = mk(ExprKind::Print { newline: false, failure: true, pieces, args: shown }, Type::Void, sp);
+        let body = Block { stmts: vec![Stmt::Expr(report)], tail: None, ty: Type::Void, span: sp };
+        let not = mk(ExprKind::Unary(UnOp::Not, Box::new(c)), Type::Bool, sp);
+        stmts.push(Stmt::Expr(mk(ExprKind::If(Box::new(not), Box::new(body), None), Type::Void, sp)));
+        mk(ExprKind::Block(Box::new(Block { stmts, tail: None, ty: Type::Void, span: sp })), Type::Void, sp)
+    }
+
+    fn printable(&self, t: &Type) -> bool {
+        matches!(t, Type::Num(..) | Type::Bool | Type::Str | Type::Enum(_) | Type::Fsm(_) | Type::Error)
+    }
+
+    /// The text and the values of a format string with its arguments.
+    fn format(
+        &mut self,
+        fname: &str,
+        newline: bool,
+        args: &[ast::CallArg],
+        sp: Span,
+    ) -> Option<(Vec<String>, Vec<Expr>)> {
         self.reject_mut_markers(args, &format!("`{}`", fname));
         let Some(first) = args.first() else {
             self.err(Diagnostic::error("E2015", sp, format!("`{}` requires a format string", fname)));
-            return error_expr(sp);
+            return None;
         };
         let fmt = match &first.expr.kind {
             ast::ExprKind::Str(s) => s.clone(),
@@ -506,7 +608,7 @@ impl<'a> Checker<'a> {
                     first.span,
                     format!("the first argument of `{}` must be a string literal", fname),
                 ));
-                return error_expr(sp);
+                return None;
             }
         };
         let mut pieces = vec![String::new()];
@@ -563,7 +665,7 @@ impl<'a> Checker<'a> {
         for a in &args[1..] {
             let mut e = self.expr(&a.expr, None);
             self.finish(&mut e);
-            if !matches!(e.ty, Type::Num(..) | Type::Bool | Type::Str | Type::Enum(_) | Type::Fsm(_) | Type::Error) {
+            if !self.printable(&e.ty) {
                 let msg = format!("values of type `{}` cannot be formatted", self.ts(&e.ty));
                 self.err(
                     Diagnostic::error("E2011", e.span, msg)
@@ -585,7 +687,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.text_fits(len, first.span);
-        mk(ExprKind::Print { newline, pieces, args: hargs }, Type::Void, sp)
+        Some((pieces, hargs))
     }
 
     /// C compilers need not accept longer string literals.

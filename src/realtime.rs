@@ -302,7 +302,8 @@ pub fn verify(prog: &Program, target: &Target, stack_size: Option<u64>, diags: &
 
     // Interrupt handlers are invoked by hardware only (E4204): a call from
     // code would hide the handler's real execution context from the race proof.
-    for f in prog.fns.iter() {
+    // A test plays the hardware.
+    for f in prog.fns.iter().filter(|f| !f.attrs.test) {
         let from = diags.items.len();
         for cs in calls_of(&per_fn, prog, f) {
             let g = &prog.fns[cs.callee];

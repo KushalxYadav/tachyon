@@ -597,17 +597,17 @@ pub fn hints(c: &Checked, file: usize, within: Span) -> Json {
     hints.collect::<Vec<_>>().into()
 }
 
-/// Above `main` a way to run it, above real-time functions what they cost. While
+/// Above `main` and tests a way to run them, above real-time functions what they cost. While
 /// there are errors that is not known; `last` is what it was before, so that
 /// the text does not jump.
 pub fn lenses(c: &Checked, file: usize, is_main: bool, last: &mut HashMap<String, String>) -> Json {
     let (a, f) = (&c.analysis, &c.analysis.file.files[file]);
     let uri: Json = to_uri(Path::new(&f.name)).into();
-    let lens = |sp: Span, title: String, command: &str| {
-        let command =
-            obj([("title", title.into()), ("command", command.into()), ("arguments", vec![uri.clone()].into())]);
+    let with = |sp: Span, title: String, command: &str, args: Vec<Json>| {
+        let command = obj([("title", title.into()), ("command", command.into()), ("arguments", args.into())]);
         obj([("range", range_in(f, sp)), ("command", command)])
     };
+    let lens = |sp: Span, title: String, command: &str| with(sp, title, command, vec![uri.clone()]);
     let mut out = Vec::new();
     for (at, d) in c.index.defs.iter().filter(|(at, _)| f.contains(at.lo)) {
         if !matches!(d.kind, Kind::Function | Kind::Method) {
@@ -615,6 +615,11 @@ pub fn lenses(c: &Checked, file: usize, is_main: bool, last: &mut HashMap<String
         }
         if d.name == "main" && d.kind == Kind::Function && is_main && file == 0 {
             out.push(lens(*at, "▶ Run".into(), "tachyon.run"));
+            continue;
+        }
+        if d.test {
+            let args = vec![uri.clone(), d.name.as_str().into()];
+            out.push(with(*at, "▶ Run Test".into(), "tachyon.test", args));
             continue;
         }
         let owner = d.owner.and_then(|o| c.index.defs.get(&o)).map_or("", |o| o.name.as_str());

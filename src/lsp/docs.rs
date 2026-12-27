@@ -58,6 +58,7 @@ pub const ATTRIBUTES: &[Entry] = &[
     ("wcet_max", "@wcet_max(2000)", "The worst-case time of this function and all that it calls, in cycles."),
     ("task", "@task(rate = 100.0[Hz])", "Runs periodically. With a clock, its deadline is proven too."),
     ("isr", "@isr(priority = 2)", "An interrupt handler. A higher priority interrupts a lower one."),
+    ("test", "@test", "A test, which `tyc test` runs. With parameters or a result, a helper for tests."),
 ];
 
 pub const TYPES: &[Entry] = &[
@@ -96,6 +97,7 @@ pub const FUNCTIONS: &[Entry] = &[
     ("print", "print(\"x = {}\", x)", "Prints without a new line. Not in `@realtime` code; use `trace` there."),
     ("println", "println(\"x = {}\", x)", "Prints a line, with units. Not in `@realtime` code; use `trace` there."),
     ("trace", "trace(\"tag\", x)", "Records a value in a ring of 64, also in `@realtime` code. See `tyc run --trace`."),
+    ("assert", "assert(condition)", "In a `@test` function: reports a failure if this is false, and goes on."),
     ("Some", "Some(value)", "An `Option` with a value."),
     ("None", "None", "An `Option` without a value."),
     ("Ok", "Ok(value)", "A `Result` that holds a value."),

@@ -32,7 +32,7 @@ pub fn main_file(or_lib: bool) -> Result<PathBuf, String> {
 }
 
 const PROGRAM: &str = "fn main() {\n    let height = 12.0[m] as f32;\n    let time = 1.5[s] as f32;\n    println(\"climbing at {}\", height / time);\n}\n";
-const LIBRARY: &str = "/// The mean of two values, in any unit.\n@realtime\npub fn mean<[U]>(a: f32[U], b: f32[U]) -> f32[U] {\n    return (a + b) / 2.0;\n}\n";
+const LIBRARY: &str = "/// The mean of two values, in any unit.\n@realtime\npub fn mean<[U]>(a: f32[U], b: f32[U]) -> f32[U] {\n    return (a + b) / 2.0;\n}\n\n@test\nfn mean_of_two() {\n    assert(mean(1.0[m], 2.0[m]) == 1.5[m]);\n}\n";
 
 pub fn new(at: &str, lib: bool) -> Result<String, String> {
     let dir = Path::new(at);
@@ -51,7 +51,7 @@ pub fn new(at: &str, lib: bool) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot make `{}`: {}", dir.display(), e))?;
     write(MANIFEST, &format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\n\n[dependencies]\n", name))?;
     write(file, text)?;
-    let next = if lib { "tyc check" } else { "tyc run" };
+    let next = if lib { "tyc test" } else { "tyc run" };
     Ok(format!("made package `{}` in {}\nnext: cd {} && {}", name, dir.display(), at, next))
 }
 

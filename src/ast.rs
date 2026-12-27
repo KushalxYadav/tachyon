@@ -133,6 +133,18 @@ pub struct FnDecl {
     pub span: Span,
 }
 
+impl FnDecl {
+    /// Only there for `tyc test`.
+    pub fn is_test(&self) -> bool {
+        self.attrs.iter().any(|a| a.name.name == "test")
+    }
+
+    /// A test itself, not a helper of tests.
+    pub fn is_test_case(&self) -> bool {
+        self.is_test() && self.params.is_empty() && self.ret.is_none()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExternDecl {
     pub attrs: Vec<Attr>,

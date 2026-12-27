@@ -1,0 +1,3 @@
+@isr(priority = 1) fn tick() {}
+fn program() { tick(); } //~ E4204
+@test fn hardware() { tick(); }
