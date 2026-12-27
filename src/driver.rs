@@ -28,6 +28,17 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// The clock of a board, unless another one is given.
+    pub fn on(&self, packages: &Packages) -> Options {
+        let mut o = self.clone();
+        if let (Some(c), true) = (&packages.board, o.target.interrupt_entry.is_some()) {
+            o.cpu_mhz = o.cpu_mhz.or(Some(c.board().mhz as f64));
+        }
+        o
+    }
+}
+
 /// Result of running the front end and all static verifiers.
 pub struct Analysis {
     /// Every loaded source file (the root first).
@@ -127,6 +138,7 @@ pub fn analyze_package(path: &Path, mut packages: Packages, opts: &Options) -> R
     if let Some(p) = &packages.problem {
         return Err(p.to_string());
     }
+    let opts = &opts.on(&packages);
     shorten(&mut packages);
     Ok(analyze_with(&path.display().to_string(), &text, Loader::Packages(packages, HashMap::new()), opts))
 }

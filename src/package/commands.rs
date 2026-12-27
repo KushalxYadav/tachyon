@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use super::manifest::{edit, is_commit, name_ok, url_ok, Manifest, Source, Version, Want, LOCK, MANIFEST};
 use super::toml::quote;
 use super::{find, git, load, Fetch, Git, Mode, Packages};
+use crate::board;
 
 /// The package of the current directory.
 fn here() -> Result<PathBuf, String> {
@@ -34,11 +35,33 @@ pub fn main_file(or_lib: bool) -> Result<PathBuf, String> {
 const PROGRAM: &str = "fn main() {\n    let height = 12.0[m] as f32;\n    let time = 1.5[s] as f32;\n    println(\"climbing at {}\", height / time);\n}\n";
 const LIBRARY: &str = "/// The mean of two values, in any unit.\n@realtime\npub fn mean<[U]>(a: f32[U], b: f32[U]) -> f32[U] {\n    return (a + b) / 2.0;\n}\n\n@test\nfn mean_of_two() {\n    assert(mean(1.0[m], 2.0[m]) == 1.5[m]);\n}\n";
 
-pub fn new(at: &str, lib: bool) -> Result<String, String> {
+pub fn new(at: &str, lib: bool, on: Option<&str>) -> Result<String, String> {
     let dir = Path::new(at);
     let full = super::normal(&std::path::absolute(dir).map_err(|e| e.to_string())?);
     let name = full.file_name().and_then(|n| n.to_str()).unwrap_or("").replace(['-', '.', ' '], "_");
     name_ok(&name)?;
+    if let Some(b) = on {
+        let b = board::find(b).ok_or_else(|| format!("there is no board `{}`; known are {}", b, board::names()))?;
+        let files = board::template(b, &name);
+        if let Some(f) = files.iter().find(|f| dir.join(f.0).exists()) {
+            return Err(format!("`{}` is there already", dir.join(f.0).display()));
+        }
+        for (f, text) in files {
+            let to = dir.join(f);
+            let made = std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(&to, text));
+            made.map_err(|e| format!("cannot write `{}`: {}", to.display(), e))?;
+        }
+        let next = "tyc run, which uses an emulator, or tyc flash";
+        return Ok(format!(
+            "made `{}` for {} ({}) in {}\nnext: cd {}, then {}",
+            name,
+            b.name,
+            b.about,
+            dir.display(),
+            at,
+            next
+        ));
+    }
     let (file, text) = if lib { ("lib.ty", LIBRARY) } else { ("main.ty", PROGRAM) };
     for f in [MANIFEST, file] {
         if dir.join(f).exists() {

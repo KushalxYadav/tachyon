@@ -1,0 +1,78 @@
+// Blinks the LED. Each press of the button changes between slow and fast.
+import board;
+
+fsm Speed initial(Slow) {
+    state Slow -> Fast;
+    state Fast -> Slow;
+}
+
+struct Light { speed: Speed, held: bool, ticks: i32 }
+
+impl Light {
+    /// How the task `light` begins.
+    fn new() -> Light { return Light { speed: Speed::new(), held: false, ticks: 0 }; }
+
+    /// Whether the LED is on, for the next 10 ms.
+    @realtime
+    fn step(mut self, pressed: bool) -> bool {
+        if pressed && !self.held {
+            match self.speed {
+                Slow => self.speed -> Fast,
+                Fast => self.speed -> Slow,
+            }
+        }
+        self.held = pressed;
+        let half = if self.speed == Speed::Fast { 10 } else { 50 };
+        self.ticks = (self.ticks + 1) % (2 * half);
+        return self.ticks < half;
+    }
+}
+
+static mut SECONDS: i32 = 0;
+
+// Each rate has a hardware timer. The compiler proves that every task is done
+// in time on this board, and that the stack is large enough.
+@task(rate = 100[Hz])
+@stack_max(512)
+fn light(mut l: Light) { board::led(l.step(board::button())); }
+
+@task(rate = 1[Hz])
+fn clock() { SECONDS = SECONDS + 1; }
+
+fn main() {
+    board::prepare();
+    println("@PACKAGE@ on @BOARD@");
+    board::start();
+    // the tasks interrupt this
+    let mut shown = 0;
+    while true {
+        let mut now = 0;
+        critical { now = SECONDS; }
+        if now != shown {
+            println("{} s", now);
+            shown = now;
+        }
+        board::sleep();
+    }
+}
+
+// `tyc test` runs these on your computer.
+@test
+fn a_press_changes_the_speed_once() {
+    let mut l = Light::new();
+    assert(l.speed == Speed::Slow);
+    l.step(true);
+    l.step(true);
+    assert(l.speed == Speed::Fast);
+    l.step(false);
+    l.step(true);
+    assert(l.speed == Speed::Slow);
+}
+
+@test
+fn slow_is_once_per_second() {
+    let mut l = Light::new();
+    let mut on = 0;
+    for i in 0..1000 { if l.step(false) { on += 1; } }
+    assert(on == 500);
+}
