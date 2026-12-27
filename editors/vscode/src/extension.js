@@ -7,7 +7,7 @@ const { execFile } = require("node:child_process");
 const path = require("node:path");
 const vscode = require("vscode");
 const { LanguageClient, State } = require("vscode-languageclient/node");
-const { findCompiler, runArguments } = require("./tools");
+const { findCompiler, runArguments, testArguments } = require("./tools");
 
 const HELP = "https://github.com/KushalxYadav/tachyon/tree/main/editors/vscode#the-compiler";
 
@@ -117,9 +117,9 @@ function chosen(uri) {
 }
 
 // ------------------------------------------------------------------ running
-function task(definition, name, tyc, args, file) {
+function task(definition, name, tyc, args, file, beside = false) {
   const at = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
-  const run = new vscode.ProcessExecution(tyc, args, { cwd: at?.uri.fsPath ?? path.dirname(file) });
+  const run = new vscode.ProcessExecution(tyc, args, { cwd: (!beside && at?.uri.fsPath) || path.dirname(file) });
   const t = new vscode.Task(definition, at ?? vscode.TaskScope.Workspace, name, "tachyon", run, "$tyc");
   t.presentationOptions = { clear: true, showReuseMessage: false };
   return t;
@@ -152,13 +152,33 @@ async function run(uri) {
   await vscode.tasks.executeTask(task({ type: "tachyon", command: "run", file }, path.basename(file), tyc, args, file));
 }
 
+/** Runs one test, those in a file, or without a file those of the package. */
+async function test(uri, name) {
+  const at = chosen(uri);
+  const folder = vscode.workspace.workspaceFolders?.find((f) => f.uri.scheme === "file")?.uri.fsPath;
+  const tyc = vscode.workspace.isTrusted ? compiler() : undefined;
+  if (!tyc) return restart();
+  if (at && at.scheme !== "file") {
+    vscode.window.showInformationMessage("Save the program first, so that the compiler can read it.");
+    return;
+  }
+  const whole = name === undefined;
+  const near = at?.fsPath ?? (folder && path.join(folder, "main.ty"));
+  if (!near) return;
+  await vscode.workspace.saveAll(false);
+  const args = testArguments(near, name);
+  const definition = { type: "tachyon", command: "test", file: near, args: args.slice(1) };
+  const title = whole ? "tests" : `test ${name}`;
+  await vscode.tasks.executeTask(task(definition, title, tyc, args, near, args.length === 1));
+}
+
 /** Tasks that a project defines in `tasks.json`. */
 const tasks = {
   provideTasks: () => [],
   resolveTask(t) {
     const { command, file, args = [] } = t.definition;
     const tyc = compiler();
-    if (!tyc || !["check", "build", "run"].includes(command) || typeof file !== "string") return undefined;
+    if (!tyc || !["check", "build", "run", "test"].includes(command) || typeof file !== "string") return undefined;
     const folder = typeof t.scope === "object" ? t.scope : vscode.workspace.workspaceFolders?.[0];
     const at = path.resolve(folder?.uri.fsPath ?? "", file.replaceAll("${workspaceFolder}", folder?.uri.fsPath ?? ""));
     const all = command === "run" ? runArguments(at, args) : [command, at, ...args];
@@ -227,6 +247,7 @@ async function activate(context) {
     status,
     vscode.window.onDidChangeActiveTextEditor(update),
     vscode.commands.registerCommand("tachyon.run", run),
+    vscode.commands.registerCommand("tachyon.test", test),
     vscode.commands.registerCommand("tachyon.report", (uri) => open("report", uri)),
     vscode.commands.registerCommand("tachyon.showC", (uri) => open("c", uri)),
     vscode.commands.registerCommand("tachyon.restart", restart),

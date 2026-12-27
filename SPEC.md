@@ -386,6 +386,42 @@ verified. A downloaded package cannot use paths outside of its repository.
 | `tyc fetch` | download everything and write the lock file; `check`, `build` and `run` do so too |
 | `tyc tree` | show which package needs which |
 
+### 2.7 Tests
+
+```tachyon
+@test
+fn climbs() { assert(thrust(9.0[m]) > 0.0[N]); }
+
+@test
+fn near<[U]>(a: f32[U], b: f32[U]) {              // a helper
+    assert(abs(a - b) < 0.01[U], "{} is not near {}", a, b);
+}
+```
+
+`@test` marks a function that is only there for tests. Without parameters and result
+it is a test; otherwise it helps tests, and can be generic and `pub`. It stands outside
+of `impl` blocks and has no other attributes (`E0102`).
+
+`assert(condition)` and `assert(condition, "format", ..)` report a failure if the
+condition is false; for a comparison also both sides, each computed once. The test
+then **goes on**: no operation can crash, so later assertions still make sense. Of one
+test, 10 failures are shown and the rest are counted. `assert` and `@test` functions
+can only be used in `@test` functions (`E4401`).
+
+A test may call `@isr` and `@task` functions, as the hardware would. Nothing runs at
+the same time, so tests are left out of the race proof (§7.2). All other rules hold.
+
+`tyc test` runs the tests in all files of the package, but not those of its
+dependencies or of a package in a subdirectory; `tyc test file.ty` runs those in one
+file. Each runs in a process of its own: `static mut` items start with their initial
+values, and a crash in C code or a test that takes longer than 60 seconds
+(`--timeout`) fails alone. `--only NAME` chooses tests with this name, or else those
+that contain it. What a test prints is shown if it fails, or with `--show-output`.
+The exit code is 0 if all pass, 1 if one fails or there are errors, 2 for wrong usage.
+
+`tyc build`, `run` and `emit-c` leave out all `@test` functions, unchecked. `tyc check`
+and editors check them.
+
 ## 3. Types and physical units
 
 ### 3.1 Primitive types
@@ -1037,6 +1073,7 @@ proofs rely on C code to keep the Law of Exclusivity too:
 | `tyc run f.ty [--link hal.c] [--trace]` | build and run on the host; `--trace` echoes `trace()` records |
 | `tyc stack-check f.ty [--cc CC]` | compare the frame model with `CC -O2 -fstack-usage` |
 | `tyc explain E2002` | explain an error code |
+| `tyc test [f.ty] [--only NAME]` | run tests, §2.7 |
 | `tyc new`, `add`, `remove`, `update`, `fetch`, `tree` | packages, §2.6 |
 | `tyc lsp` | a server for the Language Server Protocol 3.17, on standard input and output |
 

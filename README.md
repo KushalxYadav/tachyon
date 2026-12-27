@@ -330,6 +330,31 @@ through it. `tyc run` needs no file here, and no network once the packages are
 there. A library is a directory with `tachyon.toml` (`tyc new filters --lib`); to
 publish it, push it with a tag. See SPEC §2.6.
 
+### Tests
+
+```tachyon
+@test
+fn mean_keeps_the_unit() {
+    let m = mean(1.0[m], 2.0[m]);
+    assert(m == 1.5[m]);
+    assert(m < 2.0[m], "m is {}", m);
+}
+```
+
+`tyc test` runs all tests of a package, `tyc test file.ty` those of a file:
+
+```text
+ok     stats::mean_keeps_the_unit
+FAILED stats::median_of_three
+  stats.ty:31:5: assert(median(xs) == 2.0[m])
+      left:  3 m
+      right: 2 m
+1 passed, 1 failed
+```
+
+A failed `assert` does not end the test, since nothing after it can crash. Tests are
+left out of the program that you build. See SPEC §2.7.
+
 ## Generics
 
 One filter, `max` or PID controller serves every number type and unit. Types,
@@ -452,6 +477,7 @@ definition whose types differ from the declaration in Tachyon (SPEC §8).
 | `tyc run f.ty [--link hal.c] [--trace]` | build and run on the host |
 | `tyc stack-check f.ty [--cc CC]` | compare the frame model with `CC -fstack-usage` |
 | `tyc explain E4101` | explain an error code ([index](docs/ERRORS.md)) |
+| `tyc test [f.ty] [--only NAME]` | [tests](#tests) of a package or a file |
 | `tyc new dir`, `add`, `remove`, `update`, `fetch`, `tree` | [packages](#packages) |
 | `tyc lsp` | a language server for editors |
 
@@ -460,7 +486,7 @@ definition whose types differ from the declaration in Tachyon (SPEC §8).
 The [extension for VS Code](editors/vscode) shows errors while you type, the types
 and units that are not written, and above each real-time function its proven stack
 and time. It suggests names that fit the place, renames without changing the
-meaning, and runs programs.
+meaning, and runs programs and tests.
 
 ![A unit error in the editor](editors/vscode/images/editor.png)
 
@@ -502,6 +528,7 @@ source ─▶ lexer ─▶ parser ─▶ AST ─▶ checker ─▶ typed HIR ─
 | `src/diag.rs`, `src/errors.rs` | rustc-style diagnostics and the stable error catalog |
 | `src/index.rs`, `src/check/ide.rs` | what every name stands for, recorded while checking |
 | `src/package/` | `tachyon.toml`, the choice of releases, and fetching with `git` |
+| `src/testing.rs` | `tyc test`: finds and runs tests, and explains failures |
 | `src/lsp/` | the language server: JSON, which files form a program, answers to an editor |
 | `editors/vscode/` | the VS Code extension: colours, commands, and a client of the server |
 
@@ -578,6 +605,8 @@ cargo test
   `qemu-system-arm`, and is skipped without them.
 * **Stack model check**: every example and run test is compiled with
   `-fstack-usage` (GCC, and Clang when present); the model must dominate.
+* **`tyc test`** (`tests/testing.rs`): what is said about failures, crashes, tests
+  without an end, and which tests of a package run.
 * **Packages** (`tests/packages.rs`): in random dependency graphs everybody must get a
   release that is enough, whatever the order. Git repositories made for the test are
   added, updated, locked, moved and taken away. `PACKAGES_CASES=N`.

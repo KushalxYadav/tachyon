@@ -58,4 +58,19 @@ function runArguments(file, more) {
   return ["run", file, ...(own ? ["--link", c] : []), ...more];
 }
 
-module.exports = { findCompiler, runArguments };
+/**
+ * The arguments of `tyc` for one test in `file`, or for all of its package; for
+ * all in the file if it is in none.
+ *
+ * @param {string} file
+ * @param {string} [name]
+ */
+function testArguments(file, name) {
+  if (name !== undefined) return ["test", file, "--only", name];
+  for (let d = path.dirname(file); ; d = path.dirname(d)) {
+    if (isFile(path.join(d, "tachyon.toml"))) return ["test"];
+    if (d === path.dirname(d)) return ["test", file];
+  }
+}
+
+module.exports = { findCompiler, runArguments, testArguments };

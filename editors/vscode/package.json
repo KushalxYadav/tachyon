@@ -2,7 +2,7 @@
   "name": "tachyon",
   "displayName": "Tachyon",
   "description": "Tachyon (.ty) for robotics and hard real-time systems: errors while you type, types and units on hover, stack and time bounds above each function.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "KushalxYadav",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -49,6 +49,7 @@
     ],
     "commands": [
       { "command": "tachyon.run", "title": "Run Program", "category": "Tachyon", "icon": "$(play)" },
+      { "command": "tachyon.test", "title": "Run Tests", "category": "Tachyon", "icon": "$(beaker)" },
       { "command": "tachyon.report", "title": "Show Stack and Time Report", "category": "Tachyon" },
       { "command": "tachyon.showC", "title": "Show Generated C", "category": "Tachyon" },
       { "command": "tachyon.restart", "title": "Restart Language Server", "category": "Tachyon" }
@@ -57,6 +58,7 @@
       "editor/title/run": [{ "command": "tachyon.run", "when": "resourceLangId == tachyon", "group": "navigation" }],
       "commandPalette": [
         { "command": "tachyon.run", "when": "editorLangId == tachyon" },
+        { "command": "tachyon.test", "when": "editorLangId == tachyon" },
         { "command": "tachyon.report", "when": "editorLangId == tachyon" },
         { "command": "tachyon.showC", "when": "editorLangId == tachyon" }
       ]
@@ -116,7 +118,7 @@
         "type": "tachyon",
         "required": ["command", "file"],
         "properties": {
-          "command": { "type": "string", "enum": ["check", "build", "run"], "description": "What to do with the program." },
+          "command": { "type": "string", "enum": ["check", "build", "run", "test"], "description": "What to do with the program." },
           "file": { "type": "string", "description": "The main file." },
           "args": { "type": "array", "items": { "type": "string" }, "description": "More arguments for `tyc`." }
         }

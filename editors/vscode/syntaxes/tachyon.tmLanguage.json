@@ -201,7 +201,7 @@
       "patterns": [
         {
           "name": "support.function.tachyon",
-          "match": "(?<![.:]|[A-Za-z0-9_])(abs|min|max|clamp|sqrt|sin|cos|tan|atan2|print|println|trace)(?=\\s*\\()"
+          "match": "(?<![.:]|[A-Za-z0-9_])(abs|min|max|clamp|sqrt|sin|cos|tan|atan2|print|println|trace|assert)(?=\\s*\\()"
         },
         {
           "name": "entity.name.function.call.tachyon",

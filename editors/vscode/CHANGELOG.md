@@ -1,5 +1,9 @@
 # Changes
 
+## 0.1.2
+
+Tests: run one from the line above it, or all with **Tachyon: Run Tests**.
+
 ## 0.1.1
 
 Packages: mistakes in `tachyon.toml` are shown there, packages are suggested after
