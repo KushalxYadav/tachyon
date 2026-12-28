@@ -2318,6 +2318,14 @@ impl<'a> Checker<'a> {
     }
 
     /// Push a (compatible) concrete type into a soft-typed expression tree.
+    /// An integer literal can become a float, but not what `<<` or `&` makes of it.
+    fn only_for_integers(&mut self, op: &str, k: NumKind, span: Span) {
+        let msg = format!("mismatched types: `{}` gives an integer, but `{}` is needed here", op, k.name());
+        let help = format!("convert the result: `(..) as {}`", k.name());
+        let d = Diagnostic::error("E2001", span, msg);
+        self.err(if k.is_soft() { d.help("convert the result with `as`") } else { d.help(help) });
+    }
+
     pub(crate) fn retype(&mut self, e: &mut Expr, want: &Type) {
         use crate::ast::BinOp as B;
         if !e.ty.is_soft() || matches!(want, Type::Error | Type::Never) || e.ty == *want {
@@ -2327,6 +2335,7 @@ impl<'a> Checker<'a> {
             Type::Num(k, _) => Some(*k),
             _ => None,
         };
+        let was_int = e.ty.int_kind().is_some(); // else it is reported already
         let sub = |x: &Expr, k: NumKind| Type::Num(k, num_unit(&x.ty).unwrap_or_default());
         match &mut e.kind {
             ExprKind::Int(v) => {
@@ -2346,9 +2355,18 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            ExprKind::Unary(_, x) => self.retype(x, want),
+            ExprKind::Unary(op, x) => {
+                if let (crate::ast::UnOp::Not, Some(k)) = (*op, want_kind.filter(|k| was_int && !k.is_int())) {
+                    self.only_for_integers("!", k, e.span);
+                }
+                self.retype(x, want)
+            }
             ExprKind::Binary(op, l, r) => {
                 if let Some(k) = want_kind {
+                    let bits = matches!(op, B::Shl | B::Shr | B::BitAnd | B::BitOr | B::BitXor);
+                    if bits && was_int && !k.is_int() {
+                        self.only_for_integers(op.symbol(), k, e.span);
+                    }
                     match op {
                         B::Shl | B::Shr => {
                             let t = sub(l, k);
@@ -2476,6 +2494,27 @@ pub(crate) fn wrap_int(v: i128, k: NumKind) -> i128 {
 }
 
 /// The join of two numeric kinds (literal kinds adopt concrete ones).
+/// Whether a number of literals is an integer in any place, because it is made
+/// with an operator for bits.
+pub(crate) fn has_bits(e: &Expr) -> bool {
+    use crate::ast::BinOp as B;
+    if !e.ty.is_soft() {
+        return false;
+    }
+    let tail = |b: &Block| b.tail.as_ref().is_some_and(|t| has_bits(t));
+    match &e.kind {
+        ExprKind::Unary(crate::ast::UnOp::Not, _) => true,
+        ExprKind::Binary(B::Shl | B::Shr | B::BitAnd | B::BitOr | B::BitXor, ..) => true,
+        ExprKind::Binary(_, l, r) => has_bits(l) || has_bits(r),
+        ExprKind::Unary(_, x) | ExprKind::Convert(x, _) | ExprKind::Method(Method::Value, x, _) => has_bits(x),
+        ExprKind::Builtin(_, xs) => xs.iter().any(has_bits),
+        ExprKind::Block(b) => tail(b),
+        ExprKind::If(_, t, els) => tail(t) || els.as_ref().is_some_and(|x| has_bits(x)),
+        ExprKind::Match(_, arms) => arms.iter().any(|a| has_bits(&a.body)),
+        _ => false,
+    }
+}
+
 pub(crate) fn join_kind(a: NumKind, b: NumKind) -> Option<NumKind> {
     use NumKind::*;
     if a == b {
