@@ -1130,7 +1130,7 @@ without a bound (except that of `main`) are errors of `tyc build`.
 `--seconds N` ends it after this time in the program, and `--fast` does not wait for
 the real time. Rates up to 1 kHz are at most 1% too low there, and an instruction takes
 4 ns, so do not measure speed with it. The emulator has timers for three rates and
-serial ports, but no pins, pulses or converter, and does not run the clock setup.
+serial ports, but no pins, pulses, converter or I2C, and does not run the clock setup.
 `tyc flash` builds the firmware and writes it with
 `st-flash`, `openocd` or `dfu-util`, the first of them that succeeds.
 

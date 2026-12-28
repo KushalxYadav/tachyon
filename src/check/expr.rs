@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use super::generics::GArg;
-use super::{ide, join_kind, no_value, num_unit, suggest, Checker, Compat, LoopCtx, Site, TypeName};
+use super::{has_bits, ide, join_kind, no_value, num_unit, suggest, Checker, Compat, LoopCtx, Site, TypeName};
 use crate::ast::{self, BinOp, UnOp};
 use crate::diag::{Diagnostic, Span};
 use crate::hir::*;
@@ -1391,7 +1391,7 @@ impl<'a> Checker<'a> {
                     );
                 }
                 if ik.is_soft() {
-                    if join_kind(ik, tk).is_some() {
+                    if join_kind(ik, tk).is_some() && (tk.is_int() || !has_bits(&inner)) {
                         self.retype(&mut inner, &Type::Num(tk, iu));
                     } else {
                         self.finish(&mut inner);

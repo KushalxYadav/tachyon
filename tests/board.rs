@@ -402,7 +402,7 @@ fn clocks_and_pins_are_within_the_limits_of_the_chip() {
         let clock = part("static bool board_wait", "static void board_main");
         let hal = p.read("board/hal.c").replace("#define REG(address) (*(volatile uint32_t *)(address))\n", "");
         let hal = hal.replace(
-            "extern const uint32_t board_bus1_hz, board_bus2_hz, board_timer_hz;\nextern bool board_emulated;\n",
+            "extern const uint32_t board_cpu_hz, board_bus1_hz, board_bus2_hz, board_timer_hz;\nextern bool board_emulated;\n",
             "",
         );
         let hal = hal.replace("volatile uint32_t *af", "uint32_t *af").replace("__asm volatile(\"wfi\");", "");
@@ -436,5 +436,174 @@ fn clocks_and_pins_are_within_the_limits_of_the_chip() {
             let rest = rest.replacen(" 999 0 2500 0 999", " 1500 0 2500 0 999", 1);
             assert_eq!(lines[1][1..14].join(" "), rest, "{}: {}", b.name, text);
         }
+    }
+}
+
+/// The two lines of an I2C bus with a device on them that has 128 registers.
+/// Writes to pins take effect at the next access to any register of the chip.
+const WIRES: &str = r#"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define MHZ @MHZ@u
+const uint32_t board_cpu_hz = MHZ * 1000000u, board_bus1_hz = 1u, board_bus2_hz = 1u, board_timer_hz = 1u;
+bool board_emulated;
+static uint32_t cells[0x30000 / 4], core[4], set;
+static uint32_t now;
+/* what each side lets go (1) or pulls low (0) */
+static bool scl_m = true, sda_m = true, scl_s = true, sda_s = true, scl = true, sda = true;
+static uint32_t last_scl, last_sda, shortest_low = ~0u, shortest_high = ~0u, starts, stops, conditions;
+/* the device */
+static uint8_t regs[128];
+static uint32_t phase, bits, shift, pointer; /* 0 idle, 1 address, 2 register, 3 write, 4 read */
+static bool acking, present = true, moved;
+static uint32_t stretch, held_until;
+
+static void edge_scl(void) {
+    if (scl) {
+        if (now - last_scl < shortest_low && starts) shortest_low = now - last_scl;
+        if (phase == 0 || acking) {
+            if (phase == 4 && acking && sda) phase = 0; /* the master wants no more */
+        } else if (phase != 4) {
+            shift = shift << 1 | sda;
+            bits++;
+        } else bits++;
+    } else {
+        if (now - last_scl < shortest_high && starts) shortest_high = now - last_scl;
+        if (stretch) { scl_s = false; held_until = now + stretch; }
+        if (phase == 0) { sda_s = true; }
+        else if (acking) {
+            acking = false;
+            bits = 0;
+            sda_s = phase == 4 ? regs[pointer & 127] >> 7 & 1 : true;
+        } else if (bits == 8) {
+            acking = true;
+            if (phase == 1) {
+                if (!present || shift >> 1 != 0x68u) { phase = 0; sda_s = true; return; }
+                phase = shift & 1u ? 4 : 2;
+                sda_s = false;
+            } else if (phase == 2) { pointer = shift; phase = 3; sda_s = false; }
+            else if (phase == 3) { regs[pointer++ & 127] = (uint8_t)shift; sda_s = false; }
+            else { pointer++; sda_s = true; }
+            shift = 0;
+        } else if (phase == 4) sda_s = regs[pointer & 127] >> (7 - bits) & 1;
+    }
+    last_scl = now;
+}
+static void settle(void) {
+    if (set) {
+        if (set & 1u << 8) scl_m = true;
+        if (set & 1u << 24) scl_m = false;
+        if (set & 1u << 9) sda_m = true;
+        if (set & 1u << 25) sda_m = false;
+        set = 0;
+    }
+    if (!scl_s && now >= held_until) scl_s = true;
+    for (int i = 0; i < 4; i++) {
+        bool c = scl_m && scl_s, d = sda_m && sda_s;
+        if (c != scl) { scl = c; edge_scl(); }
+        else if (d != sda) {
+            sda = d;
+            if (scl) {
+                conditions++;
+                if (now - last_scl < 6u * MHZ / 10u) { printf("condition too early\n"); exit(1); }
+                if (!sda) { starts++; phase = 1; bits = 0; shift = 0; acking = false; sda_s = true; }
+                else { stops++; phase = 0; sda_s = true; }
+            }
+            last_sda = now;
+        }
+    }
+}
+static uint32_t *reg(uint32_t a) {
+    settle();
+    now += 6;
+    if (a == 0x40020418u) return &set;
+    if (a == 0x40020410u) { cells[0x20410 / 4] = (uint32_t)scl << 8 | (uint32_t)sda << 9; }
+    if (a == 0xe0001004u) { core[0] = now; return &core[0]; }
+    if (a == 0xe000edfcu) return &core[1];
+    if (a == 0xe0001000u) return &core[2];
+    if (a < 0x40000000u || a >= 0x40030000u) { printf("wrong address %x\n", a); exit(1); }
+    return &cells[(a - 0x40000000u) / 4];
+}
+#define REG(address) (*reg(address))
+"#;
+const WIRES_MAIN: &str = r#"
+static void show(const char *what, bool ok) {
+    settle();
+    printf("%s %d %d%d\n", what, ok, scl, sda);
+}
+int main(void) {
+    for (int i = 0; i < 128; i++) regs[i] = (uint8_t)(i * 37 + 11);
+    regs[0x75] = 0x68;
+    show("closed", board_i2c_read(0x68, 0, 1));
+    board_i2c_open();
+    printf("pins %x %x %x\n", REG(0x40020400u) >> 16 & 15u, REG(0x40020404u), REG(0x4002040cu) >> 16 & 15u);
+    show("who", board_i2c_read(0x68, 0x75, 1));
+    printf("%x\n", (unsigned)board_i2c_byte(0));
+    uint32_t begin = now;
+    bool ok = board_i2c_read(0x68, 0x3b, 14), same = true;
+    uint32_t cost = now - begin;
+    for (int i = 0; i < 14; i++) same = same && board_i2c_byte(i) == regs[0x3b + i];
+    show("block", ok && same);
+    show("write", board_i2c_write(0x68, 0x6b, 0xa5));
+    printf("%x %x\n", regs[0x6b], regs[0x6c] == (uint8_t)(0x6c * 37 + 11));
+    show("again", board_i2c_read(0x68, 0x6a, 2) && board_i2c_byte(1) == 0xa5);
+    show("other", board_i2c_read(0x69, 0, 1));
+    show("other", board_i2c_write(0x69, 0, 1));
+    show("much", board_i2c_read(0x68, 0, 15));
+    printf("bus %d %d\n", starts, stops);
+    present = false;
+    show("gone", board_i2c_read(0x68, 0, 1));
+    present = true;
+    show("back", board_i2c_read(0x68, 0x75, 1) && board_i2c_byte(0) == 0x68);
+    /* the program was reset while the device sent a 0 */
+    scl_m = false; settle();
+    phase = 4; bits = 3; pointer = 1; regs[1] = 0; sda_s = false; acking = false; settle();
+    now += 1000; scl_m = true; settle();
+    printf("low %d\n", sda);
+    now += 1000;
+    show("stuck", board_i2c_read(0x68, 0x75, 1) && board_i2c_byte(0) == 0x68);
+    printf("times %d %d\n", shortest_low >= 13u * MHZ / 10u, shortest_high >= 6u * MHZ / 10u);
+    /* a slow device, and one that never lets go */
+    stretch = 3u * MHZ;
+    show("slow", board_i2c_read(0x68, 0x75, 1) && board_i2c_byte(0) == 0x68);
+    begin = now;
+    stretch = 100000000u;
+    ok = board_i2c_read(0x68, 0x3b, 14);
+    uint32_t worst = now - begin;
+    printf("held %d\n", ok);
+    printf("cost %u %u\n", cost, worst);
+    return 0;
+}
+"#;
+
+/// Sensors: every bit goes over the lines as the standard for 400 kHz says, and
+/// nothing that a device does can hold up the program for longer than promised.
+#[test]
+fn a_device_on_the_i2c_bus() {
+    for b in BOARDS {
+        let p = Project::new(b.name);
+        let hal = p.read("board/hal.c").replace("#define REG(address) (*(volatile uint32_t *)(address))\n", "");
+        let hal = hal.replace("volatile uint32_t *af", "uint32_t *af").replace("__asm volatile(\"wfi\");", "");
+        p.write("wires.c", &format!("{}{}{}", WIRES.replace("@MHZ@", &b.mhz.to_string()), hal, WIRES_MAIN));
+        let out =
+            Command::new("cc").args(["-std=c11", "-O1", "-o", "wires", "wires.c"]).current_dir(&p.0).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new(p.0.join("wires")).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        // after each transfer both lines are free
+        let want = "closed 0 11\npins 5 300 5\nwho 1 11\n68\nblock 1 11\nwrite 1 11\na5 1\nagain 1 11\nother 0 11\nother 0 11\n\
+                    much 0 11\nbus 9 6\ngone 0 11\nback 1 11\nlow 0\nstuck 1 11\ntimes 1 1\nslow 1 11\nheld 0\ncost ";
+        assert!(text.starts_with(want), "{}: {}", b.name, text);
+        let cost: Vec<u32> =
+            text.rsplit("cost ").next().unwrap().split_whitespace().map(|x| x.parse().unwrap()).collect();
+        let hal = p.read("board.ty");
+        let limit = hal.split("@wcet_max(").find(|x| x.contains("board_i2c_read(")).unwrap();
+        let limit: u32 = limit.split(')').next().unwrap().parse().unwrap();
+        assert!(cost.iter().all(|c| *c < limit * 9 / 10), "{}: {:?} of {}", b.name, cost, limit);
+        // half a millisecond, as board.ty says
+        assert!((400..560).contains(&(cost[0] / b.mhz)), "{}: {} us", b.name, cost[0] / b.mhz);
     }
 }

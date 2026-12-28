@@ -18,6 +18,10 @@ extern "C" fn board_pin_mode(port: i32, pin: i32, mode: i32);
 extern "C" fn board_pwm_start(rate: f32[Hz]);
 @realtime @stack_max(16) @wcet_max(80) extern "C" fn board_pwm_write(channel: i32, high: f32[us]);
 @realtime @stack_max(32) @wcet_max(6000) extern "C" fn board_adc_read(channel: i32) -> f32[V];
+extern "C" fn board_i2c_open();
+@realtime @stack_max(192) @wcet_max(@I2C_COST@) extern "C" fn board_i2c_read(device: i32, from: i32, count: i32) -> bool;
+@realtime @stack_max(16) @wcet_max(30) extern "C" fn board_i2c_byte(i: i32) -> i32;
+@realtime @stack_max(192) @wcet_max(@I2C_COST@) extern "C" fn board_i2c_write(device: i32, to: i32, value: i32) -> bool;
 extern "C" fn board_start_tasks();
 extern "C" fn board_sleep();
 
@@ -43,6 +47,9 @@ pub fn input_pull_up(p: Port, pin: i32) { board_pin_mode(number(p), pin, 1); }
 pub fn analog(p: Port, pin: i32) { board_pin_mode(number(p), pin, 3); }
 /// Pulses on PA6, PA7, PB0 and PB1: 50 Hz for servos, up to 400 Hz for ESCs.
 pub fn start_pulses(rate: f32[Hz]) { board_pwm_start(rate); }
+
+/// Makes the I2C bus ready: SCL is PB8, SDA is PB9.
+pub fn start_i2c() { board_i2c_open(); }
 
 /// Starts the tasks. If you do not call it, they start when `main` ends.
 pub fn start() { board_start_tasks(); }
@@ -76,6 +83,26 @@ static mut LAST: f32[V] = 0.0[V];
 pub fn volts(channel: i32) -> f32[V] {
     LAST = board_adc_read(channel);
     return LAST;
+}
+
+// ---- I2C, for sensors. As with the converter, only one context can use it, and
+// the compiler proves that. So let the task that reads a sensor also set it up.
+static mut TRANSFERS: i32 = 0;
+
+/// Reads `N` bytes, up to 14, of a device from a register on. False if it does
+/// not answer. 14 bytes take half a millisecond.
+@realtime
+pub fn i2c_read<const N>(device: i32, register: i32, mut to: Array<u8, N>) -> bool {
+    TRANSFERS = TRANSFERS + 1;
+    if !board_i2c_read(device, register, N) { return false; }
+    for i in 0..N { to[i] = board_i2c_byte(i) as u8; }
+    return true;
+}
+
+@realtime
+pub fn i2c_write(device: i32, register: i32, value: u8) -> bool {
+    TRANSFERS = TRANSFERS + 1;
+    return board_i2c_write(device, register, value as i32);
 }
 
 @test

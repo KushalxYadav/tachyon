@@ -1,0 +1,12 @@
+// Operators for bits on literals give integers, whatever the result is cast to.
+fn mean<T: Float[1]>(n: i32) -> T { return ((1 << n) + 1) as T / 2.0; }
+fn main() {
+    let n = 3;
+    println("{} {} {}", (1 << n) as f32, (6 & 3) as f64, (!5) as f32);
+    println("{} {}", 16384.0 / ((1 << (n & 1)) as f64), ((1 << n) + 7 / 2) as f32);
+    println("{} {}", (if n > 2 { 1 << n } else { 2 }) as f32, -(5 ^ 1) as f64);
+    println("{} {}", abs(-8 | 1) as f32, (match n { 3 => 40 >> 2, _ => 0 }) as f32);
+    println("{} {} {}", mean::<f32>(2), (1 << 40) as i64, (1 << n) as u8);
+    // without them, literals are what they become
+    println("{} {}", (7 / 2) as f32, (7 % 4) as f64);
+}

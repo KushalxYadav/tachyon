@@ -1,0 +1,17 @@
+// An integer literal can be a float, but the result of an operator for bits cannot.
+fn take(x: f32) {}
+fn any<T: Num[1]>(n: i32) -> T { return 1 << n; } //~ E2001
+fn main() {
+    let n = 3;
+    let a: f32 = 1 << n; //~ E2001
+    let b: f64 = 6 & 3; //~ E2001
+    let c: f32 = !5; //~ E2001
+    let d = 1.5 + (1 << n); //~ E2001
+    let e: f32 = if n > 1 { 1 | 4 } else { 2.0 }; //~ E2001
+    let f: f32 = if n > 1 { 4 >> n } else { 2 }; //~ E2001
+    take(1 ^ 2); //~ E2001
+    let g: Array<f32, 2> = [1 << 2, 1]; //~ E2001
+    let h: f32 = (1 << n) as f32;
+    let i: u8 = 1 << n;
+    let j: f32 = 7 / 2;
+}

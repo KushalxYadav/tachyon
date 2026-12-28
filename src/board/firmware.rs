@@ -197,7 +197,7 @@ pub fn source(p: &Program, plan: &Plan, c: &Config) -> String {
         out,
         "#define BOARD_CRYSTAL {}u\n#define BOARD_BYPASS {}u\n#define BOARD_PLL_N {}u\n#define BOARD_PLL_P {}u\n\
          #define BOARD_WAIT_STATES {}u\n#define BOARD_SCALE_1 {}\n#define BOARD_BUS_1 {}u\n#define BOARD_BUS_2 {}u\n\
-         const uint32_t board_bus1_hz = {}u, board_bus2_hz = {}u, board_timer_hz = {}u;",
+         const uint32_t board_cpu_hz = {}u, board_bus1_hz = {}u, board_bus2_hz = {}u, board_timer_hz = {}u;",
         crystal,
         u32::from(b.bypass),
         n,
@@ -206,6 +206,7 @@ pub fn source(p: &Program, plan: &Plan, c: &Config) -> String {
         u32::from(b.mhz == 100),
         if fast { 5 } else { 4 },
         if fast { 4 } else { 0 },
+        b.mhz * 1_000_000,
         bus1 * 1_000_000,
         bus2 * 1_000_000,
         bus1 * 2_000_000,
