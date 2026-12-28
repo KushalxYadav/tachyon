@@ -16,6 +16,8 @@ void board_i2c_open(void);
 bool board_i2c_read(int32_t device, int32_t from, int32_t count);
 int32_t board_i2c_byte(int32_t i);
 bool board_i2c_write(int32_t device, int32_t to, int32_t value);
+void board_receiver_open(float baud);
+int32_t board_receiver_next(void);
 void board_sleep(void);
 
 #ifndef TY_HOST
@@ -246,6 +248,42 @@ bool board_i2c_write(int32_t device, int32_t to, int32_t value) {
     return ok;
 }
 
+// ---- a serial input for a radio receiver or a GPS, on @RX@. DMA writes what comes
+// into a ring, so that no byte needs an interrupt.
+#define RECEIVER (@SERIAL@ == 1 ? 0x40004400u : 0x40011000u) // the USART that `println` does not use
+#define DMA (@SERIAL@ == 1 ? 0x40026088u : 0x40026440u)      // DMA1 stream 5, or DMA2 stream 2
+static volatile uint8_t received[256];
+static uint32_t received_at;
+
+void board_receiver_open(float baud) {
+    if (board_emulated || !(baud >= 1200.0f && baud <= 2000000.0f)) return;
+    REG(RCC + 0x30u) |= @SERIAL@ == 1 ? 1u << 21 : 1u << 22;
+    if (@SERIAL@ == 1) REG(RCC + 0x40u) |= 1u << 17;
+    else REG(RCC + 0x44u) |= 1u << 4;
+    (void)REG(RCC + 0x44u);
+    alternate(0, @SERIAL@ == 1 ? 3u : 10u, 7u);
+    REG(DMA) = 0u;
+    for (uint32_t i = 0; i < 100000u && REG(DMA) & 1u; i++) {}
+    REG(DMA + 0x08u) = RECEIVER + 0x04u;
+    REG(DMA + 0x0cu) = (uint32_t)(uintptr_t)received;
+    REG(DMA + 0x04u) = sizeof received;
+    REG(DMA) = 4u << 25 | 1u << 10 | 1u << 8; // channel 4, one byte after the other, for ever
+    REG(DMA) |= 1u;
+    received_at = 0u;
+    REG(RECEIVER + 0x08u) = (uint32_t)((float)(@SERIAL@ == 1 ? board_bus1_hz : board_bus2_hz) / baud + 0.5f);
+    REG(RECEIVER + 0x14u) = 1u << 6;
+    REG(RECEIVER + 0x0cu) = 0x2004u;
+}
+
+// The next byte, or -1. Take them before the ring is full, or old and new ones mix.
+int32_t board_receiver_next(void) {
+    if (board_emulated || !(REG(DMA) & 1u)) return -1;
+    if (received_at == ((sizeof received - REG(DMA + 0x04u)) & (sizeof received - 1u))) return -1;
+    uint8_t byte = received[received_at];
+    received_at = (received_at + 1u) & (sizeof received - 1u);
+    return byte;
+}
+
 void board_sleep(void) { __asm volatile("wfi"); }
 
 #else // `tyc test` runs on your computer: pins remember what is written
@@ -258,6 +296,8 @@ bool board_pin_read(int32_t port, int32_t pin) { return pins[port & 7][pin & 15]
 void board_pwm_start(float rate) { (void)rate; }
 void board_pwm_write(int32_t channel, float high) { (void)channel; (void)high; }
 float board_adc_read(int32_t channel) { (void)channel; return 1.65f; }
+void board_receiver_open(float baud) { (void)baud; }
+int32_t board_receiver_next(void) { return -1; }
 void board_i2c_open(void) {}
 bool board_i2c_read(int32_t device, int32_t from, int32_t count) { (void)device; (void)from; (void)count; return false; }
 int32_t board_i2c_byte(int32_t i) { (void)i; return 0; }

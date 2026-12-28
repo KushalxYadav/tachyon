@@ -358,7 +358,11 @@ impl<'e, 'a> Walk<'e, 'a> {
             ExprKind::None | ExprKind::RingNew => Some(self.copy(&e.ty)),
             ExprKind::Static(_) => Some(m.load),
             ExprKind::Field(b, _) => add(self.base(b), Some(m.load)),
-            ExprKind::Index(b, i) => add(add(self.base(b), self.expr(i)), Some(m.load + m.int_op)),
+            ExprKind::Index(b, i) => {
+                // an element of a constant array is read where the array is
+                let base = if matches!(b.kind, ExprKind::Const(_)) { Some(m.load) } else { self.base(b) };
+                add(add(base, self.expr(i)), Some(m.load + m.int_op))
+            }
             ExprKind::Unary(op, x) => {
                 let c = match (op, &x.ty) {
                     (UnOp::Neg, Type::Num(k, _)) => m.arith(BinOp::Sub, *k),

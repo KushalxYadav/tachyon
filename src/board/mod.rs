@@ -232,6 +232,7 @@ pub fn template(b: &Board, package: &str) -> Vec<(&'static str, String)> {
             // 160 half bits up and down, and what a device may hold the clock
             .replace("@I2C_COST@", &(160 * (b.mhz * 26 / 10 + 90) + 40_000).to_string())
             .replace("@SERIAL@", &b.serial.to_string())
+            .replace("@RX@", if b.serial == 1 { "PA3" } else { "PA10" })
             .replace("@TX@", if b.serial == 1 { "PA9" } else { "PA2" })
     };
     let manifest = format!(
