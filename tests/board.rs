@@ -607,3 +607,81 @@ fn a_device_on_the_i2c_bus() {
         assert!((400..560).contains(&(cost[0] / b.mhz)), "{}: {} us", b.name, cost[0] / b.mhz);
     }
 }
+
+/// A radio receiver: what DMA writes into the ring comes out once and in order.
+#[test]
+fn bytes_from_a_receiver() {
+    const FAKE: &str = r#"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+const uint32_t board_cpu_hz = @MHZ@000000u, board_bus1_hz = @BUS1@000000u, board_bus2_hz = @BUS2@000000u, board_timer_hz = 1u;
+bool board_emulated;
+static uint32_t cells[0x30000 / 4], core;
+static uint32_t *reg(uint32_t a) {
+    if (a >= 0xe0000000u) return &core;
+    if (a < 0x40000000u || a >= 0x40030000u) { printf("wrong address %x\n", a); exit(1); }
+    return &cells[(a - 0x40000000u) / 4];
+}
+#define REG(address) (*reg(address))
+"#;
+    const MAIN: &str = r#"
+static uint32_t at;
+static void send(uint32_t n) {
+    static uint8_t next;
+    while (n--) {
+        received[at] = next;
+        next = (uint8_t)(next * 5 + 3);
+        at = (at + 1) % 256;
+        /* it counts down, and shows 256 again after 1 */
+        REG(DMA + 4u) = 256 - at;
+    }
+}
+int main(void) {
+    printf("%d ", board_receiver_next());
+    board_receiver_open(0.0f / 0.0f);
+    board_receiver_open(1.0f);
+    printf("%d ", board_receiver_next());
+    board_receiver_open(420000.0f);
+    uint32_t pin = RECEIVER == 0x40011000u ? 10u : 3u, clock = RECEIVER == 0x40011000u ? board_bus2_hz : board_bus1_hz;
+    printf("%x %x %u %u %x %x ", REG(DMA), RECEIVER, REG(0x40020000u) >> pin * 2 & 3u, REG(0x40020020u + pin / 8 * 4) >> pin % 8 * 4 & 15u,
+           REG(RECEIVER + 0xcu), REG(RECEIVER + 0x14u));
+    printf("%d %d %x ", REG(DMA + 8u) == RECEIVER + 4u, REG(DMA + 0xcu) == (uint32_t)(uintptr_t)received, REG(RCC + 0x30u) >> 21 & 3u);
+    double baud = (double)clock / REG(RECEIVER + 8u);
+    printf("%d %d %d\n", baud > 420000 * 0.995 && baud < 420000 * 1.005, REG(DMA + 4u) == 256u, RECEIVER != SERIAL);
+    uint8_t want = 0;
+    uint32_t sizes[] = {0, 1, 255, 3, 200, 100, 0, 255, 255, 26, 26};
+    for (int k = 0; k < 11; k++) {
+        send(sizes[k]);
+        for (uint32_t i = 0; i < sizes[k]; i++) {
+            if (board_receiver_next() != want) { printf("wrong byte\n"); return 1; }
+            want = (uint8_t)(want * 5 + 3);
+        }
+        if (board_receiver_next() != -1) { printf("too many\n"); return 1; }
+    }
+    printf("all\n");
+    return 0;
+}
+"#;
+    for b in BOARDS {
+        let p = Project::new(b.name);
+        let hal = p.read("board/hal.c").replace("#define REG(address) (*(volatile uint32_t *)(address))\n", "");
+        let hal = hal.replace("volatile uint32_t *af", "uint32_t *af").replace("__asm volatile(\"wfi\");", "");
+        let (bus1, bus2) = match b.mhz {
+            168 => (42, 84),
+            100 => (50, 100),
+            _ => (42, 84),
+        };
+        let fake = FAKE.replace("@MHZ@", &b.mhz.to_string()).replace("@BUS1@", &bus1.to_string());
+        p.write("receiver.c", &format!("{}{}{}", fake.replace("@BUS2@", &bus2.to_string()), hal, MAIN));
+        let out =
+            Command::new("cc").args(["-std=c11", "-O1", "-o", "r", "receiver.c"]).current_dir(&p.0).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new(p.0.join("r")).output().unwrap();
+        // USART2 with DMA1, or USART1 with DMA2
+        let (usart, dma) = if b.serial == 1 { ("40004400", 1) } else { ("40011000", 2) };
+        let want = format!("-1 -1 8000501 {} 2 7 2004 40 1 1 {} 1 1 1\nall\n", usart, dma);
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), want, "{}", b.name);
+    }
+}

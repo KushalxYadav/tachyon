@@ -1,0 +1,8 @@
+// Reading from a constant table does not copy it, and the bound knows that.
+const TABLE: Array<i32, 256> = [3; 256];
+
+@realtime
+@wcet_max(60)
+fn look(i: i32) -> i32 { return TABLE[i & 255] + TABLE[(i + 1) & 255]; }
+
+fn main() { println("{}", look(1000)); }

@@ -362,8 +362,8 @@ tyc new blink --board nucleo-f411re
 ```
 
 makes a program for an STM32F4 board: tasks, a button, an LED, and `println` on the
-serial port. There are functions for motors, analog inputs and sensors with
-I2C. In it,
+serial port. There are functions for motors, analog inputs, sensors with
+I2C and a radio receiver. In it,
 
 * `tyc run` runs the firmware in an emulator (QEMU), so you can start without a board;
 * `tyc flash` builds it and writes it to the board;
@@ -635,7 +635,8 @@ cargo test
   on an emulated STM32F405. Handlers must nest by priority, and C code that breaks the
   stack must end in `board_fault`. The clock setup runs on simulated registers, and
   must stay within the limits of each chip. A device on simulated I2C lines checks
-  every bit and its timing, and that a stuck device cannot hold up a program.
+  every bit and its timing, and that a stuck device cannot hold up a program. A simulated DMA
+  fills the ring of the serial input.
 * **`tyc test`** (`tests/testing.rs`): what is said about failures, crashes, tests
   without an end, and which tests of a package run.
 * **Packages** (`tests/packages.rs`): in random dependency graphs everybody must get a
