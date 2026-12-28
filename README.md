@@ -64,6 +64,9 @@ float ty_compute_vertical_accel(ty_PidController *pid, float target_alt, float c
 }
 ```
 
+**New here? The [tutorial](docs/TUTORIAL.md) goes from the first line to an autopilot for a
+simulated drone, step by step.**
+
 ## The four pillars
 
 ### 1. Zero-cost compile-time SI dimensional analysis
@@ -465,6 +468,8 @@ See SPEC §2.5 and `examples/sensors.ty`.
 
 ## Quick start
 
+For a first program, see the [tutorial](docs/TUTORIAL.md). To try the examples here:
+
 ```bash
 cargo build --release
 ```
@@ -631,6 +636,8 @@ cargo test
   `qemu-system-arm`, and is skipped without them.
 * **Stack model check**: every example and run test is compiled with
   `-fstack-usage` (GCC, and Clang when present); the model must dominate.
+* **Tutorial** (`tests/tutorial.rs`): every program in it runs, and must print what is
+  written there, errors too.
 * **Boards** (`tests/board.rs`): a new project for every board is tested, proven and run
   on an emulated STM32F405. Handlers must nest by priority, and C code that breaks the
   stack must end in `board_fault`. The clock setup runs on simulated registers, and
