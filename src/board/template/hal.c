@@ -12,6 +12,10 @@ bool board_pin_read(int32_t port, int32_t pin);
 void board_pwm_start(float rate);
 void board_pwm_write(int32_t channel, float high);
 float board_adc_read(int32_t channel);
+void board_i2c_open(void);
+bool board_i2c_read(int32_t device, int32_t from, int32_t count);
+int32_t board_i2c_byte(int32_t i);
+bool board_i2c_write(int32_t device, int32_t to, int32_t value);
 void board_sleep(void);
 
 #ifndef TY_HOST
@@ -24,7 +28,7 @@ void board_sleep(void);
 #define SERIAL (@SERIAL@ == 1 ? 0x40011000u : 0x40004400u)
 
 // from the generated code
-extern const uint32_t board_bus1_hz, board_bus2_hz, board_timer_hz;
+extern const uint32_t board_cpu_hz, board_bus1_hz, board_bus2_hz, board_timer_hz;
 extern bool board_emulated;
 
 static uint32_t pwm_period;
@@ -127,6 +131,121 @@ float board_adc_read(int32_t channel) {
     return 0.0f / 0.0f;
 }
 
+// ---- I2C for sensors, up to 380 kHz: SCL is PB8 and SDA is PB9. The pins are
+// moved by hand, which works the same on every chip. A line is only ever pulled
+// low, or let go; a resistor pulls it up.
+#define I2C_PORT 1
+#define SCL 8
+#define SDA 9
+static uint8_t i2c_bytes[14];
+static uint32_t i2c_half;    // clock cycles in half a bit
+static uint32_t i2c_patience; // a device may hold the clock, but not for ever
+
+static void i2c_wait(void) {
+    uint32_t begin = REG(0xe0001004u);
+    for (uint32_t i = 0; i < i2c_half && REG(0xe0001004u) - begin < i2c_half; i++) {}
+}
+static bool i2c_let_clock_go(void) {
+    board_pin_write(I2C_PORT, SCL, true);
+    while (!board_pin_read(I2C_PORT, SCL)) {
+        if (i2c_patience == 0u) return false;
+        i2c_patience--;
+    }
+    return true;
+}
+// One bit out, and what is on the line then: a device answers by pulling it low.
+static bool i2c_bit(bool out, bool *in) {
+    board_pin_write(I2C_PORT, SDA, out);
+    i2c_wait();
+    if (!i2c_let_clock_go()) return false;
+    i2c_wait();
+    *in = board_pin_read(I2C_PORT, SDA);
+    board_pin_write(I2C_PORT, SCL, false);
+    return true;
+}
+static bool i2c_start(void) {
+    board_pin_write(I2C_PORT, SDA, true);
+    i2c_wait();
+    if (!i2c_let_clock_go()) return false;
+    i2c_wait();
+    if (!board_pin_read(I2C_PORT, SDA)) return false;
+    board_pin_write(I2C_PORT, SDA, false);
+    i2c_wait();
+    board_pin_write(I2C_PORT, SCL, false);
+    return true;
+}
+static void i2c_stop(void) {
+    board_pin_write(I2C_PORT, SCL, false);
+    board_pin_write(I2C_PORT, SDA, false);
+    i2c_wait();
+    (void)i2c_let_clock_go();
+    i2c_wait();
+    board_pin_write(I2C_PORT, SDA, true);
+    i2c_wait();
+}
+static bool i2c_send(uint32_t byte) {
+    bool in = true;
+    for (int32_t i = 7; i >= 0; i--) {
+        if (!i2c_bit(byte >> i & 1u, &in)) return false;
+    }
+    return i2c_bit(true, &in) && !in;
+}
+static bool i2c_begin(void) {
+    i2c_patience = 3000u;
+    // a device that was interrupted may still wait to send the rest of a byte
+    for (uint32_t i = 0; i < 9u && !board_pin_read(I2C_PORT, SDA); i++) {
+        bool in;
+        if (!i2c_bit(true, &in)) return false;
+        if (in) i2c_stop();
+    }
+    return i2c_start();
+}
+
+void board_i2c_open(void) {
+    REG(0xe000edfcu) |= 1u << 24; // the counter of clock cycles
+    REG(0xe0001000u) |= 1u;
+    i2c_half = board_cpu_hz / 1000000u * 13u / 10u;
+    board_pin_write(I2C_PORT, SCL, true);
+    board_pin_write(I2C_PORT, SDA, true);
+    REG(RCC + 0x30u) |= 1u << I2C_PORT;
+    (void)REG(RCC + 0x30u);
+    REG(GPIO(I2C_PORT) + 0x04u) |= 1u << SCL | 1u << SDA; // only pull low
+    board_pin_mode(I2C_PORT, SCL, 1);                     // with pull-up
+    board_pin_mode(I2C_PORT, SDA, 1);
+    board_pin_write(I2C_PORT, SCL, true);
+    board_pin_write(I2C_PORT, SDA, true);
+    REG(GPIO(I2C_PORT)) |= 1u << SCL * 2 | 1u << SDA * 2;
+}
+
+// Up to 14 bytes of a device, from a register on.
+bool board_i2c_read(int32_t device, int32_t from, int32_t count) {
+    if (board_emulated || i2c_half == 0u || count < 1 || count > 14) return false;
+    uint32_t address = ((uint32_t)device & 127u) << 1;
+    bool ok = i2c_begin() && i2c_send(address) && i2c_send((uint32_t)from & 255u) && i2c_start() && i2c_send(address | 1u);
+    for (int32_t n = 0; ok && n < count; n++) {
+        uint32_t byte = 0u;
+        bool in = false;
+        for (int32_t i = 0; ok && i < 8; i++) {
+            ok = i2c_bit(true, &in);
+            byte = byte << 1 | in;
+        }
+        i2c_bytes[n] = (uint8_t)byte;
+        ok = ok && i2c_bit(n + 1 == count, &in); // the last one is not acknowledged
+    }
+    i2c_stop();
+    return ok;
+}
+
+int32_t board_i2c_byte(int32_t i) { return i >= 0 && i < 14 ? i2c_bytes[i] : 0; }
+
+bool board_i2c_write(int32_t device, int32_t to, int32_t value) {
+    if (board_emulated || i2c_half == 0u) return false;
+    bool ok = i2c_begin() && i2c_send(((uint32_t)device & 127u) << 1) && i2c_send((uint32_t)to & 255u) &&
+              i2c_send((uint32_t)value & 255u);
+    i2c_stop();
+    return ok;
+}
+
 void board_sleep(void) { __asm volatile("wfi"); }
 
 #else // `tyc test` runs on your computer: pins remember what is written
@@ -139,6 +258,10 @@ bool board_pin_read(int32_t port, int32_t pin) { return pins[port & 7][pin & 15]
 void board_pwm_start(float rate) { (void)rate; }
 void board_pwm_write(int32_t channel, float high) { (void)channel; (void)high; }
 float board_adc_read(int32_t channel) { (void)channel; return 1.65f; }
+void board_i2c_open(void) {}
+bool board_i2c_read(int32_t device, int32_t from, int32_t count) { (void)device; (void)from; (void)count; return false; }
+int32_t board_i2c_byte(int32_t i) { (void)i; return 0; }
+bool board_i2c_write(int32_t device, int32_t to, int32_t value) { (void)device; (void)to; (void)value; return false; }
 void board_sleep(void) {}
 void board_start_tasks(void);
 void board_start_tasks(void) {}

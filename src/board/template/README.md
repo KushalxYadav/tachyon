@@ -19,6 +19,9 @@ sudo apt install gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm stlin
 
 `println` writes to the serial port: 115200 baud on @TX@.
 
+Sensors with I2C go to PB8 (SCL) and PB9 (SDA), at 3.3 V: call `board::start_i2c()`, then
+`board::i2c_read` and `board::i2c_write` in one task.
+
 **First time with motors: take the propellers off.** The compiler proves timing, memory
 and units. It cannot know whether your gains and wires are right.
 
