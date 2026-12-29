@@ -689,3 +689,7 @@ toolchain. Known limits, by design or not yet done:
   `.get(i)` / `.set(i, v)`.
 
 See [SPEC.md](SPEC.md) for the full language definition.
+
+## License
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you like.
